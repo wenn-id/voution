@@ -16,7 +16,8 @@ import {
   WEB_PAGEVIEW_SQL
 } from '../services/webEventProducers.js';
 import { COLLECT_DROP_RETENTION_DAYS, collectDropKey, collectDropPrefix, foldCollectDrops } from '../services/collectDrops.js';
-import type { CollectDropDay } from '../types.js';
+import { resolveVpsMediaConfig } from '../services/media.js';
+import type { CollectDropDay, EdgeEnv } from '../types.js';
 import {
   decryptAtRest,
   decryptAtRestWithStatus,
@@ -2581,7 +2582,133 @@ export class D1PlatformRepository implements PlatformRepository {
     return this.saveUserInternal(user, options);
   }
 
-  private async saveUserInternal(user: UserAccountRow, options?: SaveUserOptions): Promise<void> {
+
+  // Operator-only maintenance. Never cascade an ordinary soft delete.
+  async deleteBrand(userId: number, blogId: number, env?: EdgeEnv) {
+    const user = await this.getUserById(userId);
+    const ws = user?.workspace;
+    if (!user || !ws || !ws.brands.some(b => b.blogId === blogId && b.deleted === true) ||
+        (await this.getBrandOwner(blogId))?.userId !== userId) {
+      throw new Error('Expected a deleted brand owned by this user');
+    }
+    const links = ws.smartLinks.filter(link => link.blogId === blogId).map(link => link.id);
+    for (const collection of Object.values(ws)) {
+      if (!Array.isArray(collection)) continue;
+      for (let i = collection.length - 1; i >= 0; i--) {
+        if (collection[i]?.blogId === blogId) collection.splice(i, 1);
+      }
+    }
+    for (const map of [ws.metricsSeries, ws.metricSnapshots, ws.metricAccounts, ws.aiReplyConfigs]) {
+      if (map) delete map[String(blogId)];
+    }
+    ws.teamMembers = ws.teamMembers.filter(member => {
+      if (!member.assignedBrands.includes(blogId)) return true;
+      member.assignedBrands = member.assignedBrands.filter(id => id !== blogId);
+      return member.assignedBrands.length > 0 || member.role === 'OWNER';
+    });
+    await this.saveUserInternal(user, undefined, { blogId, links });
+    return this.drainMediaErasure(env);
+  }
+
+  async deleteUser(userId: number, env?: EdgeEnv) {
+    await this.ensureReady();
+    if (!Number.isSafeInteger(userId) || userId <= 0) throw new Error('Invalid user ID');
+    await this.db.batch(await this.erasureStatements(userId));
+    return this.drainMediaErasure(env);
+  }
+
+  private async prepareErasureQueue() {
+    await this.db.prepare(`CREATE TABLE IF NOT EXISTS media_erasure_queue (
+      id TEXT PRIMARY KEY, r2_key TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)`).run();
+  }
+
+  // A failed external delete must survive process restarts. Rotate failures behind untried objects.
+  async drainMediaErasure(env?: EdgeEnv) {
+    await this.prepareErasureQueue();
+    const rows = await this.db.prepare(
+      'SELECT id, r2_key FROM media_erasure_queue ORDER BY attempts, id LIMIT 20'
+    ).all<{ id: string; r2_key: string }>();
+    for (const { id, r2_key: key } of rows.results ?? []) {
+      try {
+        if (key.startsWith('vps:')) {
+          const vps = resolveVpsMediaConfig(env);
+          if (!vps) throw new Error('No media server');
+          const response = await fetch(`${vps.baseUrl}/internal/objects/${encodeURIComponent(id)}`, {
+            method: 'DELETE', headers: { 'X-Voutio-Media-Secret': vps.secret },
+            redirect: 'error', signal: AbortSignal.timeout(5000)
+          });
+          if (!response.ok || (await response.json() as { ok?: boolean }).ok !== true) {
+            throw new Error('Media deletion failed');
+          }
+        } else {
+          if (!env?.MEDIA_BUCKET) throw new Error('No bucket');
+          await env.MEDIA_BUCKET.delete(key);
+        }
+      } catch {
+        await this.db.prepare('UPDATE media_erasure_queue SET attempts = attempts + 1 WHERE id = ?').bind(id).run();
+        continue;
+      }
+      await this.db.prepare('DELETE FROM media_erasure_queue WHERE id = ? AND r2_key = ?').bind(id, key).run();
+    }
+    return (await this.db.prepare('SELECT COUNT(*) AS pending FROM media_erasure_queue')
+      .first<{ pending: number }>())!.pending;
+  }
+
+  private async erasureStatements(userId: number, brand?: { blogId: number; links: string[]; token: string }) {
+    await this.prepareErasureQueue();
+    const tables = await this.db.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('media_holds','smart_link_counts')"
+    ).all<{ name: string }>();
+    const exists = (name: string) => tables.results?.some(t => t.name === name);
+    const guard = brand ? ' AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)' : '';
+    const statement = (sql: string, ...args: (string | number)[]) =>
+      this.db.prepare(sql + guard).bind(...args, ...(brand ? [userId, brand.token] : []));
+    const owner = brand ? 'user_id = ? AND blog_id = ?' : 'user_id = ?';
+    const args = brand ? [userId, brand.blogId] : [userId];
+    const blogs = `blog_id IN (SELECT blog_id FROM brands_index WHERE ${owner})`;
+    const statements = [
+      statement(`INSERT OR IGNORE INTO media_erasure_queue (id, r2_key)
+        SELECT id, r2_key FROM media_assets WHERE data_base64 IS NULL AND ${owner}`, ...args),
+      statement(`DELETE FROM webhook_event_completions WHERE event_key IN
+        (SELECT event_key FROM processed_webhook_events WHERE ${blogs})`, ...args),
+      statement(`DELETE FROM flow_delivery_receipts WHERE delivery_key IN
+        (SELECT delivery_key FROM pending_flow_deliveries WHERE ${owner})`, ...args),
+      ...['processed_webhook_events', 'web_events', 'web_event_facts'].map(table =>
+        statement(`DELETE FROM ${table} WHERE ${blogs}`, ...args)),
+      ...['public_smartlinks', 'public_studio_reports', 'scheduled_posts', 'autolist_schedules',
+        'oauth_states', 'oauth_credentials', 'media_assets', 'post_inventory', 'pending_flow_deliveries',
+        'brands_index'].map(table => statement(`DELETE FROM ${table} WHERE ${owner}`, ...args))
+    ];
+    if (brand) {
+      statements.push(statement('DELETE FROM brand_memberships WHERE owner_user_id = ? AND blog_id = ?', ...args));
+      const invites = `owner_user_id = ? AND EXISTS
+        (SELECT 1 FROM json_each(assigned_brands_json) WHERE value = ?)`;
+      statements.push(
+        statement(`DELETE FROM invitation_links WHERE token IN (SELECT token FROM invitations WHERE ${invites})`, ...args),
+        statement(`DELETE FROM invitations WHERE ${invites}`, ...args)
+      );
+      if (exists('smart_link_counts')) statements.push(statement(
+        'DELETE FROM smart_link_counts WHERE user_id = ? AND link_id IN (SELECT value FROM json_each(?))',
+        userId, JSON.stringify(brand.links)));
+    } else {
+      const invites = 'owner_user_id = ? OR email = (SELECT email FROM users WHERE user_id = ?) COLLATE NOCASE';
+      statements.push(
+        statement('DELETE FROM brand_memberships WHERE owner_user_id = ? OR user_id = ?', userId, userId),
+        statement(`DELETE FROM invitation_links WHERE owner_user_id = ? OR token IN
+          (SELECT token FROM invitations WHERE ${invites})`, userId, userId, userId),
+        statement(`DELETE FROM invitations WHERE ${invites}`, userId, userId),
+        statement('DELETE FROM billing_fulfillment_locks WHERE order_id IN (SELECT order_id FROM payment_orders WHERE user_id = ?)', userId),
+        ...['sessions', 'password_resets', 'coupon_redemptions', 'invoices', 'payment_orders',
+          'user_plan_expiries', 'user_collection_chunks', 'user_thread_message_chunks',
+          ...['media_holds', 'smart_link_counts'].filter(exists), 'user_revisions', 'users'].map(table =>
+            statement(`DELETE FROM ${table} WHERE user_id = ?`, userId))
+      );
+    }
+    return statements;
+  }
+
+  private async saveUserInternal(user: UserAccountRow, options?: SaveUserOptions,
+    erase?: { blogId: number; links: string[] }): Promise<void> {
     const now = new Date().toISOString();
     const expectedVersion =
       typeof user.version === 'number' && Number.isFinite(user.version) ? user.version : 0;
@@ -3171,6 +3298,7 @@ export class D1PlatformRepository implements PlatformRepository {
       );
     }
 
+    if (erase) stmts.push(...await this.erasureStatements(user.userId, { ...erase, token: writeToken }));
     stmts.push(
       this.db
         .prepare('SELECT version, write_token FROM user_revisions WHERE user_id = ?')

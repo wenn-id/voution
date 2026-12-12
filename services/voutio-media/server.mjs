@@ -1361,9 +1361,9 @@ export function createVoutioMediaServer(options) {
           sendJson(res, 400, { error: 'Invalid media id.' }, origin);
           return;
         }
-        await fsp.rm(path.join(objectsDir, `${id}.bin`), { force: true }).catch(() => {});
-        await fsp.rm(path.join(objectsDir, `${id}.json`), { force: true }).catch(() => {});
-        await fsp.rm(path.join(objectsDir, `${id}.thumb.jpg`), { force: true }).catch(() => {});
+        await fsp.rm(path.join(objectsDir, `${id}.bin`), { force: true });
+        await fsp.rm(path.join(objectsDir, `${id}.json`), { force: true });
+        await fsp.rm(path.join(objectsDir, `${id}.thumb.jpg`), { force: true });
         await scanUsage(true);
         sendJson(res, 200, { ok: true }, origin);
         return;
