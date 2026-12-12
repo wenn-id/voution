@@ -166,7 +166,7 @@ describe('Audit 6 P1 Release-Priority Findings (#98-#103 / Audit6 #1-#6)', () =>
       method: 'PATCH',
       url: `/api/v2/advertising/campaigns/meta-${owner.blogId}-camp_legacy_nocurr`,
       headers: { cookie: owner.cookie },
-      payload: { dailyBudget: 100000 }
+      payload: { dailyBudget: 100000, confirmDailyBudget: 100000 }
     });
     expect(writeRes.statusCode).toBe(503);
     expect(writeRes.json().code).toBe('AD_ACCOUNT_CURRENCY_UNVERIFIED');

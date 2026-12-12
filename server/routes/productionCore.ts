@@ -1,3 +1,4 @@
+import { validDailyBudget } from '../security/brandAccess.js';
 import { summarizeEffectiveAiConfig } from '../services/aiAssistant.js';
 import {
   POST_INVENTORY_NETWORKS,
@@ -2240,7 +2241,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2290,7 +2291,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2322,7 +2323,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2358,7 +2359,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2402,7 +2403,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2436,7 +2437,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2581,7 +2582,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { blogId } = req.params as { blogId: string };
-    const access = await resolveBrandAccess(repo, user, blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2636,7 +2637,7 @@ export function registerProductionCoreRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const body = (req.body ?? {}) as { blogId?: number | string };
-    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -2770,7 +2771,7 @@ export function registerProductionCoreRoutes(
       connect?: boolean;
     };
     const access = await resolveBrandAccess(repo, user, body.blogId ?? q.blogId, {
-      requireWrite: true
+      requireAdmin: true
     });
     if (!access.ok) {
       reply.code(access.status);
@@ -5861,7 +5862,7 @@ export function registerProductionCoreRoutes(
         const hit = owner.workspace.adCampaigns.find((c) => c.id === id);
         return hit ? { item: hit, blogId: hit.blogId } : null;
       },
-      { requireWrite: true }
+      { requireAdmin: true }
     );
     if (!found.ok) {
       reply.code(found.status);
@@ -6007,12 +6008,16 @@ export function registerProductionCoreRoutes(
       reply.code(400);
       return { error: 'Campaign name and platform are required.' };
     }
-    const access = await resolveBrandAccess(repo, user, body.blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, body.blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
     }
     const currency = (body.currency || access.brand.currency || 'USD').trim().toUpperCase();
+    if (body.dailyBudget !== undefined && !validDailyBudget(body.dailyBudget)) {
+      reply.code(400);
+      return { error: 'Invalid daily budget.' };
+    }
     const campaign: AdCampaign = {
       id: randomToken('cmp', 4),
       blogId: access.brand.blogId,
@@ -6055,13 +6060,24 @@ export function registerProductionCoreRoutes(
         const hit = owner.workspace.adCampaigns.find((c) => c.id === id);
         return hit ? { item: hit, blogId: hit.blogId } : null;
       },
-      { requireWrite: true }
+      { requireAdmin: true }
     );
     if (!found.ok) {
       reply.code(found.status);
       return { error: found.status === 404 ? 'Campaign not found.' : found.error };
     }
     const cmp = found.item;
+    if (body.dailyBudget !== undefined) {
+      if (!validDailyBudget(body.dailyBudget)) {
+        reply.code(400);
+        return { error: 'Daily budget must be positive and at most 10,000,000 campaign currency units.' };
+      }
+      if (isImportedAdCampaign(cmp) && auth.authMethod !== 'api_token' &&
+          (req.body as { confirmDailyBudget?: number }).confirmDailyBudget !== body.dailyBudget) {
+        reply.code(400);
+        return { error: 'Confirm the live budget by sending confirmDailyBudget equal to dailyBudget.' };
+      }
+    }
     const preRequestStatus = cmp.status;
     const preRequestBudget = cmp.dailyBudget;
     const nextStatus =

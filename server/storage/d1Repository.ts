@@ -5321,23 +5321,30 @@ export class D1PlatformRepository implements PlatformRepository {
     await this.ensureReady();
     const normalized = params.code.trim().toUpperCase();
     const nowIso = new Date().toISOString();
+    const cutoff = new Date(Date.now() - 24 * 3600_000).toISOString();
     const results = await this.db.batch([
+      this.db.prepare(`DELETE FROM coupon_redemptions
+        WHERE coupon_code = ? AND created_at <= ?
+          AND NOT EXISTS (SELECT 1 FROM payment_orders p WHERE p.order_id = coupon_redemptions.order_id AND p.status = 'PAID')
+          AND NOT EXISTS (SELECT 1 FROM billing_fulfillment_locks l WHERE l.order_id = coupon_redemptions.order_id)`)
+        .bind(normalized, cutoff),
       this.db
         .prepare(
           `INSERT OR IGNORE INTO coupon_redemptions (order_id, coupon_code, user_id, created_at)
            SELECT ?, ?, ?, ?
-           WHERE (SELECT COUNT(*) FROM coupon_redemptions WHERE coupon_code = ?) < ?`
+           WHERE NOT EXISTS (SELECT 1 FROM coupon_redemptions WHERE coupon_code = ? AND user_id = ?)
+             AND (SELECT COUNT(*) FROM coupon_redemptions WHERE coupon_code = ?) < ?`
         )
-        .bind(params.orderId, normalized, params.userId, nowIso, normalized, params.maxRedemptions),
+        .bind(params.orderId, normalized, params.userId, nowIso, normalized, params.userId, normalized, params.maxRedemptions),
       this.db
-        .prepare('SELECT order_id FROM coupon_redemptions WHERE order_id = ?')
-        .bind(params.orderId),
+        .prepare('SELECT order_id FROM coupon_redemptions WHERE order_id = ? AND coupon_code = ? AND user_id = ?')
+        .bind(params.orderId, normalized, params.userId),
       this.db
         .prepare('SELECT COUNT(*) AS cnt FROM coupon_redemptions WHERE coupon_code = ?')
         .bind(normalized)
     ]);
-    const ownRes = results[1] as { results?: Array<{ order_id?: string }> } | undefined;
-    const cntRes = results[2] as { results?: Array<{ cnt?: number }> } | undefined;
+    const ownRes = results[2] as { results?: Array<{ order_id?: string }> } | undefined;
+    const cntRes = results[3] as { results?: Array<{ cnt?: number }> } | undefined;
     return {
       reserved: Boolean(ownRes?.results?.[0]?.order_id),
       count: Number(cntRes?.results?.[0]?.cnt ?? 0)

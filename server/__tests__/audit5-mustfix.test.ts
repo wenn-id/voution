@@ -196,7 +196,7 @@ describe('Audit 5 Must-Fix Findings (#83-#92 / Audit5 #1-#10)', () => {
       method: 'PATCH',
       url: `/api/v2/advertising/campaigns/meta-${owner.blogId}-camp_idr_1`,
       headers: { cookie: owner.cookie },
-      payload: { dailyBudget: 100000 }
+      payload: { dailyBudget: 100000, confirmDailyBudget: 100000 }
     });
     expect(patchRes.statusCode).toBe(200);
     expect(sentPayloads).toHaveLength(1);
@@ -744,7 +744,7 @@ describe('Audit 5 Must-Fix Findings (#83-#92 / Audit5 #1-#10)', () => {
       method: 'PATCH',
       url: `/api/v2/advertising/campaigns/meta-${owner.blogId}-camp_conc_1`,
       headers: { cookie: owner.cookie },
-      payload: { dailyBudget: 120000 }
+      payload: { dailyBudget: 120000, confirmDailyBudget: 120000 }
     });
     expect(budgetRes.statusCode).toBe(200);
 

@@ -97,6 +97,15 @@ describe('Re-audit Medium Findings (#41-#47 / Audit #10-#16)', () => {
     const viewerCookie = extractCookie(viewerAccept.headers['set-cookie']);
 
     // 1. Shared EDITOR creates -> reads -> updates -> shares a Studio deck (previously returned 404 on edit!)
+    for (const [method, url] of [
+      ['PATCH', '/api/v2/brands/' + owner.blogId],
+      ['PUT', '/api/v2/brands/' + owner.blogId + '/alerts/config'],
+      ['POST', '/api/v2/settings/brands/connections/twitter/toggle']
+    ] as const) {
+      const denied = await app.inject({ method, url, headers: { cookie: editorCookie },
+        payload: { blogId: owner.blogId, connect: false, name: 'Denied' } });
+      expect(denied.statusCode, url).toBe(403);
+    }
     const createDeck = await app.inject({
       method: 'POST',
       url: '/api/v2/reporting/studio/reports',

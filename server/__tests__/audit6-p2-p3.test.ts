@@ -401,7 +401,7 @@ describe('Audit 6 P2 & P3 Findings (#104-#113 / Audit6 #7-#16)', () => {
       method: 'PATCH',
       url: `/api/v2/advertising/campaigns/meta-${owner.blogId}-camp_unconf`,
       headers: { cookie: owner.cookie },
-      payload: { dailyBudget: 99999 }
+      payload: { dailyBudget: 99999, confirmDailyBudget: 99999 }
     });
     expect(patchRes.statusCode).toBe(502);
     expect(patchRes.json().code).toBe('PROVIDER_BUDGET_UNCONFIRMED');

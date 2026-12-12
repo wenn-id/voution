@@ -41,7 +41,9 @@ export async function createSubscriptionCheckout(params: {
   origin: string;
 }): Promise<CreateCheckoutResult | { error: string }> {
   const spec = PLAN_QUOTAS[params.targetPlan];
-  if (!spec) return { error: 'Invalid subscription plan selected.' };
+  if (!spec || params.targetPlan === 'FREE' || !Object.hasOwn(PLAN_QUOTAS, params.targetPlan)) {
+    return { error: 'Choose a paid subscription plan.' };
+  }
 
   let discountPct = 0;
   let appliedCoupon: string | null = null;
@@ -65,10 +67,7 @@ export async function createSubscriptionCheckout(params: {
         error: `Coupon code ${code} is only eligible for the ${targetPlanRequired} plan and cannot be applied to ${params.targetPlan}.`
       };
     }
-    const existingCount = await params.repo.countCouponRedemptions(coupon.code);
-    if (Math.max(coupon.redemptions, existingCount) >= coupon.maxRedemptions) {
-      return { error: `Coupon code ${code} has reached its redemption limit.` };
-    }
+    // The reservation transaction expires abandoned holds before checking capacity.
     discountPct = coupon.discountPct;
     appliedCoupon = coupon.code;
     couponMaxRedemptions = coupon.maxRedemptions;
@@ -81,7 +80,7 @@ export async function createSubscriptionCheckout(params: {
   const orderId = `BM-${params.user.userId}-${Date.now()}-${randomToken('', 4)}`;
 
   // Validate payment provider credentials before reserving limited coupons
-  if (amountIdr > 0 && params.targetPlan !== 'FREE') {
+  if (amountIdr > 0) {
     if (params.provider === 'midtrans' && !params.env?.MIDTRANS_SERVER_KEY) {
       return {
         error: 'IDR checkout is temporarily unavailable. Please try again later or contact support.'
@@ -114,7 +113,7 @@ export async function createSubscriptionCheckout(params: {
     }
   };
 
-  if (amountIdr === 0 || params.targetPlan === 'FREE') {
+  if (amountIdr === 0) {
     const freeOrder: PaymentOrderRow = {
       orderId,
       userId: params.user.userId,
@@ -378,6 +377,16 @@ export async function fulfillPaidOrder(
   }
 
   try {
+    // A late payment may arrive after its hold expired. Never apply a second
+    // discount automatically if the slot was reassigned in the meantime.
+    if (order.couponCode) {
+      const code = order.couponCode.trim().toUpperCase();
+      const coupon = (await repo.getGlobalMeta()).coupons.find(item => item.code === code);
+      const hold = await repo.reserveCouponRedemption({
+        code, orderId: order.orderId, userId: order.userId, maxRedemptions: coupon?.maxRedemptions ?? 1
+      });
+      if (!hold.reserved) throw new Error('Coupon reservation was reassigned. Payment requires reconciliation.');
+    }
     await activatePaidPlan(
       repo,
       order.userId,

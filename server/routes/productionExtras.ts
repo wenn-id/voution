@@ -993,7 +993,7 @@ export function registerProductionExtraRoutes(
       mode?: string;
       method?: string;
     };
-    const access = await resolveBrandAccess(repo, user, q.blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, user, q.blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -3711,6 +3711,10 @@ export function registerProductionExtraRoutes(
     }
 
     const viewerEmail = user.email.trim().toLowerCase();
+    if (found.item.actionKind === 'ad_campaign_update' && !['ADMIN', 'OWNER'].includes(found.role)) {
+      reply.code(403);
+      return { error: 'Only a brand administrator can review ad campaign updates.' };
+    }
     const isWriter = canMutateBrandRole(found.role);
     const isAssignedReviewer =
       found.role === 'CLIENT_REVIEWER' &&
@@ -4968,12 +4972,17 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/billing/checkout', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    const limited = await enforceRateLimit({
+      repo, reply, bucketKey: 'rl:checkout:' + user.userId, maxHits: 10, windowSeconds: 60,
+      message: 'Too many checkout attempts. Try again in a minute.'
+    });
+    if (limited) return limited;
     const body = (req.body ?? {}) as {
       plan?: UserProfile['plan'];
       provider?: 'midtrans' | 'stripe';
       couponCode?: string;
     };
-    if (!body.plan || !PLAN_QUOTAS[body.plan]) {
+    if (!body.plan || body.plan === 'FREE' || !Object.hasOwn(PLAN_QUOTAS, body.plan)) {
       reply.code(400);
       return { error: 'Valid target subscription plan is required.' };
     }

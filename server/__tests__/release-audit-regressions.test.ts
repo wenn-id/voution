@@ -67,6 +67,24 @@ for (const [label, makeRepo] of REPOS) {
     expect((await h.workspace()).plannerPosts[0].status).toBe('PUBLISHED');
   });
 
+  it(`limits coupon holds by user and expires abandoned reservations (#208, ${label})`, async () => {
+    const repo = makeRepo();
+    const reserve = (orderId: string, userId = 1) =>
+      repo.reserveCouponRedemption({ orderId, userId, code: 'save', maxRedemptions: 3 });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      expect((await reserve('first')).reserved).toBe(true);
+      expect((await reserve('first')).reserved).toBe(true);
+      expect((await reserve('second')).reserved).toBe(false);
+      expect((await reserve('other', 2)).reserved).toBe(true);
+      clock.mockReturnValue(now + 25 * 3600_000);
+      expect(await reserve('replacement')).toEqual({ reserved: true, count: 1 });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it(`preserves a settled order and its coupon after a stale failure (${label})`, async () => {
     const repo = makeRepo();
     const makeOrder = (orderId: string): PaymentOrderRow => ({
@@ -87,6 +105,9 @@ for (const [label, makeRepo] of REPOS) {
     expect(await repo.failPendingPaymentOrder(settled.orderId, 'EXPIRED')).toBeNull();
     expect(await repo.getPaymentOrder(settled.orderId)).toMatchObject({ status: 'PAID' });
     expect(await repo.countCouponRedemptions('SAVE')).toBe(1);
+    expect((await repo.reserveCouponRedemption({
+      orderId: 'duplicate', userId: 1, code: 'SAVE', maxRedemptions: 3
+    })).reserved).toBe(false);
     await reserve(earlyFailure);
     expect(await repo.failPendingPaymentOrder(earlyFailure.orderId, 'FAILED')).toBe('SAVE');
     expect(await repo.getPaymentOrder(earlyFailure.orderId)).toMatchObject({ status: 'FAILED' });

@@ -988,11 +988,20 @@ describe('Audit 4 High Priority Findings (#67-#75 / Audit #1-#9)', () => {
       );
     });
 
+    for (const payload of [{ dailyBudget: 75 }, { dailyBudget: 10000001, confirmDailyBudget: 10000001 }]) {
+      const invalid = await app.inject({
+        method: 'PATCH',
+        url: `/api/v2/advertising/campaigns/meta-${owner.blogId}-555111`,
+        headers: { cookie: owner.cookie },
+        payload
+      });
+      expect(invalid.statusCode).toBe(400);
+    }
     const ambRes = await app.inject({
       method: 'PATCH',
       url: `/api/v2/advertising/campaigns/meta-${owner.blogId}-555111`,
       headers: { cookie: owner.cookie },
-      payload: { status: 'PAUSED', dailyBudget: 75 }
+      payload: { status: 'PAUSED', dailyBudget: 75, confirmDailyBudget: 75 }
     });
     expect(ambRes.statusCode).toBe(200);
     expect(ambRes.json().data.status).toBe('PAUSED');

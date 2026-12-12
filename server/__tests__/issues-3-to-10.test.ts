@@ -651,6 +651,12 @@ describe('Audit Remediation Issues #3 through #10 (Real SQLite D1 + API + Servic
     expect(okCount).toBe(1);
     expect(blockedCount).toBe(2);
     expect(await repo.countCouponRedemptions('VIP100')).toBe(1);
+    const free = () => app.inject({
+      method: 'POST', url: '/api/v2/billing/checkout', headers: { cookie }, payload: { plan: 'FREE' }
+    });
+    expect((await free()).statusCode).toBe(400);
+    for (let i = 0; i < 10; i++) await free();
+    expect((await free()).statusCode).toBe(429);
 
     await app.close();
   });

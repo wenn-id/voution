@@ -296,3 +296,7 @@ export async function findWorkspaceOwnerForItem<T>(
 
   return { ok: false, status: 404, error: 'Resource not found.' };
 }
+
+export function validDailyBudget(amount: unknown): amount is number {
+  return typeof amount === 'number' && Number.isFinite(amount) && amount > 0 && amount <= 10_000_000;
+}

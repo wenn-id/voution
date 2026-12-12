@@ -606,7 +606,7 @@ describe('Hardening & Universal AI Agent Connector (MCP + OpenAPI + 6-Gate Appro
       method: 'PATCH',
       url: '/api/v2/advertising/campaigns/cmp-local-1',
       headers: { authorization: `Bearer ${owner.apiToken}` },
-      payload: { status: 'PAUSED', dailyBudget: 100000 }
+      payload: { status: 'PAUSED', dailyBudget: 100000, confirmDailyBudget: 100000 }
     });
     expect(directAd.statusCode).toBe(403);
     expect(directAd.json().code).toBe('APPROVAL_REQUIRED');

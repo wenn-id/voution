@@ -1851,24 +1851,34 @@ export class MemoryPlatformRepository implements PlatformRepository {
     maxRedemptions: number;
   }): Promise<{ reserved: boolean; count: number }> {
     await this.ensureReady();
-    if (!this.data.couponRedemptions) this.data.couponRedemptions = [];
-    const normalized = params.code.trim().toUpperCase();
-    const existingForOrder = this.data.couponRedemptions.find((r) => r.orderId === params.orderId);
-    const currentCount = this.data.couponRedemptions.filter((r) => r.couponCode === normalized).length;
-    if (existingForOrder) {
-      return { reserved: true, count: currentCount };
-    }
-    if (currentCount >= params.maxRedemptions) {
-      return { reserved: false, count: currentCount };
-    }
-    this.data.couponRedemptions.push({
-      orderId: params.orderId,
-      couponCode: normalized,
-      userId: params.userId,
-      createdAt: new Date().toISOString()
+    return this.withPersistLock(async () => {
+      const code = params.code.trim().toUpperCase();
+      const cutoff = new Date(Date.now() - 24 * 3600_000).toISOString();
+      const previous = this.data.couponRedemptions ?? [];
+      const active = previous.filter(row => row.couponCode !== code || row.createdAt > cutoff ||
+        this.data.paymentOrders.some(order => order.orderId === row.orderId && order.status === 'PAID') ||
+        this.data.billingFulfillmentLocks?.some(lock => lock.orderId === row.orderId));
+      const existing = active.find(row => row.orderId === params.orderId);
+      const sameCode = active.filter(row => row.couponCode === code);
+      const insert = !existing && sameCode.length < params.maxRedemptions &&
+        !sameCode.some(row => row.userId === params.userId);
+      if (insert) active.push({
+        orderId: params.orderId, couponCode: code, userId: params.userId, createdAt: new Date().toISOString()
+      });
+      if (insert || active.length !== previous.length) {
+        this.data.couponRedemptions = active;
+        try {
+          await this.flushUnlocked();
+        } catch (error) {
+          this.data.couponRedemptions = previous;
+          throw error;
+        }
+      }
+      return {
+        reserved: insert || (existing?.couponCode === code && existing.userId === params.userId),
+        count: sameCode.length + Number(insert)
+      };
     });
-    await this.flush();
-    return { reserved: true, count: currentCount + 1 };
   }
 
   async releaseCouponRedemption(orderId: string): Promise<void> {

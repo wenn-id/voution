@@ -1,3 +1,4 @@
+import { validDailyBudget } from '../security/brandAccess.js';
 import { enforceRateLimit, type AuthContext } from '../security/authGuard.js';
 import {
   findWorkspaceOwnerForItem,
@@ -2039,6 +2040,9 @@ export async function handleMcpJsonRpc(params: {
     if (toolName === 'request_ad_campaign_approval') {
       const campaignId = typeof args.campaignId === 'string' ? args.campaignId.trim() : '';
       const nextStatus = args.nextStatus === 'ACTIVE' || args.nextStatus === 'PAUSED' ? args.nextStatus : undefined;
+      if (args.nextDailyBudget !== undefined && !validDailyBudget(args.nextDailyBudget)) {
+        return rpcResult(req.id, toolErr('INVALID_INPUT', 'Invalid daily budget.'), negotiatedProto);
+      }
       const nextDailyBudget =
         typeof args.nextDailyBudget === 'number' && Number.isFinite(args.nextDailyBudget) && args.nextDailyBudget > 0
           ? args.nextDailyBudget
@@ -2053,7 +2057,7 @@ export async function handleMcpJsonRpc(params: {
           const hit = owner.workspace.adCampaigns.find((c) => c.id === campaignId);
           return hit ? { item: hit, blogId: hit.blogId } : null;
         },
-        { requireWrite: true }
+        { requireAdmin: true }
       );
       if (!found.ok) {
         await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:ads:write', blogId: null, status: 'denied', authMethod: auth.authMethod, detail: found.error });
@@ -2649,9 +2653,15 @@ export async function handleMcpJsonRpc(params: {
       }
 
       // ---- Branch C: ad_campaign_update ----
+      if (!['OWNER', 'ADMIN'].includes(found.role)) {
+        return rpcResult(req.id, toolErr('ACCESS_DENIED', 'Brand administrator required.'), negotiatedProto);
+      }
       const campaignId = task.actionPayload?.campaignId || '';
       const nextStatus = task.actionPayload?.nextStatus;
       const nextDailyBudget = task.actionPayload?.nextDailyBudget;
+      if (nextDailyBudget !== undefined && !validDailyBudget(nextDailyBudget)) {
+        return rpcResult(req.id, toolErr('INVALID_INPUT', 'Invalid daily budget.'), negotiatedProto);
+      }
       const expectedHash = await computeActionPayloadHash('ad_campaign_update', {
         campaignId,
         ...(nextStatus !== undefined ? { nextStatus } : {}),
