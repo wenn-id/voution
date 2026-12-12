@@ -19,7 +19,8 @@
     "cf:deploy": "node scripts/cloudflare-deploy.mjs",
     "cf:dev": "npm run build && npx wrangler dev",
     "preview": "vite preview --port 4173",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:ui": "vitest run tests/ui --coverage"
   },
   "dependencies": {
     "@fastify/cookie": "^11.0.2",
@@ -34,10 +35,19 @@
     "@types/node": "^22.20.7",
     "@types/three": "^0.187.0",
     "@vitejs/plugin-vue": "^5.2.1",
+    "@vitest/coverage-v8": "5.1.2",
+    "@vue/test-utils": "2.4.11",
     "concurrently": "^9.1.2",
+    "jsdom": "31.2.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
     "vitest": "^5.1.2",
     "vue-tsc": "^3.3.14"
+  },
+  "overrides": {
+    "js-beautify": {
+      "glob": "15.0.3",
+      "minimatch": "11.0.12"
+    }
   }
 }

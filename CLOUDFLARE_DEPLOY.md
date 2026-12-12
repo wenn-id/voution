@@ -1,3 +1,14 @@
+## Deployment prerequisites
+
+Before merging, configure the GitHub production environment with required
+reviewers and restrict deployment to main. Without reviewer protection the
+release job fails closed. Pull requests run verification only.
+
+Before the first tracked migration, back up D1 and compare the remote schema
+with the committed SQL files. Wrangler records applied files in d1_migrations.
+Review any previously applied but untracked migrations before approving the
+first run. Keep applied files immutable and add new changes in numbered files.
+
 # Panduan deploy Worker cadangan Voution
 
 Produksi utama menggunakan VPS Oracle dan SQLite, dengan `voution-api.service` sebagai proses API dan scheduler. Ikuti [runbook rilis VPS](./docs/VPS_RELEASE.md) untuk rilis produksi utama. Konfigurasi Worker cadangan menyimpan `routes = []` dan `crons = []` selama VPS aktif.
@@ -8,13 +19,13 @@ Buka terminal di folder proyek ini, lalu jalankan:
 
 ```bash
 npx wrangler login
-npm run cf:deploy
+npm run cf:deploy -- --confirm-remote
 ```
 
-Apa yang dilakukan `npm run cf:deploy` secara otomatis:
+Apa yang dilakukan `npm run cf:deploy -- --confirm-remote` secara otomatis:
 1. Memastikan sesi login Cloudflare Wrangler aktif.
 2. Membuat database **Cloudflare D1** bernama `beeloft-metric-db` dan menuliskan `database_id` ke `wrangler.toml`.
-3. Menjalankan skema tabel produksi (`migrations/0001_production_schema.sql` hingga `migrations/0010_post_inventory.sql`) ke D1 remote.
+3. Menjalankan migrasi D1 yang belum tercatat dengan Wrangler.
 4. Membuat bucket **Cloudflare R2** `beeloft-metric-media` (jika R2 sudah diaktifkan di akun Cloudflare Anda via Dashboard -> R2 -> Enable R2; lalu uncomment `[[r2_buckets]]` di `wrangler.toml` untuk mengaktifkan upload multipart video hingga 1 GB & PDF carousel. Jika belum, upload media `<= 1 MB` / `<= 1.4 MB` base64 tetap berjalan otomatis memakai tabel D1 agar aman di bawah batas baris 2 MB D1).
 5. Mem-build bundle produksi frontend ke `dist/` dan men-deploy Worker dengan pengaturan rute dan Cron di `wrangler.toml`.
 

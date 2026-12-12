@@ -1,10 +1,24 @@
-import { defineConfig } from 'vite';
+import { defineConfig } from 'vitest/config';
 import vue from '@vitejs/plugin-vue';
 import { fileURLToPath, URL } from 'node:url';
 
 export default defineConfig({
   base: '/',
   plugins: [vue()],
+  test: {
+    coverage: {
+      provider: 'v8',
+      include: ['src/**/*.ts', 'src/**/*.vue'],
+      exclude: ['src/**/*.d.ts'],
+      reporter: ['text-summary', 'html'],
+      thresholds: {
+        'src/router/index.ts': { lines: 50 },
+        'src/stores/appStore.ts': { lines: 20 },
+        'src/views/OAuthConsentView.vue': { lines: 10 },
+        'src/views/app/TasksView.vue': { lines: 10 }
+      }
+    }
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,
