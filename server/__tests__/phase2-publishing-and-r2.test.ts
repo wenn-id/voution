@@ -450,6 +450,9 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
       const bodyStr = typeof init?.body === 'string' ? init.body : undefined;
       calls.push({ url, method, body: bodyStr });
 
+      if (url.includes('/publish/status/fetch/')) {
+        return Response.json({ data: { status: 'PUBLISH_COMPLETE', publicaly_available_post_id: ['tt-live'] } });
+      }
       if (url.includes('open.tiktokapis.com')) {
         return new Response(JSON.stringify({ data: { publish_id: 'tt_pub_99' }, error: { code: 'ok' } }), {
           status: 200

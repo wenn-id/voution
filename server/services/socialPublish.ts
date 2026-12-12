@@ -209,32 +209,26 @@ function toLinkedInAuthorUrn(accountId: string): string {
   return `urn:li:person:${clean}`;
 }
 
-async function pollInstagramVideoContainer(params: {
-  graphBase: string;
-  creationId: string;
-  rawToken: string;
-}): Promise<{ ok: true } | { ok: false; detail: string }> {
-  const maxAttempts = 4;
-  for (let i = 0; i < maxAttempts; i += 1) {
-    const stRes = await fetchWithTimeout(
-      `${params.graphBase}/${encodeURIComponent(params.creationId)}?fields=status_code&access_token=${encodeURIComponent(params.rawToken)}`
-    );
-    if (!stRes.ok) {
-      // If provider does not return status_code cleanly, fall through to media_publish attempt
-      return { ok: true };
-    }
-    const stJson = (await stRes.json().catch(() => ({}))) as { status_code?: string };
-    const code = (stJson.status_code || '').toUpperCase();
-    if (!code || code === 'FINISHED' || code === 'PUBLISHED') return { ok: true };
-    if (code === 'ERROR' || code === 'EXPIRED') {
-      return { ok: false, detail: `Instagram video container status ${code}` };
-    }
-    if (i < maxAttempts - 1) {
-      await sleepMs(1000);
-    }
-  }
-  return { ok: true };
+class Processing extends Error {}
+class RateLimited extends Error {
+  constructor(readonly delay: number) { super('Provider rate limit'); }
 }
+
+async function pollInstagramVideoContainer(params: {
+  graphBase: string; creationId: string; rawToken: string;
+}): Promise<{ ok: true } | { ok: false; detail: string }> {
+  const res = await fetchWithTimeout(
+    params.graphBase + '/' + encodeURIComponent(params.creationId) +
+    '?fields=status_code&access_token=' + encodeURIComponent(params.rawToken)
+  ).catch(() => null);
+  const body = res?.ok ? await res.json().catch(() => null) as { status_code?: string } | null : null;
+  const code = body?.status_code;
+  if (code === 'FINISHED') return { ok: true };
+  if (code === 'ERROR' || code === 'EXPIRED') return { ok: false, detail: 'Instagram container ' + code };
+  throw new Processing();
+}
+
+const providerFetch = fetchWithTimeout;
 
 function receiptAccountKey(r: Pick<PostDeliveryResult, 'accountId'> | undefined): string {
   return (r?.accountId || '').trim();
@@ -824,6 +818,10 @@ async function dispatchPostToConnectedNetworks(params: {
   let currentDispatchAccountId = '';
 
   const recordReceipt = (item: PostDeliveryResult) => {
+    if (item.status === 'PUBLISHED' && !item.contentRevision && !String(item.providerPostId ?? '').trim()) {
+      anyFailure = true;
+      item = { ...item, status: 'UNCONFIRMED', detail: 'Missing provider post ID. Verify before resending.' };
+    }
     // Stamp every result (failures and partial progress included) with the account it was
     // attempted on, so it is never mistaken for another account's result or progress.
     const stamped: PostDeliveryResult = {
@@ -910,6 +908,13 @@ async function dispatchPostToConnectedNetworks(params: {
         acceptedParts: []
       });
       results.push(`${net}: failed (${detail})`);
+      continue;
+    }
+    const previous = receiptMap.get(net);
+    if (previous && (previous.status === 'UNCONFIRMED' ||
+        (previous.retryAt && Date.parse(previous.retryAt) > Date.now()))) {
+      anyFailure = true;
+      results.push(net + ': ' + previous.detail);
       continue;
     }
     const currentPublished = priorPublished.get(net);
@@ -1029,6 +1034,31 @@ async function dispatchPostToConnectedNetworks(params: {
     const videoItems = effective.media.filter((m) => m.type === 'VIDEO' && Boolean(m.url));
     const docItems = effective.media.filter((m) => m.type === 'DOCUMENT' && Boolean(m.url));
 
+    const pending = receiptMap.get(net);
+    let jobId = pending?.providerJobId;
+    const containers = { ...pending?.containerIds };
+    let acceptedWrite = false;
+    const attempts = (pending?.attempts ?? 0) + 1;
+    const fetchWithTimeout = async (url: string, init: RequestInit = {}, timeout?: number) => {
+      const response = await providerFetch(url, init, timeout);
+      if (response.status === 429 && !acceptedWrite) {
+        const raw = response.headers.get('retry-after')?.trim() || '';
+        const delay = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
+        await response.body?.cancel();
+        throw new RateLimited(Math.max(60_000 * 2 ** Math.min(4, attempts - 1), delay || 0));
+      }
+      if (response.ok && init.method === 'POST') acceptedWrite = true;
+      return response;
+    };
+    const createContainer = async (key: string, url: string, init: RequestInit) => {
+      if (containers[key]) return Response.json({ id: containers[key] });
+      const res = await fetchWithTimeout(url, init);
+      if (res.ok) {
+        const data = await res.clone().json().catch(() => null) as { id?: string } | null;
+        if (data?.id) containers[key] = data.id;
+      }
+      return res;
+    };
     const recordFail = (detail: string) => {
       anyFailure = true;
       recordReceipt({
@@ -1588,7 +1618,7 @@ async function dispatchPostToConnectedNetworks(params: {
             } else {
               storyBody.image_url = slideItem.url;
             }
-            const containerRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
+            const containerRes = await createContainer('slide-' + slideIds.length, `${graphBase}/${targetNode}/media`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(storyBody)
@@ -1622,7 +1652,8 @@ async function dispatchPostToConnectedNetworks(params: {
               igStoryErr = `${slideLabel}publish HTTP ${pubRes.status}`;
               break;
             }
-            slideIds.push(pubJson.id || containerJson.id);
+            if (!pubJson.id) throw new Error('Missing provider post ID');
+            slideIds.push(pubJson.id);
             if (slideIds.length < storyItems.length) {
               recordReceipt({
                 network: net,
@@ -1686,7 +1717,7 @@ async function dispatchPostToConnectedNetworks(params: {
                       is_carousel_item: true,
                       access_token: rawToken
                     };
-              const childRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
+              const childRes = await createContainer('child-' + idx, `${graphBase}/${targetNode}/media`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(childBody)
@@ -1752,7 +1783,7 @@ async function dispatchPostToConnectedNetworks(params: {
             ) {
               reelBody.thumb_offset = Math.round(leadVideo.coverOffsetMs);
             }
-            const containerRes = await fetchWithTimeout(`${graphBase}/${targetNode}/media`, {
+            const containerRes = await createContainer('reel', `${graphBase}/${targetNode}/media`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(reelBody)
@@ -1850,7 +1881,8 @@ async function dispatchPostToConnectedNetworks(params: {
             if (!pubRes.ok) {
               recordFail(`publish HTTP ${pubRes.status}`);
             } else {
-              const publishedId = pubJson.id || creationId;
+              const publishedId = pubJson.id;
+              if (!publishedId) throw new Error('Missing provider post ID');
               if (effectiveFirstComment && publishedId) {
                 const fcRes = await fetchWithTimeout(
                   `${graphBase}/${encodeURIComponent(publishedId)}/comments`,
@@ -1965,7 +1997,7 @@ async function dispatchPostToConnectedNetworks(params: {
                     status: 'PUBLISHED',
                     detail,
                     attemptedAt: attemptIso,
-                    providerPostId: postRes.headers.get('x-restli-id') || postJson.id || mediaUrn,
+                    providerPostId: postRes.headers.get('x-restli-id') || postJson.id,
                     acceptedParts: capCheck.acceptedParts,
                     acceptedAttachmentIds: capCheck.acceptedAttachmentIds
                   });
@@ -2010,6 +2042,32 @@ async function dispatchPostToConnectedNetworks(params: {
           }
         }
       } else if (net === 'tiktok') {
+        const confirmTikTok = async (id?: string) => {
+          if (!id) throw new Error('Missing provider post ID');
+          jobId = id;
+          const res = await providerFetch('https://open.tiktokapis.com/v2/post/publish/status/fetch/', {
+            method: 'POST', headers: { Authorization: 'Bearer ' + cred.accessToken, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ publish_id: id })
+          }).catch(() => null);
+          const json = res?.ok ? await res.json().catch(() => null) as {
+            data?: { status?: string; publicaly_available_post_id?: Array<string | number>; publicly_available_post_id?: Array<string | number> }
+          } | null : null;
+          const data = json?.data;
+          if (data?.status === 'FAILED') return recordFail('TikTok rejected the upload.');
+          const postId = data?.publicaly_available_post_id?.[0] ?? data?.publicly_available_post_id?.[0];
+          if (data?.status !== 'PUBLISH_COMPLETE' || !postId) throw new Processing();
+          recordReceipt({
+            network: net, status: 'PUBLISHED', detail: 'TikTok confirmed publication',
+            attemptedAt: attemptIso, providerPostId: String(postId),
+            acceptedParts: capCheck.acceptedParts, acceptedAttachmentIds: capCheck.acceptedAttachmentIds
+          });
+          results.push('tiktok: publication confirmed');
+        };
+        if (jobId) {
+          await confirmTikTok(jobId);
+          await emitProgress();
+          continue;
+        }
         const mode = override.mode || 'DIRECT_POST';
         const privacy =
           override.privacyLevel === 'PUBLIC_TO_EVERYONE' ||
@@ -2067,17 +2125,7 @@ async function dispatchPostToConnectedNetworks(params: {
           if (!res.ok || apiErr) {
             recordFail(body.error?.message || body.error?.code || `HTTP ${res.status}`);
           } else {
-            const detail = isDraft ? 'Exported draft to TikTok Inbox' : 'Posted live (video)';
-            recordReceipt({
-              network: net,
-              status: 'PUBLISHED',
-              detail,
-              attemptedAt: attemptIso,
-              providerPostId: body.data?.publish_id,
-              acceptedParts: capCheck.acceptedParts,
-              acceptedAttachmentIds: capCheck.acceptedAttachmentIds
-            });
-            results.push(`tiktok: ${detail.toLowerCase()}`);
+            await confirmTikTok(body.data?.publish_id);
           }
         } else {
           const isDraft = mode === 'DRAFT_INBOX';
@@ -2115,19 +2163,7 @@ async function dispatchPostToConnectedNetworks(params: {
           if (!res.ok || apiErr) {
             recordFail(body.error?.message || body.error?.code || `HTTP ${res.status}`);
           } else {
-            const detail = isDraft
-              ? `Exported ${imageItems.length}-photo draft to TikTok Inbox`
-              : `Posted live (${imageItems.length}-photo carousel)`;
-            recordReceipt({
-              network: net,
-              status: 'PUBLISHED',
-              detail,
-              attemptedAt: attemptIso,
-              providerPostId: body.data?.publish_id,
-              acceptedParts: capCheck.acceptedParts,
-              acceptedAttachmentIds: capCheck.acceptedAttachmentIds
-            });
-            results.push(`tiktok: ${detail.toLowerCase()}`);
+            await confirmTikTok(body.data?.publish_id);
           }
         }
       } else if (net === 'youtube') {
@@ -2532,13 +2568,19 @@ async function dispatchPostToConnectedNetworks(params: {
         throw err;
       }
       anyFailure = true;
-      const detail = err instanceof Error ? err.message : 'network failure';
+      const processing = err instanceof Processing;
+      const retry = err instanceof RateLimited && attempts < 3 && err.delay <= 86400000;
+      const delayed = retry || (processing && attempts < 30);
+      const status = processing ? (delayed ? 'PROCESSING' : 'UNCONFIRMED') :
+        retry ? 'RETRY' : err instanceof RateLimited ? 'FAILED' : 'UNCONFIRMED';
+      const detail = status === 'PROCESSING' ? 'Awaiting provider confirmation.' :
+        status === 'RETRY' ? 'HTTP 429. Retry scheduled.' :
+        status === 'FAILED' ? 'HTTP 429. Automatic retries stopped.' :
+        'Delivery unconfirmed. Check the provider before sending again.';
       recordReceipt({
-        network: net,
-        status: 'FAILED',
-        detail,
-        attemptedAt: attemptIso,
-        acceptedParts: []
+        network: net, status, detail, attempts, providerJobId: jobId, containerIds: containers,
+        ...(delayed ? { retryAt: new Date(Date.now() + (retry ? err.delay : 60_000)).toISOString() } : {}),
+        attemptedAt: attemptIso, acceptedParts: []
       });
       results.push(`${net}: ${detail}`);
     }
@@ -2552,7 +2594,8 @@ async function dispatchPostToConnectedNetworks(params: {
   const publishedDestinations = deliveryResults.filter((d) => d.status === 'PUBLISHED');
   const allSucceeded = !anyFailure && publishedDestinations.length > 0;
   const summaryNote = results.join('; ') || 'No target network succeeded';
-  params.post.status = allSucceeded ? 'PUBLISHED' : 'FAILED';
+  const waiting = deliveryResults.some(r => r.retryAt && (r.status === 'PROCESSING' || r.status === 'RETRY'));
+  params.post.status = allSucceeded ? 'PUBLISHED' : waiting ? 'SCHEDULED' : 'FAILED';
   params.post.deliveryResults = deliveryResults;
   params.post.notes = summaryNote;
   if (!params.deferPostInventory && publishedDestinations.length > 0) {

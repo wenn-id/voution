@@ -4950,7 +4950,9 @@ export function registerProductionCoreRoutes(
         { initialUser: publishedNow ? undefined : found.owner }
       );
       if (updated?.value?.status === 200) {
-        if (updated.value.rescheduleAtIso) {
+        if (publishedNow && updated.value.post.status === 'SCHEDULED' && !updated.value.rescheduleAtIso) {
+          finalRescheduleAtIso = publishDeliveryResults?.map(r => r.retryAt || '').filter(Boolean).sort()[0] || null;
+        } else if (updated.value.rescheduleAtIso) {
           finalRescheduleAtIso = updated.value.rescheduleAtIso;
         } else {
           // Finalize scheduled_posts using the retained post's actual state so archiving an

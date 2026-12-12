@@ -563,3 +563,58 @@ it('publishes multi-slide Facebook Stories sequentially (mixed images/videos) an
   }]);
   expect(publishedSlides).toEqual(['story-ph-1', 'story-vid-2', 'story-ph-3']);
 });
+
+it('holds ambiguous writes across retry and honors bounded 429 backoff (#223, #231)', async () => {
+  const repo = REPOS[0][1]();
+  const h = await workspace(repo, 'twitter', 'delayed');
+  const state = await h.workspace();
+  const post = scheduledPost(h.blogId, 'twitter', 'delayed');
+  const dispatch = () => publishPostToConnectedNetworks({ repo, workspace: state, post });
+  const send = vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new DOMException('timeout', 'AbortError'));
+  expect((await dispatch()).deliveryResults[0].status).toBe('UNCONFIRMED');
+  expect((await dispatch()).allSucceeded).toBe(false);
+  expect(send).toHaveBeenCalledTimes(1);
+  vi.useFakeTimers({ toFake: ['Date'] });
+  post.text = 'New revision';
+  send.mockImplementation(async () => new Response('private', { status: 429, headers: { 'Retry-After': '180' } }));
+  for (let attempt = 1; attempt < 3; attempt++) {
+    const receipt = (await dispatch()).deliveryResults[0];
+    expect(receipt.status).toBe('RETRY');
+    expect(Date.parse(receipt.retryAt!) - Date.now()).toBe(180000);
+    await dispatch();
+    expect(send).toHaveBeenCalledTimes(1 + attempt);
+    vi.setSystemTime(Date.now() + 180001);
+  }
+  expect((await dispatch()).deliveryResults[0]).toMatchObject({ status: 'FAILED', attempts: 3 });
+  expect(post.notes).not.toContain('private');
+});
+
+it.each(['instagram', 'tiktok'] as const)('resumes %s video without reinitializing it (#228)', async network => {
+  const repo = REPOS[0][1]();
+  const h = await workspace(repo, network, 'processing-' + network);
+  const state = await h.workspace();
+  const post = scheduledPost(h.blogId, network, 'video');
+  post.media = [{ id: 'clip', type: 'VIDEO', url: 'https://media.example/clip.mp4' }];
+  post.networkOverrides = { instagram: { igPlacement: 'REELS' }, tiktok: { mode: 'DIRECT_POST' } };
+  vi.useFakeTimers({ toFake: ['Date'] });
+  let ready = false;
+  let starts = 0;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+    const url = String(input);
+    if (url.includes('status_code')) return Response.json({ status_code: ready ? 'FINISHED' : 'IN_PROGRESS' });
+    if (url.includes('media_publish')) return Response.json({ id: 'confirmed' });
+    if (url.includes('status/fetch')) return Response.json({ data: ready
+      ? { status: 'PUBLISH_COMPLETE', publicaly_available_post_id: ['confirmed'] }
+      : { status: 'PROCESSING_UPLOAD' } });
+    starts++;
+    return Response.json({ id: 'container', data: { publish_id: 'job' } });
+  });
+  const first = await publishPostToConnectedNetworks({ repo, workspace: state, post });
+  expect(first.deliveryResults[0].status).toBe('PROCESSING');
+  expect(first.allSucceeded).toBe(false);
+  ready = true;
+  vi.setSystemTime(Date.now() + 61000);
+  const second = await publishPostToConnectedNetworks({ repo, workspace: state, post });
+  expect(second.deliveryResults[0]).toMatchObject({ status: 'PUBLISHED', providerPostId: 'confirmed' });
+  expect(starts).toBe(1);
+});

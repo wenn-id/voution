@@ -490,6 +490,8 @@ export async function runScheduledJobs(
     }
     estStmts += dispatchedSnapshot.networks.length;
 
+    const retryAt = res.deliveryResults.filter(r => r.status === 'RETRY' || r.status === 'PROCESSING')
+      .map(r => r.retryAt || '').filter(Boolean).sort()[0];
     const finalStatus: 'PUBLISHED' | 'FAILED' = res.allSucceeded ? 'PUBLISHED' : 'FAILED';
     const notification = res.allSucceeded
       ? {
@@ -560,7 +562,8 @@ export async function runScheduledJobs(
               }
             }
           } else {
-            targetPost.status = finalStatus;
+            if (retryAt) rescheduleAtIso = retryAt;
+            targetPost.status = retryAt ? 'SCHEDULED' : finalStatus;
             targetPost.notes = res.summaryNote;
             targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, res.deliveryResults);
           }
@@ -601,7 +604,7 @@ export async function runScheduledJobs(
           fallbackIso: nowIso
         });
 
-        if (!fresh.workspace.notifications.some((n) => n.id === notification.id)) {
+        if (!retryAt && !fresh.workspace.notifications.some((n) => n.id === notification.id)) {
           fresh.workspace.notifications.unshift(notification);
         }
         fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
@@ -627,7 +630,7 @@ export async function runScheduledJobs(
     }
 
     if (res.allSucceeded) publishedCount += 1;
-    else failedCount += 1;
+    else if (!retryAt) failedCount += 1;
   }
 
   // 3. Process pending / retryable outbound Comment-to-DM automation deliveries within remaining budget
