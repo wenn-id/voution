@@ -561,6 +561,18 @@ const SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_public_studio_reports_user ON public_studio_reports(user_id)`
 ];
 
+const HARDENING_INDEX_NAMES = [
+  'idx_users_verification_token',
+  'idx_public_smartlinks_user',
+  'idx_public_studio_reports_user'
+];
+
+const HARDENING_INDEX_STATEMENTS = [
+  `CREATE INDEX IF NOT EXISTS idx_users_verification_token ON users(verification_token) WHERE verification_token IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_public_smartlinks_user ON public_smartlinks(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_public_studio_reports_user ON public_studio_reports(user_id)`
+];
+
 function defaultGlobalMeta(): PlatformGlobalMeta {
   return {
     coupons: [
@@ -668,7 +680,11 @@ export class D1PlatformRepository implements PlatformRepository {
    * rewrote and silently leaves a row behind when its compare-and-swap retries are exhausted, so
    * `APP_ENCRYPTION_KEY_PREVIOUS` may be removed only after every `notOnPrimaryKey` count is 0.
    */
-  async verifyStoredCredentialEncryption(options?: { batchSize?: number; readOnly?: boolean }): Promise<{
+  async verifyStoredCredentialEncryption(options?: {
+    batchSize?: number;
+    readOnly?: boolean;
+    allowPreviousKeys?: boolean;
+  }): Promise<{
     checked: number;
     notOnPrimaryKey: { oauthCredentials: number; totpSecrets: number; oauthApps: number };
   }> {
@@ -696,6 +712,7 @@ export class D1PlatformRepository implements PlatformRepository {
         `APP_ENCRYPTION_KEY (at least ${MIN_ENCRYPTION_KEY_LENGTH} characters) is required to verify stored credentials.`
       );
     }
+    const fallbackKeys = options?.allowPreviousKeys ? this.previousEncryptionKeys : [];
     const batchSize = Math.max(10, Math.min(200, options?.batchSize ?? 50));
     let checked = 0;
     const onPrimaryKey = async (stored: string | null | undefined): Promise<boolean> => {
@@ -703,7 +720,8 @@ export class D1PlatformRepository implements PlatformRepository {
       checked += 1;
       if (!isEncryptedValue(stored)) return false;
       try {
-        return (await decryptAtRestWithStatus(stored, primaryKey, [])).usedPrimaryKey;
+        const res = await decryptAtRestWithStatus(stored, primaryKey, fallbackKeys);
+        return options?.allowPreviousKeys ? true : res.usedPrimaryKey;
       } catch {
         return false;
       }
@@ -1049,15 +1067,20 @@ export class D1PlatformRepository implements PlatformRepository {
     }
     const initPromise = (async () => {
       const tableListSql = REQUIRED_SCHEMA_TABLES.map((name) => `'${name}'`).join(', ');
+      const indexListSql = HARDENING_INDEX_NAMES.map((name) => `'${name}'`).join(', ');
       const schemaCheck = await this.db
         .prepare(
           `SELECT COUNT(*) AS cnt,
-           (SELECT pk FROM pragma_table_info('scheduled_posts') WHERE name = 'user_id') AS scope_pk
+           (SELECT pk FROM pragma_table_info('scheduled_posts') WHERE name = 'user_id') AS scope_pk,
+           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (${indexListSql})) AS idx_cnt
            FROM sqlite_master WHERE type = 'table' AND name IN (${tableListSql})`
         )
-        .first<{ cnt: number; scope_pk: number | null }>();
+        .first<{ cnt: number; scope_pk: number | null; idx_cnt: number }>();
       if (Number(schemaCheck?.cnt ?? 0) < REQUIRED_SCHEMA_TABLES.length) {
         await this.db.batch(SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)));
+      } else if (Number(schemaCheck?.idx_cnt ?? 0) < HARDENING_INDEX_NAMES.length) {
+        // Idempotently apply newer hot-path indexes to pre-existing SQLite/D1 databases.
+        await this.db.batch(HARDENING_INDEX_STATEMENTS.map((sql) => this.db.prepare(sql)));
       }
       // Existing local installations bootstrap from code rather than Wrangler.
       if (schemaCheck?.scope_pk === 0) {
@@ -2874,6 +2897,13 @@ export class D1PlatformRepository implements PlatformRepository {
       );
       extraBinds.push(consumeResetHash, user.userId);
     }
+    const reqScheduleClaim = options?.requireScheduledPostClaim;
+    if (reqScheduleClaim?.postId && reqScheduleClaim.claimToken) {
+      extraPredicates.push(
+        `EXISTS (SELECT 1 FROM scheduled_posts WHERE post_id = ? AND user_id = ? AND claim_token = ?)`
+      );
+      extraBinds.push(reqScheduleClaim.postId, user.userId, reqScheduleClaim.claimToken);
+    }
     const extraWhereClause = extraPredicates.length > 0 ? ` AND ${extraPredicates.join(' AND ')}` : '';
     const revStmt =
       expectedVersion === 0
@@ -3327,6 +3357,15 @@ export class D1PlatformRepository implements PlatformRepository {
           .first<{ ok: number }>();
         if (!rst) {
           throw new SavePreconditionError('RESET_TOKEN_CONSUMED', 'Password reset token was already used or expired.');
+        }
+      }
+      if (reqScheduleClaim?.postId && reqScheduleClaim.claimToken) {
+        const claimRow = await this.db
+          .prepare('SELECT 1 AS ok FROM scheduled_posts WHERE post_id = ? AND user_id = ? AND claim_token = ?')
+          .bind(reqScheduleClaim.postId, user.userId, reqScheduleClaim.claimToken)
+          .first<{ ok: number }>();
+        if (!claimRow) {
+          throw new SavePreconditionError('SCHEDULE_CLAIM_LOST', 'Scheduled post publish claim is no longer held.');
         }
       }
       throw new WorkspaceConflictError(user.userId);
@@ -5451,7 +5490,7 @@ export class D1PlatformRepository implements PlatformRepository {
     orderId: string,
     staleSeconds = 60,
     explicitClaimToken?: string
-  ): Promise<'claimed' | 'already_paid' | 'in_progress' | 'not_found'> {
+  ): Promise<'claimed' | 'already_paid' | 'already_reversed' | 'in_progress' | 'not_found'> {
     await this.ensureReady();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -5467,7 +5506,7 @@ export class D1PlatformRepository implements PlatformRepository {
           `INSERT OR IGNORE INTO billing_fulfillment_locks (order_id, claim_token, claimed_at)
            SELECT order_id, ?, ?
            FROM payment_orders
-           WHERE order_id = ? AND status != 'PAID'`
+           WHERE order_id = ? AND status NOT IN ('PAID', 'REVERSED')`
         )
         .bind(claimToken, nowIso, orderId),
       this.db.prepare('SELECT status FROM payment_orders WHERE order_id = ?').bind(orderId),
@@ -5481,6 +5520,7 @@ export class D1PlatformRepository implements PlatformRepository {
     const orderRow = orderRes?.results?.[0];
     if (!orderRow) return 'not_found';
     if (String(orderRow.status) === 'PAID') return 'already_paid';
+    if (String(orderRow.status) === 'REVERSED') return 'already_reversed';
     if (String(lockRes?.results?.[0]?.claim_token || '') === claimToken) return 'claimed';
     return 'in_progress';
   }
@@ -5492,7 +5532,7 @@ export class D1PlatformRepository implements PlatformRepository {
   ): Promise<boolean> {
     await this.ensureReady();
     if (claimToken) {
-      const guard = `EXISTS (SELECT 1 FROM billing_fulfillment_locks WHERE order_id = ? AND claim_token = ?)`;
+      const guard = `status != 'REVERSED' AND EXISTS (SELECT 1 FROM billing_fulfillment_locks WHERE order_id = ? AND claim_token = ?)`;
       const results = await this.db.batch([
         this.db
           .prepare(
@@ -5515,18 +5555,19 @@ export class D1PlatformRepository implements PlatformRepository {
       const updated = (results[0] as { results?: unknown[] } | undefined)?.results?.length ?? 0;
       return updated > 0;
     }
-    await this.db.batch([
+    const results = await this.db.batch([
       this.db
-        .prepare("UPDATE payment_orders SET status = 'PAID', paid_at = ? WHERE order_id = ?")
+        .prepare("UPDATE payment_orders SET status = 'PAID', paid_at = ? WHERE order_id = ? AND status != 'REVERSED' RETURNING order_id")
         .bind(paidAt, orderId),
       this.db.prepare(
         `INSERT OR IGNORE INTO coupon_redemptions (order_id, coupon_code, user_id, created_at)
          SELECT order_id, coupon_code, user_id, ? FROM payment_orders
-         WHERE order_id = ? AND coupon_code IS NOT NULL`
+         WHERE order_id = ? AND coupon_code IS NOT NULL AND status != 'REVERSED'`
       ).bind(paidAt, orderId),
       this.db.prepare('DELETE FROM billing_fulfillment_locks WHERE order_id = ?').bind(orderId)
     ]);
-    return true;
+    const updated = (results[0] as { results?: unknown[] } | undefined)?.results?.length ?? 0;
+    return updated > 0;
   }
 
   async failPendingPaymentOrder(orderId: string, status: 'FAILED' | 'EXPIRED'): Promise<string | null> {
@@ -5542,6 +5583,37 @@ export class D1PlatformRepository implements PlatformRepository {
       ).bind(status, orderId)
     ]);
     return (update as { results?: Array<{ coupon_code: string | null }> }).results?.[0]?.coupon_code ?? null;
+  }
+
+  async markPaymentOrderReversed(
+    orderId: string
+  ): Promise<{ couponCode: string | null; previousStatus: PaymentOrderRow['status'] | null }> {
+    await this.ensureReady();
+    const results = await this.db.batch([
+      this.db
+        .prepare('SELECT status, coupon_code FROM payment_orders WHERE order_id = ?')
+        .bind(orderId),
+      this.db
+        .prepare('DELETE FROM billing_fulfillment_locks WHERE order_id = ?')
+        .bind(orderId),
+      this.db
+        .prepare(
+          `DELETE FROM coupon_redemptions
+           WHERE order_id = ?
+             AND EXISTS (SELECT 1 FROM payment_orders WHERE order_id = ? AND status != 'PAID')`
+        )
+        .bind(orderId, orderId),
+      this.db
+        .prepare("UPDATE payment_orders SET status = 'REVERSED' WHERE order_id = ?")
+        .bind(orderId)
+    ]);
+    const prev = (
+      results[0] as { results?: Array<{ status?: string; coupon_code?: string | null }> } | undefined
+    )?.results?.[0];
+    return {
+      couponCode: prev?.coupon_code ?? null,
+      previousStatus: (prev?.status as PaymentOrderRow['status'] | undefined) ?? null
+    };
   }
 
   async releasePaymentOrderFulfillment(orderId: string, claimToken?: string): Promise<void> {
@@ -5632,6 +5704,15 @@ export class D1PlatformRepository implements PlatformRepository {
         invoice.status === 'REFUNDED' ? 'REFUNDED' : 'PAID',
         invoice.createdAt || nowIso
       )
+      .run();
+  }
+
+  async markInvoiceRefunded(orderId: string): Promise<void> {
+    await this.ensureReady();
+    if (!orderId) return;
+    await this.db
+      .prepare("UPDATE invoices SET status = 'REFUNDED' WHERE order_id = ? OR id = ?")
+      .bind(orderId, `INV-${orderId}`)
       .run();
   }
 

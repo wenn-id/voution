@@ -419,6 +419,7 @@ export function createVoutioMediaServer(options) {
   // Serial FIFO queue so at most 1 ffmpeg transcode runs at once (keeps CPU/RAM polite for sibling services)
   let activeFfmpegJobs = 0;
   const ffmpegQueue = [];
+  const pendingRecoveryIds = [];
   const pendingVideoJobs = new Map();
   const pendingYoutubeUploads = new Map();
 
@@ -470,8 +471,29 @@ export function createVoutioMediaServer(options) {
     });
   }
 
+  function pumpPendingRecovery() {
+    while (pendingRecoveryIds.length > 0 && ffmpegQueue.length < maxFfmpegQueue) {
+      const nextId = pendingRecoveryIds.shift();
+      if (!nextId || pendingVideoJobs.has(nextId)) continue;
+      void processVideoObject(nextId, { isRecovery: true }).catch((error) => {
+        if (error?.statusCode === 503) {
+          if (!pendingRecoveryIds.includes(nextId)) {
+            pendingRecoveryIds.unshift(nextId);
+          }
+          return;
+        }
+        console.error('[voutio-media] failed to recover video job:', nextId, error?.message);
+      });
+    }
+  }
+
   function drainFfmpegQueue() {
-    if (activeFfmpegJobs >= 1 || ffmpegQueue.length === 0) return;
+    if (activeFfmpegJobs >= 1 || ffmpegQueue.length === 0) {
+      if (activeFfmpegJobs === 0 && ffmpegQueue.length === 0) {
+        pumpPendingRecovery();
+      }
+      return;
+    }
     const next = ffmpegQueue.shift();
     activeFfmpegJobs += 1;
     Promise.resolve()
@@ -480,11 +502,13 @@ export function createVoutioMediaServer(options) {
         (val) => {
           activeFfmpegJobs -= 1;
           next.resolve(val);
+          pumpPendingRecovery();
           drainFfmpegQueue();
         },
         (err) => {
           activeFfmpegJobs -= 1;
           next.reject(err);
+          pumpPendingRecovery();
           drainFfmpegQueue();
         }
       );
@@ -547,11 +571,12 @@ export function createVoutioMediaServer(options) {
       if (!MEDIA_ID_RE.test(id)) continue;
       const meta = await readMetaJson(path.join(objectsDir, entry));
       if (meta?.processingStatus === 'queued' || meta?.processingStatus === 'processing') {
-        void processVideoObject(id).catch((error) => {
-          console.error('[voutio-media] failed to recover video job:', id, error?.message);
-        });
+        if (!pendingRecoveryIds.includes(id)) {
+          pendingRecoveryIds.push(id);
+        }
       }
     }
+    pumpPendingRecovery();
   }
 
   async function processVideoObjectOnce(id, opts = {}) {
@@ -580,10 +605,13 @@ export function createVoutioMediaServer(options) {
     }
 
     if (ffmpegQueue.length >= maxFfmpegQueue) {
-      meta.processingStatus = 'error';
-      meta.processingError = 'Video transcode queue is full. Please retry shortly.';
-      await writeMetaAtomic(metaPath, meta);
-      throw Object.assign(new Error(meta.processingError), { statusCode: 503 });
+      const fullMsg = 'Video transcode queue is full. Please retry shortly.';
+      if (!opts.isRecovery) {
+        meta.processingStatus = 'error';
+        meta.processingError = fullMsg;
+        await writeMetaAtomic(metaPath, meta);
+      }
+      throw Object.assign(new Error(fullMsg), { statusCode: 503 });
     }
 
     meta.processingStatus = 'queued';
@@ -759,7 +787,7 @@ export function createVoutioMediaServer(options) {
       }
       });
     } catch (queueErr) {
-      if (queueErr?.statusCode === 503) {
+      if (queueErr?.statusCode === 503 && !opts.isRecovery) {
         const latest = (await readMetaJson(metaPath, meta)) || meta;
         latest.processingStatus = 'error';
         latest.processingError =
@@ -1058,9 +1086,15 @@ export function createVoutioMediaServer(options) {
         await fsp.rm(entryPath, { force: true }).catch(() => {});
         removedTmpDirs += 1;
       } else if (st.isFile() && /^youtube-[a-f0-9]{64}\.json$/.test(name) &&
-          now - st.mtimeMs > 24 * 60 * 60 * 1000 &&
           !pendingYoutubeUploads.has(name.slice(8, -5))) {
-        await fsp.rm(entryPath, { force: true }).catch(() => {});
+        // Keep completed idempotency receipts for 30 days so manual retries never duplicate an uploaded video;
+        // expire incomplete resumable upload sessions after 24 hours.
+        const ytState = await readMetaJson(entryPath, null);
+        const isCompletedReceipt = Boolean(ytState?.result?.id);
+        const maxAgeMs = isCompletedReceipt ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+        if (now - st.mtimeMs > maxAgeMs) {
+          await fsp.rm(entryPath, { force: true }).catch(() => {});
+        }
       }
     }
 

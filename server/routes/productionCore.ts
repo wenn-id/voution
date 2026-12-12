@@ -948,9 +948,14 @@ export function registerProductionCoreRoutes(
       const recorded = await runAtomicUserMutation(
         repo,
         user.userId,
-        (fresh) => {
+        async (fresh) => {
+          let passwordChangedDuringLogin = false;
           if (fresh.passwordHash !== verifiedHash || fresh.passwordSalt !== verifiedSalt) {
-            return { save: false, value: { replayed: false, staleCredential: true } };
+            const stillMatches = await verifyPassword(password, fresh.passwordHash, fresh.passwordSalt);
+            if (!stillMatches) {
+              return { save: false, value: { replayed: false, staleCredential: true } };
+            }
+            passwordChangedDuringLogin = true;
           }
           if (acceptedTotpStep !== null) {
             const prevStep =
@@ -962,11 +967,13 @@ export function registerProductionCoreRoutes(
             }
             fresh.workspace.user.lastTotpStep = acceptedTotpStep;
           }
-          if (upgraded) {
+          const applyUpgrade = Boolean(upgraded && !passwordChangedDuringLogin && needsPasswordRehash(fresh.passwordHash));
+          if (applyUpgrade && upgraded) {
             fresh.passwordHash = upgraded.hashHex;
             fresh.passwordSalt = upgraded.saltHex;
           }
-          return { save: true, value: { replayed: false, staleCredential: false } };
+          const shouldSave = applyUpgrade || acceptedTotpStep !== null;
+          return { save: shouldSave, value: { replayed: false, staleCredential: false } };
         },
         { initialUser: user, hydration: { chunks: 'none' } }
       );
@@ -1693,15 +1700,31 @@ export function registerProductionCoreRoutes(
       return { ok: true, alreadyVerified: true, verificationEmailSent: false };
     }
     const freshToken = randomToken('vrf', 20);
+    const freshTokenStoredHash = `sha256:${await sha256Hex(freshToken)}`;
     const expiresAt = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
     const updated = await runAtomicUserMutation(
       repo,
       auth.user.userId,
       (fresh) => {
-        if (fresh.emailVerified) return { save: false, value: { alreadyVerified: true as const, email: fresh.email } };
+        if (fresh.emailVerified) {
+          return {
+            save: false,
+            value: {
+              alreadyVerified: true as const,
+              email: fresh.email,
+              prevToken: null as string | null,
+              prevExpiresAt: null as string | null
+            }
+          };
+        }
+        const prevToken = fresh.verificationToken;
+        const prevExpiresAt = fresh.workspace.user.verificationTokenExpiresAt ?? null;
         fresh.verificationToken = freshToken;
         fresh.workspace.user.verificationTokenExpiresAt = expiresAt;
-        return { save: true, value: { alreadyVerified: false as const, email: fresh.email } };
+        return {
+          save: true,
+          value: { alreadyVerified: false as const, email: fresh.email, prevToken, prevExpiresAt }
+        };
       },
       { initialUser: auth.user, hydration: { chunks: 'none' } }
     );
@@ -1723,6 +1746,31 @@ export function registerProductionCoreRoutes(
         footerNote: 'You requested a fresh email verification link from your Voution workspace.'
       })
     });
+    const prevExpiresMs = updated.value.prevExpiresAt ? Date.parse(updated.value.prevExpiresAt) : Number.NaN;
+    const prevStillValid = Boolean(
+      updated.value.prevToken &&
+        (!updated.value.prevExpiresAt || !Number.isFinite(prevExpiresMs) || prevExpiresMs > Date.now())
+    );
+    if (!delivery.delivered && prevStillValid && updated.value.prevToken) {
+      // Conditionally restore a still-valid previous verification token only if the account is
+      // still unverified and no newer resend replaced the failed token in the meantime.
+      const prevToken = updated.value.prevToken;
+      const prevExpiresAt = updated.value.prevExpiresAt;
+      await runAtomicUserMutation(
+        repo,
+        auth.user.userId,
+        (fresh) => {
+          if (fresh.emailVerified) return { save: false, value: false };
+          const stillMatchesFailed =
+            fresh.verificationToken === freshTokenStoredHash || fresh.verificationToken === freshToken;
+          if (!stillMatchesFailed) return { save: false, value: false };
+          fresh.verificationToken = prevToken;
+          fresh.workspace.user.verificationTokenExpiresAt = prevExpiresAt;
+          return { save: true, value: true };
+        },
+        { hydration: { chunks: 'none' } }
+      ).catch(() => undefined);
+    }
     return { ok: true, alreadyVerified: false, verificationEmailSent: delivery.delivered };
   });
 
@@ -2702,37 +2750,40 @@ export function registerProductionCoreRoutes(
       reply.code(400);
       return { error: parsed.error };
     }
-    if (auth.authMethod !== 'session') {
-      const currentConfig = resolveBrandAlertConfig(access.brand);
-      const currentWebhook = (currentConfig.webhookUrl || '').trim();
-      const nextWebhook = (parsed.config.webhookUrl || '').trim();
-      const changesWebhook = Boolean(nextWebhook && nextWebhook !== currentWebhook);
-      const enablesEmail = Boolean(parsed.config.emailEnabled && !currentConfig.emailEnabled);
-      if (changesWebhook || enablesEmail) {
-        reply.code(403);
-        return {
-          code: 'HUMAN_SESSION_REQUIRED',
-          error:
-            'Configuring external alert destinations (webhookUrl or email delivery) requires a signed-in human browser session; API tokens may only adjust alert thresholds.'
-        };
-      }
-    }
     const updated = await runAtomicUserMutation(
       repo,
       access.owner.userId,
       (fresh) => {
         const target = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
-        if (!target) return { save: false, value: null };
+        if (!target) return { save: false, value: { status: 404 as const } };
+        if (auth.authMethod !== 'session') {
+          const currentConfig = resolveBrandAlertConfig(target);
+          const currentWebhook = (currentConfig.webhookUrl || '').trim();
+          const nextWebhook = (parsed.config.webhookUrl || '').trim();
+          const changesWebhook = Boolean(nextWebhook && nextWebhook !== currentWebhook);
+          const enablesEmail = Boolean(parsed.config.emailEnabled && !currentConfig.emailEnabled);
+          if (changesWebhook || enablesEmail) {
+            return { save: false, value: { status: 403 as const } };
+          }
+        }
         target.alertConfig = parsed.config;
-        return { save: true, value: target.alertConfig };
+        return { save: true, value: { status: 200 as const, config: target.alertConfig } };
       },
       { initialUser: access.owner, hydration: { chunks: 'none' } }
     );
-    if (!updated?.value) {
+    if (updated?.value?.status === 403) {
+      reply.code(403);
+      return {
+        code: 'HUMAN_SESSION_REQUIRED',
+        error:
+          'Configuring external alert destinations (webhookUrl or email delivery) requires a signed-in human browser session; API tokens may only adjust alert thresholds.'
+      };
+    }
+    if (!updated?.value || updated.value.status !== 200) {
       reply.code(404);
       return { error: 'Brand not found.' };
     }
-    return { data: updated.value };
+    return { data: updated.value.config };
   });
 
   app.post('/api/v2/brands/:blogId/alerts/test', async (req, reply) => {
@@ -3000,6 +3051,7 @@ export function registerProductionCoreRoutes(
       repo.listOAuthCredentialsByBlog(brand.blogId)
     ]);
     const credByNetwork = new Map(storedCredentials.map((c) => [c.network, c]));
+    const canSeeTrackingKey = access.role !== 'CLIENT_REVIEWER';
     const enriched = Object.values(brandConnections).map((conn) => {
       if (conn.network === 'web' && (conn.connected || hasLiveWebEvents)) {
         return {
@@ -3007,7 +3059,7 @@ export function registerProductionCoreRoutes(
           connected: true,
           verified: true,
           authMode: 'tracker' as const,
-          accountId: conn.accountId || brand.trackingKey || `web-${brand.blogId}`,
+          accountId: conn.accountId || (canSeeTrackingKey ? brand.trackingKey : null) || `web-${brand.blogId}`,
           accountHandle: conn.accountHandle || brand.websiteDomain || 'Live tracker connected'
         };
       }
@@ -3028,7 +3080,7 @@ export function registerProductionCoreRoutes(
     });
     return {
       data: enriched,
-      trackingKey: brand.trackingKey,
+      ...(canSeeTrackingKey ? { trackingKey: brand.trackingKey } : {}),
       websiteDomain: brand.websiteDomain || ''
     };
   });
@@ -5675,7 +5727,8 @@ export function registerProductionCoreRoutes(
       .slice(0, 64);
 
   const validateSmartLinkThemePatch = (
-    rawTheme: unknown
+    rawTheme: unknown,
+    currentTheme?: SmartLink['theme']
   ): { ok: true; patch: Partial<SmartLink['theme']> } | { ok: false; error: string } => {
     if (!rawTheme || typeof rawTheme !== 'object' || Array.isArray(rawTheme)) {
       return { ok: false, error: 'theme must be an object with valid hex color strings.' };
@@ -5691,11 +5744,17 @@ export function registerProductionCoreRoutes(
       if (!allowedKeys.includes(key as keyof SmartLink['theme'])) {
         return { ok: false, error: `Unsupported SmartLink theme property "${key}".` };
       }
+      const typedKey = key as keyof SmartLink['theme'];
       const val = rec[key];
-      if (typeof val !== 'string' || !SMARTLINK_HEX_COLOR_RE.test(val.trim())) {
+      if (typeof val !== 'string') {
         return { ok: false, error: `SmartLink theme.${key} must be a valid hex color (e.g. #ffffff).` };
       }
-      patch[key as keyof SmartLink['theme']] = val.trim();
+      const trimmed = val.trim();
+      const unchangedLegacy = Boolean(currentTheme && trimmed === currentTheme[typedKey]);
+      if (!unchangedLegacy && !SMARTLINK_HEX_COLOR_RE.test(trimmed)) {
+        return { ok: false, error: `SmartLink theme.${key} must be a valid hex color (e.g. #ffffff).` };
+      }
+      patch[typedKey] = trimmed;
     }
     return { ok: true, patch };
   };
@@ -5793,7 +5852,7 @@ export function registerProductionCoreRoutes(
 
     let nextThemePatch: Partial<SmartLink['theme']> | null = null;
     if (body.theme !== undefined) {
-      const checkedTheme = validateSmartLinkThemePatch(body.theme);
+      const checkedTheme = validateSmartLinkThemePatch(body.theme, current.theme);
       if (!checkedTheme.ok) {
         reply.code(400);
         return { error: checkedTheme.error };

@@ -1772,34 +1772,24 @@ export async function handleMcpJsonRpc(params: {
         await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:alerts:write', blogId: access.brand.blogId, status: 'error', authMethod: auth.authMethod, detail: parsed.error });
         return rpcResult(req.id, toolErr('INVALID_ALERT_CONFIG', parsed.error), negotiatedProto);
       }
-      if (auth.authMethod !== 'session') {
-        const currentConfig = resolveBrandAlertConfig(access.brand);
-        const currentWebhook = (currentConfig.webhookUrl || '').trim();
-        const nextWebhook = (parsed.config.webhookUrl || '').trim();
-        const changesWebhook = Boolean(nextWebhook && nextWebhook !== currentWebhook);
-        const enablesEmail = Boolean(parsed.config.emailEnabled && !currentConfig.emailEnabled);
-        if (changesWebhook || enablesEmail) {
-          const msg =
-            'Configuring external alert destinations (webhookUrl or email delivery) requires a signed-in human browser session; AI agents may only adjust alert thresholds.';
-          await recordAudit({
-            repo,
-            userId: user.userId,
-            tool: toolName,
-            scope: 'mcp:alerts:write',
-            blogId: access.brand.blogId,
-            status: 'denied',
-            authMethod: auth.authMethod,
-            detail: msg
-          });
-          return rpcResult(req.id, toolErr('HUMAN_SESSION_REQUIRED', msg), negotiatedProto);
-        }
-      }
+      const humanSessionMsg =
+        'Configuring external alert destinations (webhookUrl or email delivery) requires a signed-in human browser session; AI agents may only adjust alert thresholds.';
       const updated = await runAtomicUserMutation(
         repo,
         access.owner.userId,
         (fresh) => {
           const target = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
-          if (!target) return { save: false, value: null };
+          if (!target) return { save: false, value: { outcome: 'not_found' as const } };
+          if (auth.authMethod !== 'session') {
+            const currentConfig = resolveBrandAlertConfig(target);
+            const currentWebhook = (currentConfig.webhookUrl || '').trim();
+            const nextWebhook = (parsed.config.webhookUrl || '').trim();
+            const changesWebhook = Boolean(nextWebhook && nextWebhook !== currentWebhook);
+            const enablesEmail = Boolean(parsed.config.emailEnabled && !currentConfig.emailEnabled);
+            if (changesWebhook || enablesEmail) {
+              return { save: false, value: { outcome: 'denied' as const } };
+            }
+          }
           target.alertConfig = parsed.config;
           if (fresh.userId === user.userId) {
             appendMcpAuditEntry(fresh.workspace, {
@@ -1811,10 +1801,23 @@ export async function handleMcpJsonRpc(params: {
               detail: `Updated proactive alert config (enabled=${parsed.config.enabled})`
             });
           }
-          return { save: true, value: target.alertConfig };
+          return { save: true, value: { outcome: 'ok' as const, config: target.alertConfig } };
         },
         { initialUser: access.owner, hydration: { chunks: 'none' } }
       );
+      if (updated?.value?.outcome === 'denied') {
+        await recordAudit({
+          repo,
+          userId: user.userId,
+          tool: toolName,
+          scope: 'mcp:alerts:write',
+          blogId: access.brand.blogId,
+          status: 'denied',
+          authMethod: auth.authMethod,
+          detail: humanSessionMsg
+        });
+        return rpcResult(req.id, toolErr('HUMAN_SESSION_REQUIRED', humanSessionMsg), negotiatedProto);
+      }
       if (access.owner.userId !== user.userId) {
         await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:alerts:write', blogId: access.brand.blogId, status: 'ok', authMethod: auth.authMethod, detail: 'Updated proactive alert config' });
       }
@@ -1823,7 +1826,7 @@ export async function handleMcpJsonRpc(params: {
         toolOk({
           ok: true,
           blogId: access.brand.blogId,
-          config: updated?.value ? maskAlertConfigForMcp(updated.value) : null
+          config: updated?.value?.outcome === 'ok' ? maskAlertConfigForMcp(updated.value.config) : null
         }),
         negotiatedProto
       );

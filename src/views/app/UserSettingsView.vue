@@ -1039,13 +1039,18 @@ async function resendVerificationEmail(): Promise<void> {
   savedMsg.value = '';
   errMsg.value = '';
   try {
-    const res = await apiRequest<{ message?: string; emailDelivered?: boolean }>(
-      '/api/v2/auth/resend-verification',
-      { method: 'POST' }
-    );
-    if (res.emailDelivered === false) {
+    const res = await apiRequest<{
+      ok?: boolean;
+      alreadyVerified?: boolean;
+      verificationEmailSent?: boolean;
+      message?: string;
+    }>('/api/v2/auth/resend-verification', { method: 'POST' });
+    if (res.alreadyVerified) {
+      await store.bootstrap();
+      savedMsg.value = 'Your email address is already verified.';
+    } else if (res.verificationEmailSent === false) {
       errMsg.value =
-        'Verification token was refreshed, but the email could not be delivered right now. Please try again later.';
+        'Unable to deliver the verification email right now. Your previous verification link remains active if unexpired; please try again later.';
     } else {
       savedMsg.value = res.message || 'Verification email sent. Please check your inbox.';
     }

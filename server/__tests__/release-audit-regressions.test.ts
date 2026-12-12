@@ -425,7 +425,7 @@ it('retries coupon count synchronization on repeated failure webhooks without re
   };
 
   // First webhook fails the order and deletes the reservation, then simulates a transient sync failure
-  const saveMetaSpy = vi.spyOn(repo, 'saveGlobalMeta').mockRejectedValueOnce(new Error('transient db write error'));
+  const saveMetaSpy = vi.spyOn(repo, 'updateGlobalMeta').mockRejectedValueOnce(new Error('transient db write error'));
   const raw = makePayload('ord_retry_sync');
   await expect(handleStripeWebhook({
     repo, env: { STRIPE_WEBHOOK_SECRET: secret }, rawBody: raw, signatureHeader: await sign(raw)

@@ -25,7 +25,7 @@ const KNOWN_OAUTH_MESSAGES = new Set<string>([
 export function sanitizeNextPath(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 512) return '';
+  if (!trimmed || trimmed.length > 2048) return '';
   if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
     return '';
   }

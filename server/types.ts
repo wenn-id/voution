@@ -297,6 +297,13 @@ export interface Brand {
   } | null;
 }
 
+export interface ActivePlanFundingEntry {
+  orderId: string;
+  plan: 'FREE' | 'STARTER' | 'ADVANCED' | 'ENTERPRISE_CUSTOM';
+  startMs: number;
+  endMs: number;
+}
+
 export interface UserProfile {
   userId: number;
   email: string;
@@ -321,8 +328,14 @@ export interface UserProfile {
   creditedOrderIds?: string[];
   /** Order IDs currently funding the active paid subscription term (reset on plan change, appended on same-plan extension). */
   activeFundingOrderIds?: string[];
+  /** Per-order term boundaries funding the active subscription so reversing one order preserves any remaining order's paid time. */
+  activeFundingTerms?: ActivePlanFundingEntry[];
+  /** ISO-8601 expiry floor from an independent backoffice grant so historical order refunds never cancel the grant. */
+  planGrantFloorUntil?: string | null;
   /** Order IDs marked refunded or disputed so late settlement cannot credit them and webhook retries stay idempotent. */
   reversedOrderIds?: string[];
+  /** Pending session-revocation flag set when demoting an ADMIN so failed cleanup retries safely without logging out unchanged USERs. */
+  adminDemotionRevocationPending?: boolean;
   apiToken: string;
   /** Masked display prefix for static API token (e.g. `bm_live_1001_a1b2...`); raw token is never stored in workspace_json. */
   apiTokenPrefix?: string | null;
@@ -1827,12 +1840,14 @@ export interface SaveUserOptions {
   deleteAllPasswordResetsForUser?: boolean;
   /** Atomically upserts this OAuth credential row in the same transaction as the user workspace commit. */
   upsertOAuthCredential?: OAuthCredentialRow;
+  /** Commit succeeds ONLY if scheduled_posts still holds this claimToken for postId and userId. */
+  requireScheduledPostClaim?: { postId: string; claimToken: string };
 }
 
 export class SavePreconditionError extends Error {
-  readonly code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED';
+  readonly code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED' | 'SCHEDULE_CLAIM_LOST';
 
-  constructor(code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED', message?: string) {
+  constructor(code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED' | 'SCHEDULE_CLAIM_LOST', message?: string) {
     super(message || code);
     this.name = 'SavePreconditionError';
     this.code = code;
@@ -1983,7 +1998,7 @@ export interface PaymentOrderRow {
   provider: 'midtrans' | 'stripe' | 'coupon_100';
   providerRef: string | null;
   checkoutUrl: string | null;
-  status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+  status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED' | 'REVERSED';
   couponCode: string | null;
   createdAt: string;
   paidAt: string | null;
@@ -2010,7 +2025,18 @@ export interface PlatformGlobalMeta {
   aiProviderConfig?: AiProviderAdminConfig;
   /** Bounded map of Stripe payment_intent ID -> orderId for refund and dispute reconciliation. */
   stripePaymentIntentOrders?: Record<string, string>;
-  /** Bounded map of Meta data-deletion confirmationCode -> durable deletion status record. */
+  /** Outstanding Meta data-deletion requests (never evicted while PENDING). */
+  metaDataDeletionPending?: Record<
+    string,
+    {
+      confirmationCode: string;
+      providerUserId: string;
+      status: 'PENDING';
+      requestedAt: string;
+      updatedAt: string;
+    }
+  >;
+  /** Bounded archive of resolved Meta data-deletion requests (and legacy map). */
   metaDataDeletionRequests?: Record<
     string,
     {
@@ -2019,6 +2045,8 @@ export interface PlatformGlobalMeta {
       status: 'PENDING' | 'COMPLETED';
       requestedAt: string;
       updatedAt: string;
+      completedAt?: string;
+      resolutionNote?: string;
     }
   >;
 }
@@ -2357,6 +2385,7 @@ export interface PlatformRepository {
   }): Promise<MaintenanceStepSummary>;
 
   recordInvoice(invoice: InvoiceItem): Promise<void>;
+  markInvoiceRefunded(orderId: string): Promise<void>;
   listInvoices(limit?: number): Promise<InvoiceItem[]>;
   listInvoicesPage(options?: { limit?: number; offset?: number }): Promise<{
     items: InvoiceItem[];
@@ -2398,13 +2427,16 @@ export interface PlatformRepository {
     orderId: string,
     staleSeconds?: number,
     claimToken?: string
-  ): Promise<'claimed' | 'already_paid' | 'in_progress' | 'not_found'>;
+  ): Promise<'claimed' | 'already_paid' | 'already_reversed' | 'in_progress' | 'not_found'>;
   completePaymentOrderFulfillment(
     orderId: string,
     paidAt: string,
     claimToken?: string
   ): Promise<boolean>;
   failPendingPaymentOrder(orderId: string, status: 'FAILED' | 'EXPIRED'): Promise<string | null>;
+  markPaymentOrderReversed(
+    orderId: string
+  ): Promise<{ couponCode: string | null; previousStatus: PaymentOrderRow['status'] | null }>;
   releasePaymentOrderFulfillment(orderId: string, claimToken?: string): Promise<void>;
   reserveCouponRedemption(params: {
     code: string;

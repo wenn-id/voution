@@ -73,10 +73,18 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     expect(validatePasswordPolicy('a'.repeat(129)).ok).toBe(false);
     expect(validatePasswordPolicy('StrongPass123!').ok).toBe(true);
 
-    // Existing legacy >128-char passwords must remain verifiable even though new ones are capped at 128
+    // Existing unprefixed legacy >128-char passwords must remain verifiable even though new ones are capped at 128
     const legacyLong = 'L'.repeat(129);
-    const legacyHashed = await hashPassword(legacyLong);
-    expect(await verifyPassword(legacyLong, legacyHashed.hashHex, legacyHashed.saltHex)).toBe(true);
+    const legacySaltBuf = crypto.randomBytes(16);
+    const legacySaltHex = legacySaltBuf.toString('hex');
+    const legacyUnprefixedHash = crypto
+      .pbkdf2Sync(legacyLong, legacySaltBuf, 100_000, 32, 'sha256')
+      .toString('hex');
+    expect(needsPasswordRehash(legacyUnprefixedHash)).toBe(true);
+    expect(await verifyPassword(legacyLong, legacyUnprefixedHash, legacySaltHex)).toBe(true);
+
+    // hashPassword rejects iteration counts outside verifyPassword's supported bounds
+    await expect(hashPassword('StrongPass123!', undefined, 9_999)).rejects.toThrow(RangeError);
 
     const hashed = await hashPassword('StrongPass123!');
     expect(hashed.hashHex.startsWith('pbkdf2_sha256$100000$')).toBe(true);
@@ -313,6 +321,15 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     });
     expect(cpnDup.statusCode).toBe(409);
 
+    // Overlong coupon code (>40 chars) is rejected with 400 rather than truncated
+    const cpnLong = await app.inject({
+      method: 'POST',
+      url: '/api/v2/backoffice/coupons',
+      headers: { cookie, origin: 'https://voution.com' },
+      payload: { code: `${'A'.repeat(39)} B`, discountPct: 20, planTarget: 'STARTER' }
+    });
+    expect(cpnLong.statusCode).toBe(400);
+
     // LOW-10: MCP OAuth 2.1 rejects mismatched resource indicator
     const dcr = await app.inject({
       method: 'POST',
@@ -474,20 +491,26 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     expect(pubSl.json().data.buttons).toHaveLength(1);
     expect(pubSl.json().data.buttons[0].counterId).toBeUndefined();
 
-    // Preserve legacy >64-char SmartLink slug when editor saves unrelated title change
+    // Preserve legacy >64-char SmartLink slug and unchanged legacy non-hex color on title-only edit
     const legacySlug = `legacy-long-smartlink-slug-${'a'.repeat(50)}`;
     const ownerWithLegacy = (await repo.getUserById(userId))!;
     const targetSl = ownerWithLegacy.workspace.smartLinks.find((s) => s.id === slId)!;
     targetSl.slug = legacySlug;
+    targetSl.theme.backgroundColor = 'red';
     await repo.saveUser(ownerWithLegacy);
     const titleOnlyEdit = await app.inject({
       method: 'PUT',
       url: `/api/v2/smart-links/links/${slId}`,
       headers: { cookie },
-      payload: { title: 'Updated Title Only', slug: legacySlug }
+      payload: {
+        title: 'Updated Title Only',
+        slug: legacySlug,
+        theme: { ...targetSl.theme }
+      }
     });
     expect(titleOnlyEdit.statusCode).toBe(200);
     expect(titleOnlyEdit.json().data.slug).toBe(legacySlug);
+    expect(titleOnlyEdit.json().data.theme.backgroundColor).toBe('red');
 
     // LOW-19: brand details PUT ignores arbitrary mass-assigned keys
     const brandPut = await app.inject({
@@ -529,6 +552,28 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     });
     expect(statusRes.statusCode).toBe(200);
     expect(statusRes.json().data).toMatchObject({ confirmationCode: delCode, status: 'PENDING' });
+
+    // Prototype property names like toString must return 404 (not 200)
+    const protoStatus = await app.inject({
+      method: 'GET',
+      url: '/api/v2/public/meta/data-deletion/toString'
+    });
+    expect(protoStatus.statusCode).toBe(404);
+
+    // Operator backoffice workflow completes Meta deletion request and updates public status to COMPLETED
+    const completeDel = await app.inject({
+      method: 'POST',
+      url: `/api/v2/backoffice/meta/data-deletion/${delCode}/complete`,
+      headers: { cookie, origin: 'https://voution.com' }
+    });
+    expect(completeDel.statusCode).toBe(200);
+    expect(completeDel.json().data.status).toBe('COMPLETED');
+    const afterCompleteStatus = await app.inject({
+      method: 'GET',
+      url: `/api/v2/public/meta/data-deletion/${delCode}`
+    });
+    expect(afterCompleteStatus.statusCode).toBe(200);
+    expect(afterCompleteStatus.json().data.status).toBe('COMPLETED');
 
     // Malformed JSON null signed_request payload returns 401 (never 500)
     const nullSignedReq = `${'A'.repeat(43)}.bnVsbA`;
@@ -656,6 +701,9 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     });
     expect(refundRes.ok).toBe(true);
     expect((await repo.getUserById(userId))!.plan).toBe('FREE');
+    // Full Midtrans refund also updates the invoice ledger status to REFUNDED
+    const refundedInv = (await repo.listInvoices(50)).find((inv) => inv.orderId === orderId);
+    expect(refundedInv?.status).toBe('REFUNDED');
 
     // Refunding an older order A after upgrading to order B must NOT revoke order B's active plan
     const orderA = 'ORD-LOW18-OLD-A';

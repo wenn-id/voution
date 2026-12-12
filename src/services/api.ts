@@ -14,9 +14,15 @@ export type UnauthorizedHandler = (url: string, error: ApiError) => void;
 
 const DEFAULT_API_TIMEOUT_MS = 30_000;
 let unauthorizedHandler: UnauthorizedHandler | null = null;
+let authSessionEpoch = 0;
 
 export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
   unauthorizedHandler = handler;
+}
+
+export function bumpAuthSessionEpoch(): number {
+  authSessionEpoch += 1;
+  return authSessionEpoch;
 }
 
 export async function apiRequest<T>(
@@ -24,6 +30,7 @@ export async function apiRequest<T>(
   options: RequestInit & { timeoutMs?: number } = {}
 ): Promise<T> {
   const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: callerSignal, ...fetchOptions } = options;
+  const requestEpoch = authSessionEpoch;
   const headers: Record<string, string> = {
     ...(fetchOptions.body ? { 'Content-Type': 'application/json' } : {}),
     ...(fetchOptions.headers as Record<string, string> | undefined)
@@ -77,7 +84,7 @@ export async function apiRequest<T>(
           : `Request failed with status ${res.status}`,
         res.status
       );
-      if (res.status === 401 && unauthorizedHandler) {
+      if (res.status === 401 && unauthorizedHandler && requestEpoch === authSessionEpoch) {
         unauthorizedHandler(url, err);
       }
       throw err;
@@ -89,7 +96,7 @@ export async function apiRequest<T>(
       (typeof parsed?.error === 'string' && parsed.error) ||
       `Request failed with status ${res.status}`;
     const err = new ApiError(message, res.status, parsed);
-    if (res.status === 401 && unauthorizedHandler) {
+    if (res.status === 401 && unauthorizedHandler && requestEpoch === authSessionEpoch) {
       unauthorizedHandler(url, err);
     }
     throw err;

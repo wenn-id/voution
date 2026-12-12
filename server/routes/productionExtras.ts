@@ -516,10 +516,11 @@ export function registerProductionExtraRoutes(
     const webConnected =
       Boolean(brand.connections.web?.connected) || (blogId > 0 && (await repo.hasBrandWebEvents(blogId)));
     const overview = await computeRealtimeAnalytics(repo, blogId, webConnected);
+    const canSeeTrackingKey = canMutateBrandRole(access.role);
     return {
       data: {
         ...overview,
-        trackingKey: brand.trackingKey || '',
+        trackingKey: canSeeTrackingKey ? brand.trackingKey || '' : '',
         trackerUrl: `${getRequestOrigin(req)}/tracker.js`
       }
     };
@@ -1269,13 +1270,26 @@ export function registerProductionExtraRoutes(
       return { error: 'Missing Meta user_id in signed_request.' };
     }
     const nowIso = new Date().toISOString();
-    const persisted = await repo.updateGlobalMeta((globalMeta) => {
-      const existingMap = { ...(globalMeta.metaDataDeletionRequests ?? {}) };
-      const existing = Object.values(existingMap).find(
+    const persisted = await repo.updateGlobalMeta<{
+      confirmationCode: string;
+      providerUserId: string;
+      status: 'PENDING' | 'COMPLETED';
+      requestedAt: string;
+      updatedAt: string;
+    }>((globalMeta) => {
+      const pendingMap = { ...(globalMeta.metaDataDeletionPending ?? {}) };
+      const archiveMap = { ...(globalMeta.metaDataDeletionRequests ?? {}) };
+      const existingPending = Object.values(pendingMap).find(
         (entry) => entry.providerUserId === providerUserId
       );
-      if (existing) {
-        return { save: false, value: existing };
+      if (existingPending) {
+        return { save: false, value: existingPending };
+      }
+      const existingLegacyPending = Object.values(archiveMap).find(
+        (entry) => entry.providerUserId === providerUserId && entry.status === 'PENDING'
+      );
+      if (existingLegacyPending) {
+        return { save: false, value: existingLegacyPending };
       }
       const confirmationCode = randomToken('mdd', 10);
       const record = {
@@ -1285,10 +1299,9 @@ export function registerProductionExtraRoutes(
         requestedAt: nowIso,
         updatedAt: nowIso
       };
-      existingMap[confirmationCode] = record;
-      const entries = Object.entries(existingMap);
-      globalMeta.metaDataDeletionRequests =
-        entries.length > 1000 ? Object.fromEntries(entries.slice(-1000)) : existingMap;
+      // Store outstanding PENDING requests separately so they are NEVER evicted to make room for new callbacks.
+      pendingMap[confirmationCode] = record;
+      globalMeta.metaDataDeletionPending = pendingMap;
       return { save: true, value: record };
     });
     const confirmationCode = persisted.value.confirmationCode;
@@ -1301,12 +1314,16 @@ export function registerProductionExtraRoutes(
 
   app.get('/api/v2/public/meta/data-deletion/:code', async (req, reply) => {
     const code = String((req.params as { code?: string }).code || '').trim();
-    if (!code || code.length > 128) {
-      reply.code(400);
-      return { error: 'Invalid confirmation code.' };
+    if (!/^mdd_[A-Za-z0-9_-]{6,64}$/.test(code)) {
+      reply.code(404);
+      return { error: 'Data deletion request not found.' };
     }
     const globalMeta = await repo.getGlobalMeta();
-    const record = globalMeta.metaDataDeletionRequests?.[code];
+    const pendingMap = globalMeta.metaDataDeletionPending;
+    const archiveMap = globalMeta.metaDataDeletionRequests;
+    const record =
+      (pendingMap && Object.hasOwn(pendingMap, code) ? pendingMap[code] : undefined) ||
+      (archiveMap && Object.hasOwn(archiveMap, code) ? archiveMap[code] : undefined);
     if (!record) {
       reply.code(404);
       return { error: 'Data deletion request not found.' };
@@ -1320,6 +1337,137 @@ export function registerProductionExtraRoutes(
         updatedAt: record.updatedAt
       }
     };
+  });
+
+  app.get('/api/v2/backoffice/meta/data-deletion', async (req, reply) => {
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
+    const globalMeta = await repo.getGlobalMeta();
+    const pending = Object.values(globalMeta.metaDataDeletionPending ?? {});
+    const archived = Object.values(globalMeta.metaDataDeletionRequests ?? {});
+    return {
+      data: {
+        pending,
+        archived
+      }
+    };
+  });
+
+  app.post('/api/v2/backoffice/meta/data-deletion/:code/complete', async (req, reply) => {
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
+    const code = String((req.params as { code?: string }).code || '').trim();
+    if (!/^mdd_[A-Za-z0-9_-]{6,64}$/.test(code)) {
+      reply.code(404);
+      return { error: 'Data deletion request not found.' };
+    }
+    const globalMeta = await repo.getGlobalMeta();
+    const pendingMap = globalMeta.metaDataDeletionPending;
+    const archiveMap = globalMeta.metaDataDeletionRequests;
+    const targetRecord =
+      (pendingMap && Object.hasOwn(pendingMap, code) ? pendingMap[code] : undefined) ||
+      (archiveMap && Object.hasOwn(archiveMap, code) ? archiveMap[code] : undefined);
+    if (!targetRecord) {
+      reply.code(404);
+      return { error: 'Data deletion request not found.' };
+    }
+    if (targetRecord.status === 'COMPLETED') {
+      return { data: targetRecord };
+    }
+
+    // Resolve the Meta providerUserId across linked social identities and Meta-family OAuth credentials
+    // and erase matching provider links/tokens before marking the confirmation COMPLETED.
+    const providerUserId = targetRecord.providerUserId;
+    const metaNetworks: NetworkKey[] = ['facebook', 'instagram', 'threads', 'metaAds'];
+    const allUsers = await repo.listUsers();
+    let unlinkedIdentities = 0;
+    let deletedCredentials = 0;
+
+    for (const summary of allUsers) {
+      const account = await repo.getUserById(summary.userId, { chunks: 'none' });
+      if (!account) continue;
+      const hasLinkedMeta = (account.workspace.user.socialIdentities ?? []).some(
+        (id) => id.provider === 'facebook' && id.providerUserId === providerUserId
+      );
+      if (hasLinkedMeta) {
+        const res = await runAtomicUserMutation(
+          repo,
+          account.userId,
+          (fresh) => {
+            const before = fresh.workspace.user.socialIdentities ?? [];
+            const filtered = before.filter(
+              (id) => !(id.provider === 'facebook' && id.providerUserId === providerUserId)
+            );
+            if (filtered.length === before.length) return { save: false, value: 0 };
+            fresh.workspace.user.socialIdentities = filtered;
+            return { save: true, value: before.length - filtered.length };
+          },
+          { hydration: { chunks: 'none' } }
+        );
+        unlinkedIdentities += res?.value ?? 0;
+      }
+
+      for (const brand of account.workspace.brands) {
+        const creds = await repo.listOAuthCredentialsByBlog(brand.blogId);
+        for (const cred of creds) {
+          if (metaNetworks.includes(cred.network) && cred.accountId === providerUserId) {
+            await repo.deleteOAuthCredential(brand.blogId, cred.network);
+            deletedCredentials += 1;
+            await runAtomicUserMutation(
+              repo,
+              account.userId,
+              (fresh) => {
+                const liveBrand = fresh.workspace.brands.find((b) => b.blogId === brand.blogId);
+                if (!liveBrand) return { save: false, value: false };
+                const conn = liveBrand.connections?.[cred.network];
+                if (!conn || !conn.connected) return { save: false, value: false };
+                conn.connected = false;
+                conn.verified = false;
+                conn.accountId = null;
+                conn.accountHandle = null;
+                return { save: true, value: true };
+              },
+              { hydration: { chunks: 'none' } }
+            );
+          }
+        }
+      }
+    }
+
+    const completedAt = new Date().toISOString();
+    const resolutionNote = `Unlinked ${unlinkedIdentities} social identity(ies) and deleted ${deletedCredentials} Meta credential(s).`;
+    const finished = await repo.updateGlobalMeta((metaDoc) => {
+      const nextPending = { ...(metaDoc.metaDataDeletionPending ?? {}) };
+      const nextArchive = { ...(metaDoc.metaDataDeletionRequests ?? {}) };
+      const source =
+        (Object.hasOwn(nextPending, code) ? nextPending[code] : undefined) ||
+        (Object.hasOwn(nextArchive, code) ? nextArchive[code] : undefined);
+      if (!source) return { save: false, value: null };
+      delete nextPending[code];
+      const completedRecord = {
+        confirmationCode: source.confirmationCode,
+        providerUserId: source.providerUserId,
+        status: 'COMPLETED' as const,
+        requestedAt: source.requestedAt,
+        updatedAt: completedAt,
+        completedAt,
+        resolutionNote
+      };
+      nextArchive[code] = completedRecord;
+      const entries = Object.entries(nextArchive);
+      metaDoc.metaDataDeletionPending = nextPending;
+      // Only completed records are subject to bounded archive retention.
+      metaDoc.metaDataDeletionRequests =
+        entries.length > 1000 ? Object.fromEntries(entries.slice(-1000)) : nextArchive;
+      return { save: true, value: completedRecord };
+    });
+
+    logBackofficeAudit(guard.user.userId, 'meta_data_deletion_complete', {
+      confirmationCode: code,
+      unlinkedIdentities,
+      deletedCredentials
+    });
+    return { data: finished.value };
   });
 
   // Meta / Social Webhook Verification & Event Ingestion (Fail-Closed)
@@ -4758,13 +4906,17 @@ export function registerProductionExtraRoutes(
         }
         if (body.whiteLabel && typeof body.whiteLabel === 'object' && !Array.isArray(body.whiteLabel)) {
           const wl = body.whiteLabel as Partial<Brand['whiteLabel']>;
+          const rawPrimary = typeof wl.primaryColor === 'string' ? wl.primaryColor.trim() : '';
+          let normalizedPrimary = brand.whiteLabel.primaryColor;
+          if (/^#[0-9a-fA-F]{3}$/.test(rawPrimary)) {
+            normalizedPrimary = `#${rawPrimary[1]}${rawPrimary[1]}${rawPrimary[2]}${rawPrimary[2]}${rawPrimary[3]}${rawPrimary[3]}`;
+          } else if (/^#([0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(rawPrimary)) {
+            normalizedPrimary = rawPrimary;
+          }
           brand.whiteLabel = {
             enabled: typeof wl.enabled === 'boolean' ? wl.enabled : brand.whiteLabel.enabled,
             logoText: typeof wl.logoText === 'string' ? wl.logoText.trim().slice(0, 80) : brand.whiteLabel.logoText,
-            primaryColor:
-              typeof wl.primaryColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(wl.primaryColor.trim())
-                ? wl.primaryColor.trim()
-                : brand.whiteLabel.primaryColor,
+            primaryColor: normalizedPrimary,
             footerNote:
               typeof wl.footerNote === 'string' ? wl.footerNote.trim().slice(0, 240) : brand.whiteLabel.footerNote
           };
@@ -6430,7 +6582,11 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Invalid coupon planTarget. Use ALL, STARTER, ADVANCED, or CUSTOM.' };
     }
-    const normalizedCode = body.code.trim().toUpperCase().slice(0, 40);
+    const normalizedCode = body.code.trim().toUpperCase();
+    if (normalizedCode.length > 40) {
+      reply.code(400);
+      return { error: 'Coupon code must be at most 40 characters.' };
+    }
     const created = await repo.updateGlobalMeta<
       { ok: true; coupon: CouponItem } | { ok: false; error: string }
     >((meta) => {
@@ -6519,6 +6675,9 @@ export function registerProductionExtraRoutes(
       auths.delete('ROLE_ADMIN');
       target.workspace.user.authorities = Array.from(auths);
       target.workspace.user.brandLimit = PLAN_QUOTAS[target.plan].brandLimit;
+      if (demotedFromAdmin) {
+        target.workspace.user.adminDemotionRevocationPending = true;
+      }
     }
 
     if (body.plan && PLAN_QUOTAS[body.plan]) {
@@ -6529,10 +6688,14 @@ export function registerProductionExtraRoutes(
       target.workspace.user.trialDaysRemaining = 0;
       target.workspace.user.brandLimit =
         target.role === 'ADMIN' ? UNLIMITED_BRAND_LIMIT : PLAN_QUOTAS[body.plan].brandLimit;
-      target.workspace.user.validUntil =
+      const grantUntil =
         target.role === 'ADMIN'
           ? '2099-12-31T23:59:59.000Z'
           : new Date(Date.now() + 365 * 86400000).toISOString();
+      target.workspace.user.validUntil = grantUntil;
+      target.workspace.user.activeFundingOrderIds = [];
+      target.workspace.user.activeFundingTerms = [];
+      target.workspace.user.planGrantFloorUntil = body.plan === 'FREE' ? null : grantUntil;
     }
 
     if (body.status === 'ACTIVE' || body.status === 'SUSPENDED') {
@@ -6544,9 +6707,24 @@ export function registerProductionExtraRoutes(
     }
 
     await repo.saveUser(target);
-    const shouldRevokeSessions = demotedFromAdmin || body.role === 'USER';
+    const shouldRevokeSessions =
+      demotedFromAdmin || Boolean(target.workspace.user.adminDemotionRevocationPending);
     if (shouldRevokeSessions) {
       await repo.deleteUserSessions(target.userId);
+      if (target.workspace.user.adminDemotionRevocationPending) {
+        await runAtomicUserMutation(
+          repo,
+          target.userId,
+          (fresh) => {
+            if (!fresh.workspace.user.adminDemotionRevocationPending) {
+              return { save: false, value: false };
+            }
+            fresh.workspace.user.adminDemotionRevocationPending = false;
+            return { save: true, value: true };
+          },
+          { hydration: { chunks: 'none' } }
+        );
+      }
     }
     logBackofficeAudit(admin.userId, 'user_update', {
       targetUserId: target.userId,

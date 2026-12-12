@@ -679,6 +679,38 @@ export async function fetchWithTimeout(
   }
 }
 
+/**
+ * Fetches and decodes a JSON response while keeping the abort timeout active through body reading.
+ * Throws on network failure, timeout, truncated body read, or invalid JSON on an OK response.
+ */
+export async function fetchJsonWithTimeout<T = unknown>(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 10000
+): Promise<{ ok: boolean; status: number; data: T | null; rawText: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    const rawText = await res.text();
+    if (!res.ok) {
+      let errData: T | null = null;
+      if (rawText) {
+        try {
+          errData = JSON.parse(rawText) as T;
+        } catch {
+          errData = null;
+        }
+      }
+      return { ok: false, status: res.status, data: errData, rawText };
+    }
+    const parsed = JSON.parse(rawText) as T;
+    return { ok: true, status: res.status, data: parsed, rawText };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function resolveTurnstileAllowedHostnames(env?: EdgeEnv): Set<string> {
   const out = new Set<string>();
   const configured = env?.TURNSTILE_HOSTNAMES?.trim();

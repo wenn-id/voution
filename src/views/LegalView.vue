@@ -209,24 +209,36 @@ interface DataDeletionStatus {
 const deletionLoading = ref(false);
 const deletionRecord = ref<DataDeletionStatus | null>(null);
 const deletionError = ref('');
+let deletionLookupSeq = 0;
 
 async function loadDeletionStatus() {
+  const reqId = ++deletionLookupSeq;
   deletionRecord.value = null;
   deletionError.value = '';
-  if (!isDataDeletion.value) return;
+  if (!isDataDeletion.value) {
+    deletionLoading.value = false;
+    return;
+  }
   const code = typeof route.query.code === 'string' ? route.query.code.trim() : '';
-  if (!code) return;
+  if (!code) {
+    deletionLoading.value = false;
+    return;
+  }
   deletionLoading.value = true;
   try {
     const res = await apiRequest<{ data: DataDeletionStatus }>(
       `/api/v2/public/meta/data-deletion/${encodeURIComponent(code)}`
     );
+    if (reqId !== deletionLookupSeq) return;
     deletionRecord.value = res.data;
   } catch (err) {
+    if (reqId !== deletionLookupSeq) return;
     deletionError.value =
       err instanceof Error ? err.message : 'Unable to look up that data deletion confirmation code.';
   } finally {
-    deletionLoading.value = false;
+    if (reqId === deletionLookupSeq) {
+      deletionLoading.value = false;
+    }
   }
 }
 

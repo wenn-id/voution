@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import { ApiError, apiRequest } from '@/services/api';
+import { ApiError, apiRequest, bumpAuthSessionEpoch } from '@/services/api';
 import type {
   AppNotification,
   BrandConnection,
@@ -70,11 +70,16 @@ export const useAppStore = defineStore('app', () => {
     loading.value = true;
     error.value = null;
     applyTheme(theme.value);
+    const bootController = new AbortController();
     try {
       const [status, featRes, notifRes] = await Promise.all([
-        apiRequest<UserStatus>('/api/admin/userstatus'),
-        apiRequest<{ data: Record<string, boolean> }>('/api/v2/features/check-all'),
-        apiRequest<{ data: AppNotification[] }>('/api/v2/notifications')
+        apiRequest<UserStatus>('/api/admin/userstatus', { signal: bootController.signal }),
+        apiRequest<{ data: Record<string, boolean> }>('/api/v2/features/check-all', {
+          signal: bootController.signal
+        }),
+        apiRequest<{ data: AppNotification[] }>('/api/v2/notifications', {
+          signal: bootController.signal
+        })
       ]);
 
       user.value = status;
@@ -88,10 +93,12 @@ export const useAppStore = defineStore('app', () => {
       }
 
       await refreshConnections();
+      bumpAuthSessionEpoch();
       bootstrapped.value = true;
       bootstrapStatus.value = 'authenticated';
       return true;
     } catch (err) {
+      bootController.abort();
       if (err instanceof ApiError && err.status === 401) {
         user.value = null;
         brands.value = [];
@@ -118,6 +125,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function clearLocalSession(): void {
+    bumpAuthSessionEpoch();
     user.value = null;
     brands.value = [];
     connections.value = [];

@@ -3267,6 +3267,7 @@ async function generateAiCopy(): Promise<void> {
       data: { generatedCopy: string; suggestedHashtags: string[]; suggestedTime: string };
     }>('/api/v2/integrations/ai/natural-language-scheduling', {
       method: 'POST',
+      timeoutMs: 60_000,
       body: JSON.stringify({
         blogId: store.activeBlogId,
         prompt: aiPrompt.value,

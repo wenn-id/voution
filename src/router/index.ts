@@ -279,12 +279,22 @@ router.afterEach((to, _from, failure) => {
 });
 
 let unauthorizedRedirectInFlight = false;
-setUnauthorizedHandler((url) => {
-  if (url.startsWith('/api/v2/auth/') || url === '/api/admin/userstatus') return;
+setUnauthorizedHandler((url, err) => {
+  if (
+    url.startsWith('/api/v2/auth/') ||
+    url === '/api/admin/userstatus' ||
+    url === '/api/v2/settings/users/profile' ||
+    url === '/api/v2/settings/users/tokens/regenerate' ||
+    err.data?.code === 'STEP_UP_AUTH_REQUIRED'
+  ) {
+    return;
+  }
+  const store = useAppStore();
+  if (!store.isAuthenticated) return;
   const currentRoute = router.currentRoute.value;
   if (currentRoute.meta.public || unauthorizedRedirectInFlight) return;
   unauthorizedRedirectInFlight = true;
-  useAppStore().clearLocalSession();
+  store.clearLocalSession();
   router
     .push({ path: '/login', query: { next: currentRoute.fullPath } })
     .finally(() => {

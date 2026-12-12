@@ -118,11 +118,23 @@ async function derivePbkdf2Hex(
   return bytesToHex(new Uint8Array(derived));
 }
 
+const MIN_PBKDF2_ITERATIONS = 10_000;
+const MAX_PBKDF2_ITERATIONS = 2_000_000;
+
 export async function hashPassword(
   password: string,
   existingSaltHex?: string,
   iterations = DEFAULT_PBKDF2_ITERATIONS
 ): Promise<{ hashHex: string; saltHex: string }> {
+  if (
+    !Number.isInteger(iterations) ||
+    iterations < MIN_PBKDF2_ITERATIONS ||
+    iterations > MAX_PBKDF2_ITERATIONS
+  ) {
+    throw new RangeError(
+      `PBKDF2 iterations must be an integer between ${MIN_PBKDF2_ITERATIONS} and ${MAX_PBKDF2_ITERATIONS}.`
+    );
+  }
   const saltBytes = existingSaltHex
     ? hexToBytes(existingSaltHex)
     : globalThis.crypto.getRandomValues(new Uint8Array(16));
@@ -147,7 +159,12 @@ export async function verifyPassword(
     const parts = expectedHashHex.split('$');
     const iter = Number(parts[1]);
     const digest = parts[2] || '';
-    if (!Number.isInteger(iter) || iter < 10_000 || iter > 2_000_000 || !digest) {
+    if (
+      !Number.isInteger(iter) ||
+      iter < MIN_PBKDF2_ITERATIONS ||
+      iter > MAX_PBKDF2_ITERATIONS ||
+      !digest
+    ) {
       return false;
     }
     const computed = await derivePbkdf2Hex(password, saltBytes, iter);

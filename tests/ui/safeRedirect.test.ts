@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPinia, setActivePinia } from 'pinia';
-import { ApiError, apiRequest, setUnauthorizedHandler } from '@/services/api';
+import { ApiError, apiRequest, bumpAuthSessionEpoch, setUnauthorizedHandler } from '@/services/api';
 import { useAppStore } from '@/stores/appStore';
 import { mapOAuthErrorMessage, sanitizeNextPath } from '@/utils/safeRedirect';
 
@@ -18,6 +18,8 @@ afterEach(() => {
 describe('Frontend audit hardening (LOW-34, LOW-35, LOW-36)', () => {
   it('LOW-35: sanitizes next redirect paths and maps unknown oauthError text to a fixed string', () => {
     expect(sanitizeNextPath('/planner/calendar?blogId=1')).toBe('/planner/calendar?blogId=1');
+    const longConsentPath = `/oauth/consent?client_id=c1&state=${'s'.repeat(512)}&scope=mcp:brands:read`;
+    expect(sanitizeNextPath(longConsentPath)).toBe(longConsentPath);
     expect(sanitizeNextPath('//evil.example/phish')).toBe('');
     expect(sanitizeNextPath('/\\evil.example')).toBe('');
     expect(sanitizeNextPath('https://evil.example')).toBe('');
@@ -42,6 +44,15 @@ describe('Frontend audit hardening (LOW-34, LOW-35, LOW-36)', () => {
     );
     await expect(apiRequest('/api/v2/brands')).rejects.toBeInstanceOf(ApiError);
     expect(onUnauth).toHaveBeenCalledWith('/api/v2/brands', expect.any(ApiError));
+
+    // A late 401 from a request started before a newer login session epoch must NOT trigger unauthorizedHandler
+    onUnauth.mockClear();
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+      bumpAuthSessionEpoch();
+      return new Response(JSON.stringify({ error: 'Stale 401' }), { status: 401 });
+    });
+    await expect(apiRequest('/api/v2/notifications')).rejects.toBeInstanceOf(ApiError);
+    expect(onUnauth).not.toHaveBeenCalled();
 
     vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
       (_input, init) =>

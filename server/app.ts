@@ -217,13 +217,16 @@ export async function buildApp(
     }
     const status = (err as { statusCode?: number }).statusCode || 500;
     if (status >= 500) {
-      const pathOnly = (req.url || '/').split('?')[0];
+      const routeTemplate =
+        req.routeOptions && typeof req.routeOptions.url === 'string' && req.routeOptions.url
+          ? req.routeOptions.url
+          : '/unmatched';
       console.error(
         JSON.stringify({
           level: 'error',
           event: 'http_unhandled_error',
           method: req.method,
-          path: pathOnly,
+          path: routeTemplate,
           status,
           errorName: err instanceof Error ? err.name : 'Error',
           message: redactLogMessage(err instanceof Error ? err.message : String(err))

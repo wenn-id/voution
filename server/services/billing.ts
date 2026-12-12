@@ -1,8 +1,9 @@
 import { PLAN_QUOTAS, UNLIMITED_BRAND_LIMIT } from '../workspaceTemplate.js';
-import { fetchWithTimeout } from '../security/authGuard.js';
+import { fetchJsonWithTimeout, fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha512Hex, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import type {
+  ActivePlanFundingEntry,
   EdgeEnv,
   PaymentOrderRow,
   PlatformRepository,
@@ -23,12 +24,14 @@ async function syncCouponRedemptionCount(
   if (!couponCode) return;
   const count =
     typeof knownCount === 'number' ? knownCount : await repo.countCouponRedemptions(couponCode);
-  const meta = await repo.getGlobalMeta();
-  const cpn = meta.coupons.find((c) => c.code === couponCode);
-  if (cpn && cpn.redemptions !== count) {
+  await repo.updateGlobalMeta((meta) => {
+    const cpn = meta.coupons.find((c) => c.code === couponCode);
+    if (!cpn || cpn.redemptions === count) {
+      return { save: false, value: false };
+    }
     cpn.redemptions = count;
-    await repo.saveGlobalMeta(meta);
-  }
+    return { save: true, value: true };
+  });
 }
 
 export async function createSubscriptionCheckout(params: {
@@ -335,13 +338,19 @@ export async function activatePaidPlan(
       Number.isFinite(existingValidMs) &&
       existingValidMs > nowMs;
     const baseMs = hasActivePaidTerm ? existingValidMs : nowMs;
-    const validUntilIso = new Date(baseMs + periodMs).toISOString();
+    const endMs = baseMs + periodMs;
+    const validUntilIso = new Date(endMs).toISOString();
 
     const existingFunding = Array.isArray(user.workspace.user.activeFundingOrderIds)
       ? user.workspace.user.activeFundingOrderIds
       : hasActivePaidTerm && creditedIds.length > 0
         ? [creditedIds[creditedIds.length - 1]]
         : [];
+    const existingTerms: ActivePlanFundingEntry[] = Array.isArray(user.workspace.user.activeFundingTerms)
+      ? user.workspace.user.activeFundingTerms.filter(
+          (t) => t.plan === plan && !reversedIds.includes(t.orderId)
+        )
+      : [];
 
     user.plan = isAdmin ? 'ENTERPRISE_CUSTOM' : plan;
     user.workspace.user.plan = user.plan;
@@ -350,13 +359,21 @@ export async function activatePaidPlan(
     user.workspace.user.trialDaysRemaining = 0;
     user.workspace.user.brandLimit = isAdmin ? UNLIMITED_BRAND_LIMIT : spec.brandLimit;
     user.workspace.user.validUntil = isAdmin ? '2099-12-31T23:59:59.000Z' : validUntilIso;
+    if (!hasActivePaidTerm) {
+      user.workspace.user.planGrantFloorUntil = null;
+    }
     if (orderId) {
       user.workspace.user.creditedOrderIds = [...creditedIds, orderId].slice(-200);
       user.workspace.user.activeFundingOrderIds = hasActivePaidTerm
         ? [...existingFunding.filter((id) => !reversedIds.includes(id)), orderId].slice(-50)
         : [orderId];
+      const nextTerm: ActivePlanFundingEntry = { orderId, plan, startMs: baseMs, endMs };
+      user.workspace.user.activeFundingTerms = hasActivePaidTerm
+        ? [...existingTerms.filter((t) => t.orderId !== orderId), nextTerm].slice(-50)
+        : [nextTerm];
     } else if (!hasActivePaidTerm) {
       user.workspace.user.activeFundingOrderIds = [];
+      user.workspace.user.activeFundingTerms = [];
     }
     return { save: true, value: { email: user.email, outcome: 'activated' as const } };
   });
@@ -395,11 +412,21 @@ export async function fulfillPaidOrder(
   if (claim === 'already_paid') {
     return { ok: true, alreadyPaid: true };
   }
+  if (claim === 'already_reversed') {
+    return { ok: false, error: 'Order was already reversed before fulfillment.' };
+  }
   if (claim === 'in_progress') {
     return { ok: false, error: 'Order fulfillment is already in progress. Retry shortly.' };
   }
 
   try {
+    // Reject already-reversed orders BEFORE creating any coupon hold.
+    const precheckUser = await repo.getUserById(order.userId, { chunks: 'none' });
+    if (precheckUser?.workspace.user.reversedOrderIds?.includes(order.orderId)) {
+      await repo.markPaymentOrderReversed(order.orderId);
+      await syncCouponRedemptionCount(repo, order.couponCode);
+      return { ok: false, error: 'Order was already reversed before fulfillment.' };
+    }
     // A late payment may arrive after its hold expired. Never apply a second
     // discount automatically if the slot was reassigned in the meantime.
     if (order.couponCode) {
@@ -419,9 +446,8 @@ export async function fulfillPaidOrder(
       order.orderId
     );
     if (activation === 'reversed') {
-      await repo.releasePaymentOrderFulfillment(order.orderId, claimToken);
-      const releasedCoupon = await repo.failPendingPaymentOrder(order.orderId, 'FAILED');
-      await syncCouponRedemptionCount(repo, releasedCoupon ?? order.couponCode);
+      await repo.markPaymentOrderReversed(order.orderId);
+      await syncCouponRedemptionCount(repo, order.couponCode);
       return { ok: false, error: 'Order was already reversed before fulfillment.' };
     }
     const completed = await repo.completePaymentOrderFulfillment(
@@ -430,6 +456,11 @@ export async function fulfillPaidOrder(
       claimToken
     );
     if (!completed) {
+      const latestOrder = await repo.getPaymentOrder(order.orderId);
+      if (latestOrder?.status === 'REVERSED') {
+        await syncCouponRedemptionCount(repo, order.couponCode);
+        return { ok: false, error: 'Order was reversed while fulfillment was in progress.' };
+      }
       throw new Error('Payment fulfillment claim expired before completion. Reconcile order state.');
     }
     await syncCouponRedemptionCount(repo, order.couponCode);
@@ -443,11 +474,27 @@ export async function fulfillPaidOrder(
 async function handleRefundOrDispute(
   repo: PlatformRepository,
   order: PaymentOrderRow,
-  reason: string
+  reason: string,
+  options?: { isFullRefund?: boolean }
 ): Promise<void> {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const periodMs = 31 * 86400000;
+
+  // Order-level reversal FIRST: invalidates any in-flight fulfillment claim, prevents completion,
+  // and releases coupon holds on orders that had not settled yet.
+  const revOrder = await repo.markPaymentOrderReversed(order.orderId);
+  if (revOrder.couponCode || order.couponCode) {
+    await syncCouponRedemptionCount(repo, revOrder.couponCode ?? order.couponCode);
+  }
+  if (options?.isFullRefund) {
+    await repo.markInvoiceRefunded(order.orderId);
+  }
+
+  // Load verified order history up front so legacy pre-rollout accounts (without activeFundingTerms)
+  // never falsely wipe earlier paid same-plan months.
+  const orderHistory = await repo.listUserPaymentOrders(order.userId);
+
   await runAtomicUserMutation(repo, order.userId, (user) => {
     const reversed = Array.isArray(user.workspace.user.reversedOrderIds)
       ? user.workspace.user.reversedOrderIds
@@ -462,39 +509,126 @@ async function handleRefundOrDispute(
       ? user.workspace.user.creditedOrderIds
       : [];
     const wasCredited = credited.includes(order.orderId);
-    const activeFunding = Array.isArray(user.workspace.user.activeFundingOrderIds)
-      ? user.workspace.user.activeFundingOrderIds
-      : credited.length > 0
-        ? [credited[credited.length - 1]]
-        : [];
-    const fundsCurrentTerm = wasCredited && activeFunding.includes(order.orderId);
+    const hasExplicitFunding =
+      Array.isArray(user.workspace.user.activeFundingTerms) ||
+      Array.isArray(user.workspace.user.activeFundingOrderIds);
 
-    let benefitSummary = 'Active subscription funded by another order remains unchanged.';
-    if (fundsCurrentTerm) {
-      const remainingFunding = activeFunding.filter(
-        (id) => id !== order.orderId && !nextReversed.includes(id)
-      );
-      user.workspace.user.activeFundingOrderIds = remainingFunding;
+    const grantFloorMs =
+      user.workspace.user.planGrantFloorUntil &&
+      Number.isFinite(Date.parse(user.workspace.user.planGrantFloorUntil))
+        ? Date.parse(user.workspace.user.planGrantFloorUntil)
+        : 0;
 
-      if (user.role !== 'ADMIN') {
-        const currentValidMs = user.workspace.user.validUntil
-          ? Date.parse(user.workspace.user.validUntil)
-          : Number.NaN;
-        if (
-          remainingFunding.length > 0 &&
-          Number.isFinite(currentValidMs) &&
-          currentValidMs - periodMs > nowMs
-        ) {
-          user.workspace.user.validUntil = new Date(currentValidMs - periodMs).toISOString();
-          benefitSummary =
-            'The 31-day extension from this order was removed while remaining paid time stays active.';
-        } else {
-          user.plan = 'FREE';
-          user.workspace.user.plan = 'FREE';
-          user.workspace.user.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
-          user.workspace.user.validUntil = nowIso;
-          user.workspace.user.activeFundingOrderIds = [];
-          benefitSummary = 'Paid plan benefits were paused pending billing review.';
+    let benefitSummary = 'Active subscription funded by another order or grant remains unchanged.';
+
+    if (wasCredited && user.role !== 'ADMIN') {
+      const currentValidMs = user.workspace.user.validUntil
+        ? Date.parse(user.workspace.user.validUntil)
+        : Number.NaN;
+
+      if (Array.isArray(user.workspace.user.activeFundingTerms)) {
+        const terms = user.workspace.user.activeFundingTerms;
+        const removedTerm = terms.find((t) => t.orderId === order.orderId);
+        if (removedTerm) {
+          const unelapsedRemovedMs = Math.max(
+            0,
+            removedTerm.endMs - Math.max(nowMs, removedTerm.startMs)
+          );
+          const remainingTerms = terms
+            .filter((t) => t.orderId !== order.orderId && !nextReversed.includes(t.orderId))
+            .map((t) => {
+              if (t.startMs >= removedTerm.endMs && unelapsedRemovedMs > 0) {
+                return {
+                  ...t,
+                  startMs: t.startMs - unelapsedRemovedMs,
+                  endMs: t.endMs - unelapsedRemovedMs
+                };
+              }
+              return t;
+            })
+            .filter((t) => t.endMs > nowMs);
+
+          const maxRemainingTermEnd = remainingTerms.reduce((acc, t) => Math.max(acc, t.endMs), 0);
+          const survivingEndMs = Math.max(grantFloorMs, maxRemainingTermEnd);
+
+          user.workspace.user.activeFundingTerms = remainingTerms;
+          user.workspace.user.activeFundingOrderIds = remainingTerms.map((t) => t.orderId);
+
+          if (survivingEndMs > nowMs) {
+            user.workspace.user.validUntil = new Date(survivingEndMs).toISOString();
+            benefitSummary =
+              'Paid time from this order was removed while remaining paid time from other orders or grants stays active.';
+          } else {
+            user.plan = 'FREE';
+            user.workspace.user.plan = 'FREE';
+            user.workspace.user.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
+            user.workspace.user.validUntil = nowIso;
+            user.workspace.user.activeFundingTerms = [];
+            user.workspace.user.activeFundingOrderIds = [];
+            benefitSummary = 'Paid plan benefits were paused pending billing review.';
+          }
+        }
+      } else if (hasExplicitFunding) {
+        const activeFunding = user.workspace.user.activeFundingOrderIds ?? [];
+        if (activeFunding.includes(order.orderId)) {
+          const remainingFunding = activeFunding.filter(
+            (id) => id !== order.orderId && !nextReversed.includes(id)
+          );
+          user.workspace.user.activeFundingOrderIds = remainingFunding;
+          const reducedMs = Number.isFinite(currentValidMs) ? currentValidMs - periodMs : 0;
+          const survivingEndMs = Math.max(
+            grantFloorMs,
+            remainingFunding.length > 0 ? Math.max(reducedMs, nowMs + 1) : 0
+          );
+          if (grantFloorMs > nowMs && remainingFunding.length === 0) {
+            user.workspace.user.validUntil = new Date(grantFloorMs).toISOString();
+            benefitSummary = 'Order extension was removed while your active grant remains in effect.';
+          } else if (remainingFunding.length > 0 && reducedMs > nowMs) {
+            user.workspace.user.validUntil = new Date(Math.max(grantFloorMs, reducedMs)).toISOString();
+            benefitSummary =
+              'The 31-day extension from this order was removed while remaining paid time stays active.';
+          } else if (survivingEndMs > nowMs) {
+            // Later stacked order already started; keep current validUntil rather than stripping paid time
+            benefitSummary =
+              'Reversed order recorded; remaining active paid term stays intact pending billing review.';
+          } else {
+            user.plan = 'FREE';
+            user.workspace.user.plan = 'FREE';
+            user.workspace.user.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
+            user.workspace.user.validUntil = nowIso;
+            user.workspace.user.activeFundingOrderIds = [];
+            benefitSummary = 'Paid plan benefits were paused pending billing review.';
+          }
+        }
+      } else {
+        // Legacy pre-rollout account without activeFundingTerms: reconstruct from verified order history
+        const samePlanPaidOrders = orderHistory.filter(
+          (o) =>
+            o.plan === user.plan &&
+            o.orderId !== order.orderId &&
+            (o.status === 'PAID' || credited.includes(o.orderId)) &&
+            !nextReversed.includes(o.orderId)
+        );
+        const matchesCurrentPlan = order.plan === user.plan;
+        if (matchesCurrentPlan) {
+          const reducedMs = Number.isFinite(currentValidMs) ? currentValidMs - periodMs : 0;
+          if (grantFloorMs > nowMs && reducedMs <= grantFloorMs) {
+            user.workspace.user.validUntil = new Date(grantFloorMs).toISOString();
+            benefitSummary = 'Order time was removed while your active grant stays in effect.';
+          } else if (reducedMs > nowMs) {
+            // Preserves paid time from earlier stacked orders or backoffice grants during rollout
+            user.workspace.user.validUntil = new Date(reducedMs).toISOString();
+            benefitSummary =
+              samePlanPaidOrders.length > 0
+                ? 'The 31-day period from this order was removed while earlier paid time stays active.'
+                : 'One 31-day period was deducted and remaining term is preserved pending billing reconciliation.';
+          } else if (credited[credited.length - 1] === order.orderId) {
+            user.plan = 'FREE';
+            user.workspace.user.plan = 'FREE';
+            user.workspace.user.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
+            user.workspace.user.validUntil = nowIso;
+            benefitSummary = 'Paid plan benefits were paused pending billing review.';
+          }
         }
       }
     } else if (!wasCredited) {
@@ -513,12 +647,6 @@ async function handleRefundOrDispute(
     user.workspace.notifications = user.workspace.notifications.slice(0, 50);
     return { save: true, value: true };
   });
-
-  // If the order had not yet settled when the reversal arrived, release any pending coupon hold.
-  const releasedCoupon = await repo.failPendingPaymentOrder(order.orderId, 'FAILED');
-  if (releasedCoupon) {
-    await syncCouponRedemptionCount(repo, releasedCoupon);
-  }
 }
 
 async function verifyMidtransTransactionStatus(
@@ -531,7 +659,11 @@ async function verifyMidtransTransactionStatus(
     : `https://api.sandbox.midtrans.com/v2/${encodeURIComponent(orderId)}/status`;
   const authHeader = btoa(`${serverKey}:`);
   try {
-    const res = await fetchWithTimeout(statusEndpoint, {
+    const res = await fetchJsonWithTimeout<{
+      order_id?: string;
+      transaction_status?: string;
+      gross_amount?: string | number;
+    }>(statusEndpoint, {
       method: 'GET',
       headers: {
         Authorization: `Basic ${authHeader}`,
@@ -541,12 +673,8 @@ async function verifyMidtransTransactionStatus(
     if (!res.ok) {
       return { ok: false, error: `Midtrans status verification failed with HTTP ${res.status}.` };
     }
-    const data = (await res.json().catch(() => null)) as {
-      order_id?: string;
-      transaction_status?: string;
-      gross_amount?: string | number;
-    } | null;
-    if (!data || data.order_id !== orderId) {
+    const data = res.data;
+    if (!data || typeof data !== 'object' || data.order_id !== orderId) {
       return { ok: false, error: 'Midtrans status response order_id mismatch.' };
     }
     const gross = Number(data.gross_amount);
@@ -591,31 +719,36 @@ async function resolveStripeOrderIdFromApi(
   let piId = paymentIntentId;
   try {
     if (!piId && chargeId) {
-      const chargeRes = await fetchWithTimeout(
-        `https://api.stripe.com/v1/charges/${encodeURIComponent(chargeId)}`,
-        { method: 'GET', headers }
-      );
+      const chargeRes = await fetchJsonWithTimeout<{
+        metadata?: { order_id?: string };
+        payment_intent?: string | { id?: string };
+      }>(`https://api.stripe.com/v1/charges/${encodeURIComponent(chargeId)}`, {
+        method: 'GET',
+        headers
+      });
       if (!chargeRes.ok) {
         return { ok: false, error: `Stripe charge lookup failed with HTTP ${chargeRes.status}.` };
       }
-      const charge = (await chargeRes.json().catch(() => null)) as {
-        metadata?: { order_id?: string };
-        payment_intent?: string | { id?: string };
-      } | null;
-      if (charge?.metadata?.order_id) {
+      if (!chargeRes.data || typeof chargeRes.data !== 'object') {
+        return { ok: false, error: 'Stripe charge lookup returned an invalid response body.' };
+      }
+      const charge = chargeRes.data;
+      if (charge.metadata?.order_id) {
         return { ok: true, orderId: charge.metadata.order_id };
       }
       piId =
-        typeof charge?.payment_intent === 'string'
+        typeof charge.payment_intent === 'string'
           ? charge.payment_intent
-          : typeof charge?.payment_intent?.id === 'string'
+          : typeof charge.payment_intent?.id === 'string'
             ? charge.payment_intent.id
             : '';
     }
     if (!piId) {
       return { ok: true };
     }
-    const sessRes = await fetchWithTimeout(
+    const sessRes = await fetchJsonWithTimeout<{
+      data?: Array<{ client_reference_id?: string; metadata?: { order_id?: string } }>;
+    }>(
       `https://api.stripe.com/v1/checkout/sessions?payment_intent=${encodeURIComponent(piId)}&limit=1`,
       { method: 'GET', headers }
     );
@@ -625,10 +758,13 @@ async function resolveStripeOrderIdFromApi(
         error: `Stripe checkout session lookup failed with HTTP ${sessRes.status}.`
       };
     }
-    const sessData = (await sessRes.json().catch(() => null)) as {
-      data?: Array<{ client_reference_id?: string; metadata?: { order_id?: string } }>;
-    } | null;
-    const first = sessData?.data?.[0];
+    if (!sessRes.data || !Array.isArray(sessRes.data.data)) {
+      return {
+        ok: false,
+        error: 'Stripe checkout session lookup returned an invalid response body.'
+      };
+    }
+    const first = sessRes.data.data[0];
     const resolved = first?.metadata?.order_id || first?.client_reference_id || undefined;
     return { ok: true, orderId: resolved };
   } catch (err) {
@@ -698,7 +834,9 @@ export async function handleMidtransWebhook(params: {
         error: 'Midtrans status API did not confirm a matching refund or chargeback.'
       };
     }
-    await handleRefundOrDispute(params.repo, order, `Midtrans ${confirmedStatus}`);
+    await handleRefundOrDispute(params.repo, order, `Midtrans ${confirmedStatus}`, {
+      isFullRefund: confirmedStatus === 'refund'
+    });
   } else if (txStatus === 'cancel' || txStatus === 'deny' || txStatus === 'expire') {
     const targetStatus = txStatus === 'expire' ? 'EXPIRED' : 'FAILED';
     const releasedCoupon = await params.repo.failPendingPaymentOrder(orderId, targetStatus);
@@ -765,6 +903,9 @@ export async function handleStripeWebhook(params: {
         payment_status?: string;
         payment_intent?: string | { id?: string };
         charge?: string | { id?: string; metadata?: { order_id?: string }; payment_intent?: string | { id?: string } };
+        amount?: number;
+        amount_refunded?: number;
+        refunded?: boolean;
         amount_total?: number;
         currency?: string;
       };
@@ -855,7 +996,16 @@ export async function handleStripeWebhook(params: {
     if (resolvedOrderId) {
       const order = await params.repo.getPaymentOrder(resolvedOrderId);
       if (order && order.provider === 'stripe') {
-        await handleRefundOrDispute(params.repo, order, `Stripe ${event.type}`);
+        const isFullRefund =
+          event.type === 'charge.refunded' &&
+          (obj?.refunded === true ||
+            (typeof obj?.amount_refunded === 'number' &&
+              typeof obj?.amount === 'number' &&
+              obj.amount > 0 &&
+              obj.amount_refunded >= obj.amount));
+        await handleRefundOrDispute(params.repo, order, `Stripe ${event.type}`, {
+          isFullRefund
+        });
       }
     }
   } else if (
