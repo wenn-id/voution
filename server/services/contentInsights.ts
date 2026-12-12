@@ -20,6 +20,7 @@ import type {
   NetworkKey,
   PlatformRepository
 } from '../types.js';
+import { validateSlot } from './analyticsEvidence.js';
 import { fieldMeasured } from './metricCoverage.js';
 import { compareAccountDays, measuredTotal, computeCanonicalBrandMetrics, type CanonicalBrandMetrics } from './analyticsMetrics.js';
 import { connectedAccountKey } from './metricAccounts.js';
@@ -355,7 +356,8 @@ function buildExploreInsights(
   items: EvolutionPostRow[],
   timeZone: string
 ): EvolutionExploreInsights {
-  const { bestSlot, bestTimeHeatmap, scoreUnit, scoreOf, medianScore, scoredItems } = postingSlots(items, timeZone);
+  const { bestSlot, bestCell, bestTimeHeatmap, scoreUnit, scoreOf, medianScore, scoredItems } = postingSlots(items, timeZone);
+  const timingEvidence=bestCell?validateSlot(items,scoreUnit,timeZone,bestCell.dayOfWeek,bestCell.hourBlock):undefined;
   const evidence = peerEvidence(items, scoreUnit);
 
   // 2. Format Winners with lift % vs channel median
@@ -480,7 +482,7 @@ function buildExploreInsights(
       `${topFormat.format} leads by +${topFormat.liftPct}% over channel median (avg ${topFormat.avgScore?.toLocaleString('en-US')} ${scoreUnit} across ${topFormat.count} items).`
     );
   }
-  if (bestSlot && bestSlot.count >= 3 && bestSlot.avgScore > 0) {
+  if (timingEvidence?.supported && bestSlot && bestSlot.count >= 3 && bestSlot.avgScore > 0) {
     takeaways.push(
       `Strongest publishing window: ${bestSlot.dayLabel} ${bestSlot.hourRange} (avg ${bestSlot.avgScore.toLocaleString('en-US')} ${scoreUnit} across ${bestSlot.count} posts).`
     );
@@ -504,6 +506,7 @@ function buildExploreInsights(
     scoreUnit,
     medianScore: medianScore !== null ? Math.round(medianScore) : null,
     bestTimeHeatmap,
+    timingEvidence,
     bestSlot,
     formatWinners,
     durationSweetSpot,

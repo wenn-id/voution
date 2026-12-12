@@ -27,6 +27,7 @@ const campaign = (id: string, spend: string, since: string, until: string, extra
 
 function metaAds(pages: { first: Row[]; second?: Row[] | 'fail' }): FixtureHandler {
   return (url) => {
+    if (url.includes('/insights?level=campaign')) return { data: [] };
     if (url.includes('after=page2')) {
       if (pages.second === 'fail') return jsonResponse({ error: { message: 'temporarily unavailable' } }, 500);
       return { data: pages.second ?? [] };

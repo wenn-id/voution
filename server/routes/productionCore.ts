@@ -1,3 +1,5 @@
+import { registerAnalyticsReview } from './analyticsReview.js';
+import { CALCULATION_VERSION, metricFacts, explain, reportEvidence } from '../services/analyticsReview.js';
 import { campaignWarnings, readCampaign, revenueBasis } from '../services/adCampaignMetrics.js';
 import { validDailyBudget } from '../security/brandAccess.js';
 import { summarizeEffectiveAiConfig } from '../services/aiAssistant.js';
@@ -386,6 +388,7 @@ export function registerProductionCoreRoutes(
       repo,
       // The same logical event delivered twice (duplicate request, retry) is stored once.
       id: webEventRowId(brand.blogId, body.eventId),
+      utmContent:body.utmContent,
       blogId: brand.blogId,
       visitorId,
       sessionId,
@@ -2288,7 +2291,8 @@ export function registerProductionCoreRoutes(
         if (typeof body.timezone === 'string' && body.timezone.trim()) brand.timezone = body.timezone.trim();
         if (typeof body.currency === 'string' && body.currency.trim()) brand.currency = body.currency.trim();
         if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim();
-        return { save: true, value: brand };
+        const { metaAdsSyncCursor, metaAdsStaging, ...publicBrand } = brand;
+        return { save: true, value: publicBrand };
       },
       { initialUser: access.owner }
     );
@@ -2513,12 +2517,22 @@ export function registerProductionCoreRoutes(
     if (rl) return rl;
 
     const q = (req.query ?? {}) as { network?: string; rebackfill?: string };
-    const body = (req.body ?? {}) as { network?: string; rebackfill?: boolean };
+    const body = (req.body ?? {}) as { network?: string; rebackfill?: boolean; retryDates?: string[] };
     const rawNet = (q.network || body.network || '').trim();
     const onlyNetwork = isNetworkKey(rawNet) ? rawNet : undefined;
     if (rawNet && !onlyNetwork) {
       reply.code(400);
       return { error: 'Unsupported network.' };
+    }
+    const retryDates = body.retryDates;
+    if (retryDates !== undefined) {
+      const pending = access.owner.workspace.metricSnapshots?.[String(access.brand.blogId)]?.instagram?.instagramDaily;
+      const allowed = new Set([...(pending?.pendingViews ?? []), ...(pending?.pendingInteractions ?? [])]);
+      if (onlyNetwork !== 'instagram' || !Array.isArray(retryDates) || !retryDates.length || retryDates.length > 6 ||
+          retryDates.some(d=>!allowed.has(d)) || new Set(retryDates).size!==retryDates.length) {
+        reply.code(400);
+        return {error:'Select one to six pending Instagram dates.'};
+      }
     }
     const rebackfill =
       q.rebackfill === '1' ||
@@ -2540,6 +2554,7 @@ export function registerProductionCoreRoutes(
       workspace: scratch,
       brand: scratchBrand,
       onlyNetwork,
+      retryDates,
       rebackfill
     });
     const touchedNetworks = Array.from(
@@ -2556,6 +2571,17 @@ export function registerProductionCoreRoutes(
         repo,
         access.owner.userId,
         (fresh) => {
+          // A targeted patch cannot replace an intervening sync or follow an account switch.
+          if(retryDates){
+            const key=String(access.brand.blogId);
+            const live=fresh.workspace.metricSnapshots?.[key]?.instagram;
+            const initial=access.owner.workspace.metricSnapshots?.[key]?.instagram;
+            const current=fresh.workspace.brands.find(b=>b.blogId===access.brand.blogId&&!b.deleted);
+            if(!current?.connections.instagram.connected || current.connections.instagram.accountId!==access.brand.connections.instagram.accountId ||
+              live?.lastSync?.at!==initial?.lastSync?.at || JSON.stringify(live?.instagramDaily)!==JSON.stringify(initial?.instagramDaily)){
+              return {save:false,value:null};
+            }
+          }
           mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks, access.owner.workspace.adCampaigns);
           const freshBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
           let emitted: GeneratedAlert[] = [];
@@ -2572,6 +2598,10 @@ export function registerProductionCoreRoutes(
         },
         { initialUser: access.owner, hydration: { chunks: 'none' } }
       );
+      if(retryDates && !commitRes?.value){
+        reply.code(409);
+        return {error:'The import changed during recovery. Refresh the pending dates.'};
+      }
       await Promise.all(
         result.syncedNetworks
           .filter((n): n is NetworkKey => n !== 'web' && isNetworkKey(n) && Object.hasOwn(scratchBrand.connections, n))
@@ -2956,6 +2986,7 @@ export function registerProductionCoreRoutes(
   // ==========================================
   // Analytics / Evolution & Hashtags
   // ==========================================
+  registerAnalyticsReview(app,repo);
   app.get('/api/v2/evolution/summary', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
@@ -3648,6 +3679,7 @@ export function registerProductionCoreRoutes(
       return { error: 'Unknown report template.' };
     }
 
+    const inventory = await readPostWindow(repo,brand,from,to);
     const metrics = await computeCanonicalBrandMetrics({
       repo,
       workspace: access.owner.workspace,
@@ -3655,8 +3687,11 @@ export function registerProductionCoreRoutes(
       network: 'brandSummary',
       dateFrom: from,
       dateTo: to,
-      fillMissingDates: false
+      postInventory:inventory,
+      fillMissingDates: true
     });
+    const reportPosts = presentPostRows(selectPostsPublishedInWindow(access.owner.workspace,brand,null,from,to,inventory),brand.engagementRatioMode);
+    const notice=postInventoryNotice(brand,describePostInventoryCoverage(access.owner.workspace,brand,POST_INVENTORY_NETWORKS,from,inventory));
 
     const report: ReportArchiveItem = {
       id: randomToken('rep', 4),
@@ -3678,9 +3713,11 @@ export function registerProductionCoreRoutes(
       },
       publications: metrics.publications,
       // Frozen from the same calculation as the headline: download renders exactly these rows.
+      calculationVersion:CALCULATION_VERSION,
       dailyRows: snapshotReportDailyRows(metrics.series),
       // What each section of the chosen template delivers for this window, frozen with the rest.
       sections: resolveReportSections({
+        evidence:reportEvidence(metrics,access.owner.workspace,brand,reportPosts,notice),
         template,
         workspace: access.owner.workspace,
         brand,
@@ -3688,8 +3725,12 @@ export function registerProductionCoreRoutes(
         dateTo: to
       })
     };
-    access.owner.workspace.reportsHistory.unshift(report);
-    await repo.saveUser(access.owner);
+    const saved = await runAtomicUserMutation(repo,access.owner.userId,fresh=>{
+      if(!fresh.workspace.brands.some(b=>b.blogId===brand.blogId&&!b.deleted))return {save:false,value:false};
+      fresh.workspace.reportsHistory.unshift(report);
+      return {save:true,value:true};
+    });
+    if(!saved?.value){reply.code(409);return {error:'Report could not be archived.'};}
     return { data: report };
   });
 
@@ -3743,6 +3784,10 @@ export function registerProductionCoreRoutes(
     }
     const brand = access.brand;
     const network = (q.network || 'brandSummary').trim();
+    if (network !== 'brandSummary' && !isNetworkKey(network)) {
+      reply.code(400);
+      return {error:'Unsupported network.'};
+    }
     const interval = resolveReportingInterval({
       days: q.days,
       dateFrom: q.dateFrom,
@@ -3768,6 +3813,7 @@ export function registerProductionCoreRoutes(
     });
 
     const csv = buildMetricsCsv({
+      definitions:metricFacts(metrics,access.owner.workspace,brand,network,q.accountId).map(f=>f.field+' = '+explain(f)).join(' / '),
       brandName: brand.name,
       network,
       series: metrics.series,
@@ -5629,6 +5675,7 @@ export function registerProductionCoreRoutes(
         visitorId: tracking.visitorId,
         sessionId: tracking.sessionId,
         eventType: 'smartlink_click',
+        utmContent:body.utmContent,
         eventName: `click:${clicked.label.slice(0, 40)}`,
         path: `/bio/${measured.slug}`,
         utmSource: tracking.utmSource,

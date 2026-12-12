@@ -258,6 +258,7 @@ export function buildEmbedTrackerScript(origin: string): string {
         target: target || null,
         utmSource: q.get('utm_source'),
         utmMedium: q.get('utm_medium'),
+        utmContent: q.get('utm_content'),
         referrer: ref
       });
       // Always deliver through fetch with credentials omitted. navigator.sendBeacon with a JSON Blob is a
@@ -327,6 +328,7 @@ export async function recordBrandWebEvent(params: {
   path: string;
   utmSource?: string | null;
   utmMedium?: string | null;
+  utmContent?: unknown;
   referrer?: string | null;
   countryCode?: string | null;
 }): Promise<WebEventRow & { duplicate: boolean }> {
@@ -343,6 +345,7 @@ export async function recordBrandWebEvent(params: {
     eventName: params.eventName || 'page_view',
     utmSource: params.utmSource || null,
     utmMedium: params.utmMedium || null,
+    ...(typeof params.utmContent==='string' && /^[a-zA-Z0-9._:-]{1,120}$/.test(params.utmContent) ? {utmContent:params.utmContent} : {}),
     referrer: sanitizeTelemetryReferrer(params.referrer),
     countryCode: country.code,
     countryName: country.name,

@@ -96,23 +96,34 @@
       <template v-else>
         <dl class="bm-scorecard" aria-label="Advertising performance">
           <div class="bm-kpi-card">
-            <dt class="bm-kpi-card__label">Total Spend</dt>
+            <dt class="bm-kpi-card__label"><button type="button" aria-controls="ad-method" :aria-expanded="inspecting==='Total Spend'" @click="inspecting=inspecting==='Total Spend'?'':'Total Spend'">Total Spend</button></dt>
             <dd class="bm-kpi-card__value tabular-nums">{{ totalSpendDisplay }}</dd>
           </div>
           <div class="bm-kpi-card">
-            <dt class="bm-kpi-card__label">Impressions</dt>
+            <dt class="bm-kpi-card__label"><button type="button" aria-controls="ad-method" :aria-expanded="inspecting==='Impressions'" @click="inspecting=inspecting==='Impressions'?'':'Impressions'">Impressions</button></dt>
             <dd class="bm-kpi-card__value tabular-nums">{{ adTotals?.available === false ? '—' : totals.impressions.toLocaleString() }}</dd>
           </div>
           <div class="bm-kpi-card">
-            <dt class="bm-kpi-card__label">Average CPC</dt>
+            <dt class="bm-kpi-card__label"><button type="button" aria-controls="ad-method" :aria-expanded="inspecting==='Average CPC'" @click="inspecting=inspecting==='Average CPC'?'':'Average CPC'">Average CPC</button></dt>
             <dd class="bm-kpi-card__value tabular-nums">{{ avgCpcDisplay }}</dd>
           </div>
           <div class="bm-kpi-card">
-            <dt class="bm-kpi-card__label">Blended ROAS</dt>
+            <dt class="bm-kpi-card__label"><button type="button" aria-controls="ad-method" :aria-expanded="inspecting==='Blended ROAS'" @click="inspecting=inspecting==='Blended ROAS'?'':'Blended ROAS'">Blended ROAS</button></dt>
             <dd class="bm-kpi-card__value tabular-nums">{{ blendedRoas }}</dd>
           </div>
         </dl>
-        <p v-for="note in metricsWindowNotes" :key="note" class="bm-obj-text">{{ note }}</p>
+        <section v-if="inspecting && adTotals" id="ad-method" class="bm-card" style="padding:16px">
+          <strong>{{ inspecting }} inputs</strong>
+          <p v-if="inspecting==='Impressions'">Sum of impressions for included campaigns. Repeated displays count separately.</p>
+          <p v-else-if="inspecting==='Total Spend'">Sum of included campaign costs in each original currency.</p>
+          <p v-else-if="inspecting==='Average CPC'">Spend divided by measured clicks in the same currency and window.</p>
+          <p v-else>Purchase revenue divided by spend on campaigns reporting purchase values. A missing value excludes that campaign from both totals.</p>
+          <p v-for="r in adTotals.spendByCurrency" :key="r.currency||'unknown'">{{r.currency||'Unknown currency'}} / Spend {{r.spend}} / Clicks {{r.clicks}} / Revenue {{r.revenue??'unavailable'}} / Covered spend {{r.revenueSpend??'unavailable'}} / {{r.revenueCampaigns}} of {{r.campaigns}} campaigns with purchase values</p>
+          <details><summary>Campaign sources and exclusions</summary>
+            <p v-for="c in campaigns" :key="c.id">{{c.name}} / {{c.platform}} / {{c.providerAccountId||'Account unknown'}} / {{c.reportingTimeZone||'Ad account calendar'}} / {{c.metricsStatus}} / Last read {{fmtDay(c.metricsAsOf??null)}} / {{c.dailyMetrics?.filter(d=> d.date >= (c.metricsWindow?.since||'') && d.date <= (c.metricsWindow?.until||'9999')).length??0}} stored days / {{c.attributionWindow||'Attribution window unknown'}}</p>
+          </details>
+        </section>
+        <p v-for="note in metricsWindowNotes"  :key="note" class="bm-obj-text">{{ note }}</p>
 
         <!-- Tab 1: Campaigns -->
         <template v-if="activeTab === 'campaigns'">
@@ -565,6 +576,7 @@ const kwForm = ref({
   targetCpc: 0.45
 });
 
+const inspecting=ref('');
 const adTotals = ref<AdCampaignTotals | null>(null);
 
 const totals = computed(() => ({

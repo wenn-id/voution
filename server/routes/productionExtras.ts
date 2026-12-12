@@ -4520,7 +4520,8 @@ export function registerProductionExtraRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    return { data: access.brand };
+    const { metaAdsSyncCursor, metaAdsStaging, ...publicBrand } = access.brand;
+    return { data: publicBrand };
   });
 
   app.put('/api/v2/settings/brands/:blogId/details', async (req, reply) => {

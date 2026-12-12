@@ -377,6 +377,7 @@ export interface CanonicalBrandMetrics {
    * Ensures like-for-like period comparisons never pair two different accounts on the same channel.
    */
   impressionsByAccountDay: Record<string, Record<string, number>>;
+  webDays?: DailyMetricPoint[];
 }
 
 /**
@@ -1079,6 +1080,7 @@ export async function computeCanonicalBrandMetrics(params: {
     dayConvention: describeDayConvention(brand, selectedNetworks),
     webCoverage: liveWeb.coverage,
     impressionsByNetworkDay,
+    webDays: liveWebSeries,
     impressionsByAccountDay
   };
 }

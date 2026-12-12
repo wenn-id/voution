@@ -101,6 +101,8 @@ export function beginMetricAccount(
       delete snap.instagramDaily;
       delete snap.coverage;
       delete snap.lastSync;
+      delete snap.lastCompleteAt;
+      delete snap.failureReason;
       delete snap.audience;
       delete snap.postInventory;
     }

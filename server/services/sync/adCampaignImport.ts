@@ -30,6 +30,7 @@ export interface ImportContext {
   workspace: BeeloftDatabase;
   brand: Brand;
   accountId: string;
+  reportingTimeZone?: string;
   since: string;
   until: string;
   now: string;
@@ -75,6 +76,7 @@ function retainedHistory(
   const compatible =
     old?.providerAccountId === ctx.accountId &&
     old.currency === currency &&
+    old.reportingTimeZone === ctx.reportingTimeZone &&
     old.conversionDefinition === info.conversionDefinition &&
     old.revenueDefinition === info.revenueDefinition &&
     old.attributionWindow === info.attributionWindow;
@@ -176,6 +178,7 @@ export function publishCampaigns(
       blogId: brand.blogId,
       platform,
       providerAccountId: accountId,
+      reportingTimeZone:ctx.reportingTimeZone,
       currency,
       metricsAsOf: now,
       importGeneration: generationId,

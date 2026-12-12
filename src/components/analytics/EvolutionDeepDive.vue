@@ -42,7 +42,7 @@
                 <path d="M16 3.13a4 4 0 0 1 0 7.75" />
               </svg>
             </span>
-            <span>Followers</span>
+            <button type="button" style="color:inherit;background:none;border:none;cursor:pointer;text-decoration:underline dotted;text-underline-offset:4px" @click="$emit('inspect','followers')">Followers</button>
           </dt>
           <dd class="dd-hero-kpi__val-row">
             <strong class="dd-hero-kpi__val tabular-nums">{{ metric(data.community?.followers) }}</strong>
@@ -66,7 +66,7 @@
                 <polyline points="16 7 22 7 22 13" />
               </svg>
             </span>
-            <span>Net follower change</span>
+            <button type="button" style="color:inherit;background:none;border:none;cursor:pointer;text-decoration:underline dotted;text-underline-offset:4px" @click="$emit('inspect','followersDelta')">Net follower change</button>
           </dt>
           <dd class="dd-hero-kpi__val-row">
             <strong
@@ -93,7 +93,7 @@
                 <line x1="9" y1="21" x2="9" y2="9" />
               </svg>
             </span>
-            <span>Published content</span>
+            <button type="button" style="color:inherit;background:none;border:none;cursor:pointer;text-decoration:underline dotted;text-underline-offset:4px" @click="$emit('inspect','contentCount')">Published content</button>
           </dt>
           <dd class="dd-hero-kpi__val-row">
             <strong class="dd-hero-kpi__val tabular-nums">{{ metric(data.community?.totalContent) }}</strong>
@@ -322,6 +322,7 @@ import InteractiveComboChart from './InteractiveComboChart.vue';
 import { hasNumber, metric, signedPercent, type ChartMetric } from './analytics';
 import './deepDive.css';
 
+defineEmits<{ inspect:[field:string] }>();
 const props = defineProps<{ data: EvolutionDeepDiveData; blogId: number; timeZone?: string }>();
 
 type TabKey = 'overview' | 'audience' | 'content' | 'insights' | 'competitors';

@@ -142,6 +142,7 @@ export async function syncSingleChannel(params: {
   cred: OAuthCredentialRow;
   skipHistoricalBackfill?: boolean;
   rebackfill?: boolean;
+  retryDates?: string[];
 }): Promise<string | null> {
   const { workspace, brand, network } = params;
   const currentAccountId = connectedAccountKey(brand, network);
@@ -167,6 +168,66 @@ export async function syncSingleChannel(params: {
   try {
     if (network === 'instagram' && (cred.accessToken.startsWith('igdirect:') || cred.accountId)) {
       const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
+
+      let dayMetricList = 'views,total_interactions';
+      const fetchDayTotal = async (d: string, requested = dayMetricList) => {
+        const bounds = resolveLocalDayBounds(d, d, META_REPORTING_TIME_ZONE);
+        const range = `since=${Date.parse(bounds.sinceIso) / 1000}&until=${Date.parse(bounds.untilExclusiveIso) / 1000}`;
+        const call = (metrics: string) =>
+          fetchWithTimeout(
+            `${graphBase}/${targetNode}/insights?metric=${metrics}&period=day&metric_type=total_value&${range}&access_token=${encodeURIComponent(rawToken)}`
+          ).catch(() => null);
+        let res = await call(requested);
+        if (res && !res.ok && requested === 'views,total_interactions') {
+          // Some accounts/API versions reject the combination; views alone is always permitted.
+          dayMetricList = 'views';
+          res = await call('views');
+        }
+        if (!res?.ok) return null;
+        const dj = (await res.json().catch(() => ({}))) as {
+          data?: Array<{ name: string; total_value?: { value?: number } }>;
+        };
+        if('error' in dj || !Array.isArray(dj.data)) return null;
+        const pick = (name: string) => {
+          const value = (dj.data ?? []).find((m) => m.name === name)?.total_value?.value;
+          return returnedNumber(value) ?? null;
+        };
+        return { d, bounds, views: pick('views'), interactions: pick('total_interactions') };
+      };
+      if (params.retryDates) {
+        const snap = getNetworkSnapshot(workspace,brand.blogId,network);
+        const pending = snap.instagramDaily;
+        if (!pending || currentAccountId !== cred.accountId) return null;
+        const selected = params.retryDates.filter(d=>pending.pendingViews.includes(d)||pending.pendingInteractions.includes(d));
+        let recovered = 0;
+        for (const d of selected) {
+          const requested = [pending.pendingViews.includes(d)?'views':'',pending.pendingInteractions.includes(d)?'total_interactions':''].filter(Boolean).join(',');
+          const item = await fetchDayTotal(d,requested);
+          if (!item) continue;
+          const bounds = { kind:'range_total' as const, intervalStart:item.bounds.sinceIso,
+            intervalEnd:item.bounds.untilExclusiveIso, accountId:currentAccountId, observedAt:nowIso };
+          // Never overwrite already covered fields on a targeted retry.
+          if (item.views !== null && pending.pendingViews.includes(d)) {
+            upsertDailyPoint(workspace,brand.blogId,network,d,{impressions:item.views});
+            recordMetricTotal(snap,'day:'+d,{...bounds,metric:'insights.views',unit:'views',value:item.views});
+            pending.pendingViews=pending.pendingViews.filter(day=>day!==d);
+            recovered++;
+          }
+          if (item.interactions !== null && pending.pendingInteractions.includes(d)) {
+            upsertDailyPoint(workspace,brand.blogId,network,d,{interactions:item.interactions});
+            recordMetricTotal(snap,'interactions:'+d,{...bounds,metric:'insights.total_interactions',unit:'interactions',value:item.interactions});
+            pending.pendingInteractions=pending.pendingInteractions.filter(day=>day!==d);
+            recovered++;
+          }
+        }
+        pending.pendingDays=new Set([...pending.pendingViews,...pending.pendingInteractions]).size;
+        const missing=(snap.lastSync?.unavailable ?? []).filter(name=>!['daily views','daily interactions'].includes(name));
+        if (pending.pendingViews.length) missing.push('daily views');
+        if (pending.pendingInteractions.length) missing.push('daily interactions');
+        if (snap.coverage?.objectsObserved != null) snap.coverage.objectsCovered = Math.max(0,snap.coverage.objectsObserved-pending.pendingDays);
+        recordSyncStatus(snap,nowIso,missing);
+        return recovered+' fields restored, '+pending.pendingDays+' pending';
+      }
 
       const profRes = await fetchWithTimeout(
         `${graphBase}/${targetNode}?fields=followers_count,username,follows_count&access_token=${encodeURIComponent(rawToken)}`
@@ -351,34 +412,9 @@ export async function syncSingleChannel(params: {
       const backlog = candidates.filter(d => !recent.includes(d) && missing(d))
         .sort((a,b) => (igSnap.instagramDaily?.attempts?.[a] ?? '').localeCompare(igSnap.instagramDaily?.attempts?.[b] ?? ''));
       const pendingDays = [...recent, ...backlog].slice(0, IG_DAY_TOTAL_BUDGET);
-      let dayMetricList = 'views,total_interactions';
-      const fetchDayTotal = async (d: string) => {
-        const bounds = resolveLocalDayBounds(d, d, META_REPORTING_TIME_ZONE);
-        const range = `since=${Date.parse(bounds.sinceIso) / 1000}&until=${Date.parse(bounds.untilExclusiveIso) / 1000}`;
-        const call = (metrics: string) =>
-          fetchWithTimeout(
-            `${graphBase}/${targetNode}/insights?metric=${metrics}&period=day&metric_type=total_value&${range}&access_token=${encodeURIComponent(rawToken)}`
-          ).catch(() => null);
-        const requested = dayMetricList;
-        let res = await call(requested);
-        if (res && !res.ok && requested !== 'views') {
-          // Some accounts/API versions reject the combination; views alone is always permitted.
-          dayMetricList = 'views';
-          res = await call('views');
-        }
-        if (!res?.ok) return null;
-        const dj = (await res.json().catch(() => ({}))) as {
-          data?: Array<{ name: string; total_value?: { value?: number } }>;
-        };
-        const pick = (name: string) => {
-          const value = (dj.data ?? []).find((m) => m.name === name)?.total_value?.value;
-          return returnedNumber(value) ?? null;
-        };
-        return { d, bounds, views: pick('views'), interactions: pick('total_interactions') };
-      };
       // The first day settles which metric list the account accepts; the rest run in parallel.
       const dayResults = pendingDays.length > 0 ? [await fetchDayTotal(pendingDays[0])] : [];
-      dayResults.push(...(await Promise.all(pendingDays.slice(1).map(fetchDayTotal))));
+      dayResults.push(...(await Promise.all(pendingDays.slice(1).map(day => fetchDayTotal(day)))));
       let daysMeasured = 0;
       if (dayResults.some((row) => !row || row.views === null)) unavailable.push('daily views');
       if (dayResults.some(row => !row || row.interactions === null)) unavailable.push('daily interactions');
@@ -1427,14 +1463,16 @@ export async function syncSingleChannel(params: {
 
     if (network === 'metaAds' && cred.accountId) {
       let accountCurrency = '';
+      let reportingTimeZone:string | undefined;
       const accMetaRes = await fetchWithTimeout(
         metaGraphUrl(
-          `${encodeURIComponent(cred.accountId)}?fields=id,name,currency&access_token=${encodeURIComponent(cred.accessToken)}`,
+          `${encodeURIComponent(cred.accountId)}?fields=id,name,currency,timezone_name&access_token=${encodeURIComponent(cred.accessToken)}`,
           params.env
         )
       ).catch(() => null);
       if (accMetaRes?.ok) {
-        const accMeta = (await accMetaRes.json().catch(() => ({}))) as { currency?: string };
+        const accMeta = (await accMetaRes.json().catch(() => ({}))) as { currency?: string; timezone_name?:string };
+        reportingTimeZone=accMeta.timezone_name;
         if (typeof accMeta.currency === 'string' && accMeta.currency.trim()) {
           accountCurrency = accMeta.currency.trim().toUpperCase();
         }
@@ -1470,7 +1508,8 @@ export async function syncSingleChannel(params: {
       let insightPage: MetaAccountInsightsPage | null = (await insRes.json().catch(() => null)) as MetaAccountInsightsPage | null;
       while (insightPage) {
         insightPages += 1;
-        for (const row of insightPage.data ?? []) {
+        if (!Array.isArray(insightPage.data) || 'error' in insightPage) break;
+        for (const row of insightPage.data) {
           if (!accountCurrency && row.account_currency) {
             accountCurrency = row.account_currency.trim().toUpperCase();
           }
@@ -1541,6 +1580,7 @@ export async function syncSingleChannel(params: {
       const MAX_META_CAMPAIGN_PAGES = 10;
       // One import generation = one pass over every campaign page with one metrics window. A cursor
       // left by another day belongs to a different rolling window, so that import restarts.
+      const previousCampaigns=workspace.adCampaigns.slice();
       const storedCursor = brand.metaAdsSyncCursor ?? null;
       const cursorIsResumable = Boolean(
         (storedCursor?.nextUrl || storedCursor?.after) &&
@@ -1548,15 +1588,27 @@ export async function syncSingleChannel(params: {
           storedCursor.startedAt?.slice(0, 10) === nowIso.slice(0, 10)
       );
       const savedCursor = cursorIsResumable ? storedCursor : null;
-      const generationId = savedCursor?.generationId ?? `metaads-${brand.blogId}-${nowIso}`;
+      const generationId = savedCursor?.generationId ?? randomToken("metaads", 10);
       const generationStartedAt = savedCursor?.startedAt ?? nowIso;
       if (!cursorIsResumable) brand.metaAdsStaging = [];
       const staging = (brand.metaAdsStaging ??= []);
       const resumedFromCursor = Boolean(savedCursor?.nextUrl || savedCursor?.after);
       const campaignsSyncedPrior = resumedFromCursor ? Number(savedCursor?.syncedSoFar || 0) : 0;
       const baseCampaignsPath = `${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend,account_currency,actions,action_values}&limit=50&access_token=${encodeURIComponent(cred.accessToken)}`;
+      // Graph paging links can include the bearer token. Keep only public query parameters
+      // in the persisted cursor and bind the current credential when resuming.
+      const campaignPageUrl = (raw: string, resume = false) => {
+        const url = new URL(raw);
+        if (url.origin !== new URL(metaGraphUrl(baseCampaignsPath, params.env)).origin) {
+          throw new Error('Unexpected campaign pagination origin');
+        }
+        url.searchParams.delete('access_token');
+        url.searchParams.delete('appsecret_proof');
+        if (resume) url.searchParams.set('access_token', cred.accessToken);
+        return url.href;
+      };
       let nextCampUrl: string | null = savedCursor?.nextUrl
-        ? savedCursor.nextUrl
+        ? campaignPageUrl(savedCursor.nextUrl, true)
         : savedCursor?.after
           ? metaGraphUrl(`${baseCampaignsPath}&after=${encodeURIComponent(savedCursor.after)}`, params.env)
           : metaGraphUrl(baseCampaignsPath, params.env);
@@ -1609,7 +1661,11 @@ export async function syncSingleChannel(params: {
           };
         };
 
-        for (const c of cj.data ?? []) {
+        if(!Array.isArray(cj.data) || 'error' in cj || cj.data.some(c=>!c?.id)){
+          campaignsError='Invalid campaign page '+(campaignPages+1);
+          break;
+        }
+        for (const c of cj.data) {
           const stats = c.insights?.data?.[0];
           // Require provider-returned currency on Meta imports; never fabricate from brand settings
           // or default to USD when the provider omits currency.
@@ -1675,6 +1731,8 @@ export async function syncSingleChannel(params: {
                 : {}),
             blogId: brand.blogId,
             platform: 'metaAds' as const,
+            providerAccountId:currentAccountId,
+            reportingTimeZone,
             name: c.name,
             objective: c.objective || 'AWARENESS',
             status: (c.status === 'ACTIVE' ? 'ACTIVE' : 'PAUSED') as 'ACTIVE' | 'PAUSED',
@@ -1736,14 +1794,15 @@ export async function syncSingleChannel(params: {
           ? `, ${unverifiedCurrencyCount} with unverified account currency`
           : '';
 
-      recordSyncStatus(metaSnap, nowIso, [
+      if(campaignsError || hasMoreCampaigns)recordSyncStatus(metaSnap, nowIso, [
         ...unavailable,
         ...(campaignsError ? ['campaigns'] : hasMoreCampaigns && nextCampUrl ? ['campaigns (more pages remaining)'] : [])
       ]);
       if (campaignsError) {
+        metaSnap.failureReason='Campaign page '+(campaignPages+1)+' failed';
         brand.metaAdsSyncCursor = nextCampUrl
           ? {
-              nextUrl: nextCampUrl,
+              nextUrl: campaignPageUrl(nextCampUrl),
               after: nextAfterToken ?? undefined,
               syncedSoFar: totalSyncedAcrossBatches,
               updatedAt: nowIso,
@@ -1755,7 +1814,7 @@ export async function syncSingleChannel(params: {
       }
       if (hasMoreCampaigns && nextCampUrl) {
         brand.metaAdsSyncCursor = {
-          nextUrl: nextCampUrl,
+          nextUrl: campaignPageUrl(nextCampUrl),
           after: nextAfterToken ?? undefined,
           syncedSoFar: totalSyncedAcrossBatches,
           updatedAt: nowIso,
@@ -1808,7 +1867,7 @@ export async function syncSingleChannel(params: {
         const cdRes = await fetchWithTimeout(campDailyUrl).catch(() => null);
         if (!cdRes?.ok) break;
         const cdJson = (await cdRes.json().catch(() => null)) as MetaCampaignDailyPage | null;
-        if (!cdJson || !Array.isArray(cdJson.data)) break;
+        if (!cdJson || 'error' in cdJson || !Array.isArray(cdJson.data)) break;
         campDailySucceeded = true;
         for (const row of cdJson.data) {
           const cid = row.campaign_id?.trim();
@@ -1843,7 +1902,16 @@ export async function syncSingleChannel(params: {
         campDailyPages += 1;
         campDailyUrl = cdJson.paging?.next?.trim() || null;
       }
-      if (campDailySucceeded && dailyByCampaign.size > 0) {
+      if (!campDailySucceeded || campDailyUrl || !insightsComplete) {
+        workspace.adCampaigns=previousCampaigns;
+        brand.metaAdsSyncCursor=null;
+        brand.metaAdsStaging=[];
+        recordSyncStatus(metaSnap,nowIso,[...unavailable,'campaigns']);
+        metaSnap.failureReason=!insightsComplete?'Account insights incomplete':'Campaign daily page '+(campDailyPages+1)+' incomplete';
+        return insightNote+' - '+metaSnap.failureReason;
+      }
+      recordSyncStatus(metaSnap,nowIso,unavailable);
+      if (dailyByCampaign.size > 0) {
         for (const r of generationRows) {
           if (!r.externalId) continue;
           const freshDays = dailyByCampaign.get(r.externalId);
@@ -3107,6 +3175,7 @@ export async function syncSingleChannel(params: {
       if (network === 'tiktokAds') missing.push('reach');
       recordSyncStatus(getNetworkSnapshot(workspace, brand.blogId, network), nowIso, missing);
       const reason = err instanceof IncompleteImport ? err.message : 'Invalid response or network failure';
+      getNetworkSnapshot(workspace, brand.blogId, network).failureReason = reason;
       return reason + partialNote(missing);
     }
     return null;
@@ -3130,6 +3199,7 @@ export async function syncBrandChannelMetrics(params: {
   brand: Brand;
   onlyNetwork?: NetworkKey;
   rebackfill?: boolean;
+  retryDates?: string[];
 }): Promise<ChannelSyncSummary> {
   const syncedNetworks: string[] = [];
   const skippedNetworks: string[] = [];
@@ -3188,6 +3258,7 @@ export async function syncBrandChannelMetrics(params: {
       network: conn.network,
       cred: stored,
       skipHistoricalBackfill,
+      retryDates: params.retryDates,
       rebackfill: params.rebackfill
     });
 
@@ -3200,6 +3271,9 @@ export async function syncBrandChannelMetrics(params: {
       if (status && status.at >= nowIso && status.status === 'partial') partialNetworks.push(conn.network);
     } else {
       skippedNetworks.push(conn.network);
+      const failed = getNetworkSnapshot(params.workspace,params.brand.blogId,conn.network);
+      recordSyncStatus(failed,nowIso,['provider']);
+      failed.failureReason='Provider request failed. Check account access.';
       details[conn.network] = 'Upstream API did not return stats (check token scope or expiry).';
     }
   }

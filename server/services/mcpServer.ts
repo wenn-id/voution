@@ -1,3 +1,4 @@
+import { metricFacts, comparisons, CALCULATION_VERSION } from './analyticsReview.js';
 import { readCampaign, campaignWarnings } from './adCampaignMetrics.js';
 import { validDailyBudget } from '../security/brandAccess.js';
 import { enforceRateLimit, type AuthContext } from '../security/authGuard.js';
@@ -1004,6 +1005,9 @@ export async function handleMcpJsonRpc(params: {
           paidSeparate: current.paid ?? null,
           comparison,
           unavailableChannels: current.unavailable,
+          metricDefinitions:metricFacts(current,access.owner.workspace,access.brand,'brandSummary'),
+          calculationVersion:CALCULATION_VERSION,
+          comparisons:comparisons(current,previous,'brandSummary'),
           postsInWindow: presentedPosts.length,
           topPostsCoverage: describePostInventoryCoverage(
             access.owner.workspace, access.brand, POST_INVENTORY_NETWORKS, interval.dateFrom, postInventory

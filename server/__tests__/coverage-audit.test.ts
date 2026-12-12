@@ -452,5 +452,5 @@ it('Breakouts and topics | remove the candidate, retain zeros and compare median
   f.workspace.topPosts = rows;
   const cc = await buildBrandCommandCenter(f.ctx);
   expect(cc.actionBrief.find((a) => a.category === 'winner')?.cta?.sourcePostId).toBe('5');
-  expect(cc.nextBestSlot?.localDateTime).toBeTruthy();
+  expect(cc.nextBestSlot?.localDateTime).toBeNull(); // no later-week validation
 });

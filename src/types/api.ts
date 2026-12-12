@@ -321,6 +321,7 @@ export interface EvolutionInsightOutlier {
 }
 
 export interface EvolutionExploreInsights {
+  timingEvidence?: {supported:boolean;sample:number;lift:number|null;baseline:number|null;spread:number[]|null};
   sampleSize: number;
   scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   medianScore: number | null;
@@ -668,6 +669,8 @@ export interface ReportSectionSnapshot {
 }
 
 export interface ReportArchiveItem {
+  calculationVersion?: string;
+  originalReportId?:string;
   id: string;
   blogId: number;
   title: string;
@@ -927,6 +930,8 @@ export interface SmartLink {
 }
 
 export interface AdCampaign {
+  providerAccountId?: string;
+  reportingTimeZone?: string;
   id: string;
   blogId: number;
   platform: 'metaAds' | 'googleAds' | 'tiktokAds';

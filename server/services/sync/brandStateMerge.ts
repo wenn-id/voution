@@ -19,6 +19,12 @@ export function mergeSyncedBrandState(
   const targetBrand = targetWorkspace.brands.find((b) => b.blogId === blogId && !b.deleted);
   const sourceBrand = syncedWorkspace.brands.find((b) => b.blogId === blogId);
   if (targetBrand && sourceBrand) {
+    for (const net of touched) {
+      const key = String(blogId);
+      const live = targetWorkspace.metricSnapshots?.[key]?.[net]?.lastSync;
+      const attempt = syncedWorkspace.metricSnapshots?.[key]?.[net]?.lastSync;
+      if (live && attempt && live.at > attempt.at) touched.delete(net);
+    }
     // Commit a validated campaign generation together with its marker. An older
     // scratch refresh must never replace a newer success, even on a failed attempt.
     for (const net of ['googleAds', 'tiktokAds'] as const) {
@@ -36,7 +42,7 @@ export function mergeSyncedBrandState(
         targetWorkspace.metricSnapshots[key] ??= {};
         // Keep the live observations even when the failed request started on an older snapshot.
         const snapshot = targetWorkspace.metricSnapshots[key][net] ?? syncedWorkspace.metricSnapshots![key][net];
-        if (snapshot) targetWorkspace.metricSnapshots[key][net] = { ...snapshot, lastSync: attempt };
+        if (snapshot) targetWorkspace.metricSnapshots[key][net] = { ...snapshot, lastSync: attempt, failureReason: syncedWorkspace.metricSnapshots?.[key]?.[net]?.failureReason };
         touched.delete(net);
         continue;
       }
@@ -51,6 +57,11 @@ export function mergeSyncedBrandState(
         c.blogId !== blogId || c.platform !== net || !ids.has(c.id))];
       targetBrand[`${net}Import`] = marker;
       if (net === 'googleAds') targetBrand.googleAdsLoginCustomerId = sourceBrand.googleAdsLoginCustomerId;
+    }
+    if(touched.has('metaAds')){
+      targetBrand.metaAdsSyncCursor=sourceBrand.metaAdsSyncCursor;
+      targetBrand.metaAdsStaging=sourceBrand.metaAdsStaging;
+      if(sourceBrand.metaAdsImport)targetBrand.metaAdsImport=sourceBrand.metaAdsImport;
     }
     for (const net of touched) {
       const srcConn = sourceBrand.connections[net];

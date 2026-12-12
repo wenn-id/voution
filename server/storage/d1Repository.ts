@@ -315,6 +315,7 @@ const SCHEMA_STATEMENTS = [
     event_name TEXT NOT NULL,
     utm_source TEXT,
     utm_medium TEXT,
+    utm_content TEXT,
     referrer TEXT,
     country_code TEXT,
     country_name TEXT,
@@ -1045,10 +1046,15 @@ export class D1PlatformRepository implements PlatformRepository {
       const schemaCheck = await this.db
         .prepare(
           `SELECT COUNT(*) AS cnt,
+           (SELECT COUNT(*) FROM pragma_table_info('web_events') WHERE name='utm_content') AS content_column,
+           (SELECT COUNT(*) FROM pragma_table_info('web_events')) AS event_columns,
            (SELECT pk FROM pragma_table_info('scheduled_posts') WHERE name = 'user_id') AS scope_pk
            FROM sqlite_master WHERE type = 'table' AND name IN (${tableListSql})`
         )
-        .first<{ cnt: number; scope_pk: number | null }>();
+        .first<{ cnt: number; scope_pk: number | null; content_column:number; event_columns:number }>();
+      if(schemaCheck?.event_columns && !schemaCheck.content_column) {
+        await this.db.prepare('ALTER TABLE web_events ADD COLUMN utm_content TEXT').run();
+      }
       if (Number(schemaCheck?.cnt ?? 0) < REQUIRED_SCHEMA_TABLES.length) {
         await this.db.batch(SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)));
       }
@@ -2637,7 +2643,7 @@ export class D1PlatformRepository implements PlatformRepository {
         if (collection[i]?.blogId === blogId) collection.splice(i, 1);
       }
     }
-    for (const map of [ws.metricsSeries, ws.metricSnapshots, ws.metricAccounts, ws.aiReplyConfigs]) {
+    for (const map of [ws.metricsSeries, ws.metricSnapshots, ws.conversionOrders, ws.metricAccounts, ws.aiReplyConfigs]) {
       if (map) delete map[String(blogId)];
     }
     ws.teamMembers = ws.teamMembers.filter(member => {
@@ -3646,8 +3652,8 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare(
         `INSERT INTO web_events (
           id, blog_id, visitor_id, session_id, event_type, path, event_name,
-          utm_source, utm_medium, referrer, country_code, country_name, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          utm_source, utm_medium, utm_content, referrer, country_code, country_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         ev.id,
@@ -3659,6 +3665,7 @@ export class D1PlatformRepository implements PlatformRepository {
         ev.eventName,
         ev.utmSource,
         ev.utmMedium,
+        ev.utmContent ?? null,
         ev.referrer,
         ev.countryCode,
         ev.countryName,
@@ -3673,8 +3680,8 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare(
         `INSERT INTO web_events (
           id, blog_id, visitor_id, session_id, event_type, path, event_name,
-          utm_source, utm_medium, referrer, country_code, country_name, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          utm_source, utm_medium, utm_content, referrer, country_code, country_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO NOTHING
         RETURNING id`
       )
@@ -3688,6 +3695,7 @@ export class D1PlatformRepository implements PlatformRepository {
         ev.eventName,
         ev.utmSource,
         ev.utmMedium,
+        ev.utmContent ?? null,
         ev.referrer,
         ev.countryCode,
         ev.countryName,
@@ -5928,6 +5936,7 @@ function mapWebEventRow(r: Record<string, unknown>): WebEventRow {
     path: String(r.path),
     eventName: String(r.event_name),
     utmSource: r.utm_source ? String(r.utm_source) : null,
+    utmContent: r.utm_content ? String(r.utm_content) : null,
     utmMedium: r.utm_medium ? String(r.utm_medium) : null,
     referrer: r.referrer ? String(r.referrer) : null,
     countryCode: r.country_code ? String(r.country_code) : null,

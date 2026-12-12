@@ -11,7 +11,7 @@ import {
 } from './adCampaignImport.js';
 
 interface Row {
-  customer?: { id?: string; currencyCode?: string; descriptiveName?: string };
+  customer?: { id?: string; timeZone?:string; currencyCode?: string; descriptiveName?: string };
   campaign?: {
     id: string;
     name?: string;
@@ -67,7 +67,7 @@ export async function importGoogleCampaigns(ctx: GoogleContext) {
   // A conversion-action segment cannot be combined with delivery metrics. Joining on
   // campaign/day keeps spend single-counted even with multiple conversion actions.
   const [customers, catalog, performance, values, settings] = await Promise.all([
-    query(`SELECT customer.id, customer.descriptive_name, customer.currency_code, segments.date,
+    query(`SELECT customer.id, customer.descriptive_name, customer.currency_code, customer.time_zone, segments.date,
       metrics.impressions, metrics.clicks, metrics.interactions, metrics.cost_micros, metrics.conversions, metrics.conversions_value
       FROM customer WHERE ${dates} ORDER BY segments.date ASC`),
     query(`SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type,
@@ -83,6 +83,11 @@ export async function importGoogleCampaigns(ctx: GoogleContext) {
   ]);
   let currency = ctx.currency;
   function verifyCurrency(row: Row) {
+    const zone=row.customer?.timeZone;
+    if(zone){
+      requireImport(!ctx.reportingTimeZone||zone===ctx.reportingTimeZone,'Inconsistent account timezone');
+      ctx.reportingTimeZone=zone;
+    }
     const code = row.customer?.currencyCode?.trim().toUpperCase();
     if (!code) return;
     requireImport(!currency || code === currency, 'Inconsistent Google Ads currency');

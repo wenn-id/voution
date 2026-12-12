@@ -202,6 +202,9 @@ export function invalidateBackfilledFollowers(
 /** Records what the latest sync could not refresh, separately from the values it left untouched. */
 export function recordSyncStatus(snap: NetworkMetricSnapshot, nowIso: string, unavailable: string[]): void {
   const unique = Array.from(new Set(unavailable));
+  if (!snap.lastCompleteAt && snap.lastSync?.status === 'complete' && !snap.instagramDaily?.pendingDays) snap.lastCompleteAt = snap.lastSync.at;
+  if (!unique.length && !snap.instagramDaily?.pendingDays) snap.lastCompleteAt = nowIso;
+  delete snap.failureReason;
   snap.lastSync = { at: nowIso, status: unique.length > 0 ? 'partial' : 'complete', unavailable: unique };
 }
 

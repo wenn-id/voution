@@ -13,16 +13,14 @@ export const SECTION_DAILY = 'Daily Evolution Curve';
 export const SECTION_CAMPAIGN_SPEND = 'Campaign Spend & ROAS';
 
 /** Sections the document can render from stored, same-window facts. */
-const SUPPORTED_SECTIONS = new Set([SECTION_BRAND_KPIS, SECTION_DAILY, SECTION_CAMPAIGN_SPEND]);
+const SUPPORTED_SECTIONS = new Set([SECTION_BRAND_KPIS, SECTION_DAILY, SECTION_CAMPAIGN_SPEND,'Top Performing Posts','Top Posts','Channel Breakdown','Metric coverage']);
 
 /** Why a section the catalogue names cannot be part of the document. */
 const UNSUPPORTED_REASONS: Record<string, string> = {
   'Ad Groups & Keywords': 'ad group figures are stored without a date window or currency',
   'SmartLink Clicks': 'no per-SmartLink click total is stored for a date window',
   'Web Attribution': 'no UTM session attribution total is stored for a date window',
-  'Top Performing Posts': 'post rankings are not rendered in the PDF yet',
-  'Top Posts': 'post rankings are not rendered in the PDF yet',
-  'Channel Breakdown': 'per-channel totals are not rendered in the PDF yet'
+
 };
 
 export function sectionSupport(name: string): { name: string; supported: boolean; reason: string | null } {
@@ -205,13 +203,21 @@ export function resolveCampaignSpendSection(params: {
  * document prints; the others carry the reason they are missing.
  */
 export function resolveReportSections(params: {
+  evidence?:ReturnType<typeof import("./analyticsReview.js").reportEvidence>;
   template: Pick<ReportTemplate, 'sections'>;
   workspace: BeeloftDatabase;
   brand: Brand;
   dateFrom: string;
   dateTo: string;
 }): ReportSectionSnapshot[] {
-  return params.template.sections.map((name) => {
+  const names=[...params.template.sections];
+  if(params.evidence && !names.includes(SECTION_CAMPAIGN_SPEND) && !names.includes('Metric coverage'))names.push('Metric coverage');
+  return names.map((name) => {
+    const rows=name==='Channel Breakdown'?params.evidence?.channels:
+      name==='Top Performing Posts'||name==='Top Posts'?params.evidence?.top:
+      name==='Metric coverage'?params.evidence?.coverage:undefined;
+    if(rows)return {name,status:rows.length?'included' as const:'unavailable' as const,
+      reason:!rows.length?'No measured rows for this period':name.startsWith('Top ')?'Up to ten posts ranked by measured reach':null,rows};
     if (name === SECTION_CAMPAIGN_SPEND) return resolveCampaignSpendSection(params);
     const support = sectionSupport(name);
     return support.supported

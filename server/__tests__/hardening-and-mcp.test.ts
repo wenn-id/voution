@@ -295,6 +295,9 @@ describe('Hardening & Universal AI Agent Connector (MCP + OpenAPI + 6-Gate Appro
     expect(bs.json().result.structuredContent).toMatchObject({
       views: 250, impressions: null, pageviews: null, reach: null, interactions: null, clicks: null
     });
+    expect(bs.json().result.structuredContent.metricDefinitions).toEqual(expect.arrayContaining([
+      expect.objectContaining({field:'impressions',unit:'views',value:250,formula:'Sum of measured account-days'})
+    ]));
     expect(typeof bs.json().result.structuredContent.latestFollowers).toBe('number');
 
     const cc = await mcpCall({

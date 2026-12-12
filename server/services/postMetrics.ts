@@ -1,3 +1,4 @@
+import { checkpoint, dueCheckpoint } from './analyticsEvidence.js';
 import type { BeeloftDatabase, EvolutionPostRow, NetworkKey } from '../types.js';
 
 /**
@@ -76,7 +77,7 @@ export function buildPostRow(
       : durationSec !== null && durationSec > 0 && avgWatchTimeSec !== null
         ? Number(Math.min(100, (avgWatchTimeSec / durationSec) * 100).toFixed(1))
         : null;
-  return {
+  return checkpoint({
     ...identity,
     ...(Number.isFinite(publishedMs) ? { publishedTime: new Date(publishedMs).toISOString() } : {}),
     impressions,
@@ -110,7 +111,7 @@ export function buildPostRow(
     ...(m.exits !== undefined ? { exits: measured(m.exits) } : {}),
     ...(m.collaboratorHandle ? { collaboratorHandle: m.collaboratorHandle } : {}),
     ...(m.promotedViews !== undefined ? { promotedViews: measured(m.promotedViews) } : {})
-  };
+  });
 }
 
 /** A post Voution just published: nothing has been measured yet. */
@@ -206,8 +207,8 @@ export function pickInsightTargets<T extends { rowId: string }>(
     .map((c, index) => {
       const prev = stored(c.rowId);
       const last = prev?.metricsSource === insightSource && prev.observedAt ? prev.observedAt : '';
-      return { rowId: c.rowId, last, index };
+      return { rowId: c.rowId, last, index, due: Number(!!prev && !!dueCheckpoint(prev)) };
     })
-    .sort((a, b) => a.last.localeCompare(b.last) || a.index - b.index);
+    .sort((a, b) => b.due - a.due || a.last.localeCompare(b.last) || a.index - b.index);
   return new Set(ranked.slice(0, budget).map((r) => r.rowId));
 }

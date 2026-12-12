@@ -38,7 +38,7 @@ async function pages<T>(path: string, token: string, query: Record<string, strin
     const response = await fetchWithTimeout(url.toString(), {
       headers: { 'Access-Token': token }
     });
-    requireImport(response.ok, 'TikTok HTTP ' + response.status);
+    requireImport(response.ok, 'TikTok HTTP ' + response.status + ' on ' + path + ' page ' + page);
     const body = (await response.json()) as Page<T>;
     requireImport(
       body?.code === 0 && Array.isArray(body.data?.list),
@@ -97,7 +97,7 @@ export async function importTikTokCampaigns(ctx: ImportContext, token: string) {
     end_date: ctx.until
   };
   const [info, activity, campaigns, results] = await Promise.all([
-    pages<{ advertiser_id?: string; currency: string; name?: string }>(
+    pages<{ advertiser_id?: string; timezone?:string; currency: string; name?: string }>(
       'advertiser/info/',
       token,
       { advertiser_ids: JSON.stringify([ctx.accountId]) },
@@ -167,7 +167,7 @@ export async function importTikTokCampaigns(ctx: ImportContext, token: string) {
     daily.set(id, days);
   }
   const detail = publishCampaigns(
-    ctx,
+    {...ctx,reportingTimeZone:info[0].timezone},
     'tiktokAds',
     info[0].currency.trim().toUpperCase(),
     accounts,

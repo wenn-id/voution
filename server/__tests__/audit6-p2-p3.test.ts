@@ -299,7 +299,7 @@ describe('Audit 6 P2 & P3 Findings (#104-#113 / Audit6 #7-#16)', () => {
               data: items,
               paging: {
                 cursors: { after: `p${nextPage}` },
-                next: `https://graph.facebook.com/v25.0/act_501/campaigns?after=p${nextPage}`
+                next: `https://graph.facebook.com/v25.0/act_501/campaigns?after=p${nextPage}&access_token=example`
               }
             }),
             { status: 200 }
@@ -327,6 +327,7 @@ describe('Audit 6 P2 & P3 Findings (#104-#113 / Audit6 #7-#16)', () => {
     expect(pass1.details.metaAds.toLowerCase()).toContain('more pages remaining');
     expect(row.workspace.adCampaigns.filter((c) => c.platform === 'metaAds')).toHaveLength(500);
     expect(brand.metaAdsSyncCursor?.nextUrl).toContain('after=p11');
+    expect(brand.metaAdsSyncCursor?.nextUrl).not.toContain('access_token');
     await repo.saveUser(row);
 
     // Refresh 2 (after reload!): resumes from persisted cursor and imports campaign #501!
