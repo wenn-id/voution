@@ -2214,7 +2214,7 @@ export interface PlatformRepository {
 
   saveOAuthState(row: OAuthStateRow): Promise<void>;
   consumeOAuthState(state: string): Promise<OAuthStateRow | null>;
-  saveOAuthCredential(row: OAuthCredentialRow): Promise<void>;
+  saveOAuthCredential(row: OAuthCredentialRow, expected?: OAuthCredentialRow): Promise<void>;
   getOAuthCredential(blogId: number, network: NetworkKey): Promise<OAuthCredentialRow | null>;
   listOAuthCredentialsByBlog(blogId: number): Promise<OAuthCredentialRow[]>;
   findOAuthCredentialByAccountId(

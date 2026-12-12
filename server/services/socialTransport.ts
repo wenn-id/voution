@@ -825,25 +825,79 @@ export function returnedNumber(value: unknown): number | undefined {
   return undefined;
 }
 
-export async function ensureFreshOAuthCredential(params: {
-  repo: PlatformRepository;
-  env?: EdgeEnv;
-  cred: OAuthCredentialRow;
-}): Promise<OAuthCredentialRow> {
-  const { cred, env, repo } = params;
-  if (!cred.refreshToken || !cred.expiresAt) return cred;
-  const expiresMs = Date.parse(cred.expiresAt);
-  if (Number.isFinite(expiresMs) && expiresMs - Date.now() > 5 * 60 * 1000) {
-    return cred;
-  }
+type RefreshRequest = { repo: PlatformRepository; env?: EdgeEnv; cred: OAuthCredentialRow };
+const refreshes = new WeakMap<PlatformRepository, Map<string, Promise<OAuthCredentialRow>>>();
 
+export async function ensureFreshOAuthCredential(params: RefreshRequest): Promise<OAuthCredentialRow> {
+  const { repo, cred } = params;
+  const direct = cred.network === 'threads' ||
+    (cred.network === 'instagram' && cred.accessToken.startsWith('igdirect:'));
+  const remaining = Date.parse(cred.expiresAt || '') - Date.now();
+  if (!cred.expiresAt && !(cred.network === 'bluesky' && cred.refreshToken)) return cred;
+  if (remaining > (direct ? 30 * 60_000 : 5 * 60_000)) return cred;
+  if (!direct && !cred.refreshToken) {
+    if (remaining > 0) return cred;
+    throw new Error('Channel authorization expired. Reconnect the channel.');
+  }
+  const key = cred.blogId + ':' + cred.network;
+  const locks = refreshes.get(repo) ?? new Map<string, Promise<OAuthCredentialRow>>();
+  refreshes.set(repo, locks);
+  const existing = locks.get(key);
+  if (existing) {
+    const result = await existing;
+    if (result.accountId !== cred.accountId || result.userId !== cred.userId) throw new Error('Channel changed during refresh.');
+    return result;
+  }
+  const task = refreshCredential(params, direct).finally(() => locks.delete(key));
+  locks.set(key, task);
+  return task;
+}
+
+async function refreshCredential({ repo, cred, env }: RefreshRequest, direct: boolean): Promise<OAuthCredentialRow> {
+  const stored = await repo.getOAuthCredential(cred.blogId, cred.network);
+  if (!stored || stored.accountId !== cred.accountId || stored.userId !== cred.userId) {
+    throw new Error('Channel changed during refresh.');
+  }
+  if (stored.accessToken !== cred.accessToken || stored.refreshToken !== cred.refreshToken) return stored;
+  const refreshToken = cred.refreshToken || '';
   try {
     const globalMeta = await repo.getGlobalMeta();
     let nextAccess = '';
     let nextRefresh = cred.refreshToken;
     let expiresInSec = 3600;
 
-    if (cred.network === 'youtube' || cred.network === 'gmb' || cred.network === 'googleAds') {
+    if (direct) {
+      const instagram = cred.network === 'instagram';
+      const endpoint = instagram ? 'https://graph.instagram.com/refresh_access_token'
+        : 'https://graph.threads.net/refresh_access_token';
+      const query = new URLSearchParams({
+        grant_type: instagram ? 'ig_refresh_token' : 'th_refresh_token',
+        access_token: instagram ? cred.accessToken.slice('igdirect:'.length) : cred.accessToken
+      });
+      const res = await fetchWithTimeout(endpoint + '?' + query, { redirect: 'error' });
+      if (res.ok) {
+        const data = await res.json() as { access_token?: string; expires_in?: number };
+        if (data.access_token) nextAccess = (instagram ? 'igdirect:' : '') + data.access_token;
+        expiresInSec = data.expires_in || 5184000;
+      }
+    } else if (cred.network === 'linkedin') {
+      const community = resolveLinkedInCommunityCredentials(env);
+      const app = community.configured ? community : resolveProviderCredentials('linkedin', env, globalMeta);
+      if (app.clientId && app.clientSecret) {
+        const res = await fetchWithTimeout('https://www.linkedin.com/oauth/v2/accessToken', {
+          method: 'POST', redirect: 'error', body: new URLSearchParams({
+            grant_type: 'refresh_token', client_id: app.clientId, client_secret: app.clientSecret,
+            refresh_token: refreshToken
+          })
+        });
+        if (res.ok) {
+          const data = await res.json() as { access_token?: string; refresh_token?: string; expires_in?: number };
+          nextAccess = data.access_token || '';
+          nextRefresh = data.refresh_token || refreshToken;
+          expiresInSec = data.expires_in || 5184000;
+        }
+      }
+    } else if (cred.network === 'youtube' || cred.network === 'gmb' || cred.network === 'googleAds') {
       const gg = resolveProviderCredentials('google', env, globalMeta);
       if (gg.clientId && gg.clientSecret) {
         const res = await fetchWithTimeout('https://oauth2.googleapis.com/token', {
@@ -852,7 +906,7 @@ export async function ensureFreshOAuthCredential(params: {
           body: new URLSearchParams({
             client_id: gg.clientId,
             client_secret: gg.clientSecret,
-            refresh_token: cred.refreshToken,
+            refresh_token: refreshToken,
             grant_type: 'refresh_token'
           })
         });
@@ -875,7 +929,7 @@ export async function ensureFreshOAuthCredential(params: {
             'Content-Type': 'application/x-www-form-urlencoded'
           },
           body: new URLSearchParams({
-            refresh_token: cred.refreshToken,
+            refresh_token: refreshToken,
             grant_type: 'refresh_token'
           })
         });
@@ -897,7 +951,7 @@ export async function ensureFreshOAuthCredential(params: {
           body: new URLSearchParams({
             client_key: tt.clientId,
             client_secret: tt.clientSecret,
-            refresh_token: cred.refreshToken,
+            refresh_token: refreshToken,
             grant_type: 'refresh_token'
           })
         });
@@ -922,7 +976,7 @@ export async function ensureFreshOAuthCredential(params: {
           },
           body: new URLSearchParams({
             grant_type: 'refresh_token',
-            refresh_token: cred.refreshToken
+            refresh_token: refreshToken
           })
         });
         if (res.ok) {
@@ -944,7 +998,7 @@ export async function ensureFreshOAuthCredential(params: {
             client_id: tv.clientId,
             client_secret: tv.clientSecret,
             grant_type: 'refresh_token',
-            refresh_token: cred.refreshToken
+            refresh_token: refreshToken
           })
         });
         if (res.ok) {
@@ -956,10 +1010,10 @@ export async function ensureFreshOAuthCredential(params: {
           }
         }
       }
-    } else if (cred.network === 'bluesky' && cred.refreshToken) {
+    } else if (cred.network === 'bluesky' && refreshToken) {
       const res = await fetchWithTimeout('https://bsky.social/xrpc/com.atproto.server.refreshSession', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${cred.refreshToken}` }
+        headers: { Authorization: `Bearer ${refreshToken}` }
       });
       if (res.ok) {
         const j = (await res.json()) as { accessJwt?: string; refreshJwt?: string };
@@ -979,12 +1033,11 @@ export async function ensureFreshOAuthCredential(params: {
         expiresAt: new Date(Date.now() + expiresInSec * 1000).toISOString(),
         updatedAt: new Date().toISOString()
       };
-      await repo.saveOAuthCredential(updated);
+      await repo.saveOAuthCredential(updated, cred);
       return updated;
     }
   } catch {
-    // Retain existing credential on transient upstream error
+    // Never propagate a provider URL or token in a refresh error.
   }
-
-  return cred;
+  throw new Error('Channel token refresh failed. Retry or reconnect the channel.');
 }

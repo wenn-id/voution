@@ -4136,7 +4136,7 @@ export class D1PlatformRepository implements PlatformRepository {
     };
   }
 
-  async saveOAuthCredential(row: OAuthCredentialRow): Promise<void> {
+  async saveOAuthCredential(row: OAuthCredentialRow, expected?: OAuthCredentialRow): Promise<void> {
     await this.ensureReady();
     const storedAccessToken = await encryptAtRest(row.accessToken, this.encryptionKey, {
       requireKey: this.requireEncryptionKey
@@ -4146,6 +4146,25 @@ export class D1PlatformRepository implements PlatformRepository {
           requireKey: this.requireEncryptionKey
         })
       : null;
+    if (expected) {
+      // Encrypted values have random nonces. Check the plaintext snapshot, then
+      // condition the write on the exact ciphertext observed, including rotation.
+      const prev = await this.db.prepare('SELECT * FROM oauth_credentials WHERE blog_id = ? AND network = ?')
+        .bind(row.blogId, row.network).first<Record<string, string | null>>();
+      if (!prev || !prev.access_token || prev.account_id !== expected.accountId ||
+          await decryptAtRest(prev.access_token, this.encryptionKey, this.previousEncryptionKeys) !== expected.accessToken ||
+          (prev.refresh_token ? await decryptAtRest(prev.refresh_token, this.encryptionKey, this.previousEncryptionKeys) : null) !== expected.refreshToken) {
+        throw new Error('Channel changed during refresh.');
+      }
+      const saved = await this.db.prepare(`UPDATE oauth_credentials
+        SET access_token = ?, refresh_token = ?, expires_at = ?, updated_at = ?
+        WHERE user_id = ? AND blog_id = ? AND network = ? AND account_id IS ?
+          AND access_token = ? AND refresh_token IS ? RETURNING blog_id`)
+        .bind(storedAccessToken, storedRefreshToken, row.expiresAt, row.updatedAt, row.userId, row.blogId,
+          row.network, prev.account_id, prev.access_token, prev.refresh_token).first();
+      if (!saved) throw new Error('Channel changed during refresh.');
+      return;
+    }
     await this.db
       .prepare(
         `INSERT OR REPLACE INTO oauth_credentials (

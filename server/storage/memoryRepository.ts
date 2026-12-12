@@ -1039,11 +1039,16 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return hit;
   }
 
-  async saveOAuthCredential(row: OAuthCredentialRow): Promise<void> {
+  async saveOAuthCredential(row: OAuthCredentialRow, expected?: OAuthCredentialRow): Promise<void> {
     await this.ensureReady();
     // Mutate and flush inside persistLock so this write is ordered after any in-flight saveUser
     // (whose failed-flush rollback would otherwise undo it) and is rolled back if its own flush fails.
     await this.withPersistLock(async () => {
+      if (expected && !this.data.oauthCredentials.some(c => c.blogId === row.blogId &&
+          c.network === row.network && c.userId === row.userId && c.accountId === expected.accountId &&
+          c.accessToken === expected.accessToken && c.refreshToken === expected.refreshToken)) {
+        throw new Error('Channel changed during refresh.');
+      }
       const prev = this.data.oauthCredentials;
       this.data.oauthCredentials = prev.filter(
         (c) => !(c.blogId === row.blogId && c.network === row.network)

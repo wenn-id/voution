@@ -899,9 +899,10 @@ export async function exchangeOAuthCallback(params: {
           client_secret: li.clientSecret
         })
       });
-      const tJson = (await tRes.json()) as { access_token?: string; expires_in?: number };
+      const tJson = (await tRes.json()) as { access_token?: string; refresh_token?: string; expires_in?: number };
       if (!tRes.ok || !tJson.access_token) return { error: 'LinkedIn OAuth token exchange failed.', popup: isPopup };
       accessToken = tJson.access_token;
+      refreshToken = tJson.refresh_token || null;
       expiresInSec = tJson.expires_in || 5184000;
 
       const org = liComm.configured ? await discoverLinkedInOrganization(accessToken, env) : null;
