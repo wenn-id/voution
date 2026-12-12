@@ -830,7 +830,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async listPostInventory(
     blogId: number,
-    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number }
+    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number; allPages?: boolean }
   ): Promise<EvolutionPostRow[]> {
     await this.ensureReady();
     const limit = Math.max(1, Math.min(2000, Math.floor(options?.limit ?? 1000)));
@@ -843,8 +843,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (options?.untilIso && instant > options.untilIso) continue;
       out.push({ ...row });
     }
-    out.sort((a, b) => postInstant(b).localeCompare(postInstant(a)));
-    return out.slice(0, limit);
+    out.sort((a, b) => {
+      const left = [postInstant(a), a.network, postInventoryKeyOf(a)];
+      const right = [postInstant(b), b.network, postInventoryKeyOf(b)];
+      for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return left[i] < right[i] ? 1 : -1;
+      return 0;
+    });
+    return options?.allPages ? out : out.slice(0, limit);
   }
 
   async insertWebEventOnce(ev: WebEventRow): Promise<boolean> {

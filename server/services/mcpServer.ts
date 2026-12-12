@@ -42,7 +42,7 @@ import {
   resolvePostDestinationAccountIds,
   sanitizeNetworkOverrides
 } from './plannerRevision.js';
-import { recordPublishedDeliveries, selectPostsPublishedInWindow } from './postInventory.js';
+import { describePostInventoryCoverage, POST_INVENTORY_NETWORKS, readPostWindow, recentPostWindow, recordPublishedDeliveries, selectPostsPublishedInWindow } from './postInventory.js';
 import { presentPostRows } from './postMetrics.js';
 import {
   dispatchExternalAlerts,
@@ -936,7 +936,7 @@ export async function handleMcpJsonRpc(params: {
       if (!interval.ok) {
         return rpcResult(req.id, toolErr('INVALID_INTERVAL', interval.error), negotiatedProto);
       }
-      const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+      const postInventory = await readPostWindow(repo, access.brand, interval.prevDateFrom, interval.dateTo);
       const current = await computeCanonicalBrandMetrics({
         repo,
         workspace: access.owner.workspace,
@@ -966,8 +966,7 @@ export async function handleMcpJsonRpc(params: {
       const commandCenter = await buildBrandCommandCenter({
         repo,
         workspace: access.owner.workspace,
-        brand: access.brand,
-        postInventory
+        brand: access.brand
       });
       const contentIntelligence = buildBrandContentIntelligence({
         brand: access.brand,
@@ -993,6 +992,8 @@ export async function handleMcpJsonRpc(params: {
           window: { dateFrom: interval.dateFrom, dateTo: interval.dateTo, days: interval.days },
           connectedNetworks: current.connectedNetworks,
           ...current.deliveryTotals,
+          webCoverage: current.webCoverage,
+          webUniqueVisitors: current.webUniqueVisitors,
           reach: measuredTotal(current, 'reach'),
           interactions: measuredTotal(current, 'interactions'),
           clicks: measuredTotal(current, 'clicks'),
@@ -1003,6 +1004,9 @@ export async function handleMcpJsonRpc(params: {
           comparison,
           unavailableChannels: current.unavailable,
           postsInWindow: presentedPosts.length,
+          topPostsCoverage: describePostInventoryCoverage(
+            access.owner.workspace, access.brand, POST_INVENTORY_NETWORKS, interval.dateFrom, postInventory
+          ),
           topPosts: presentedPosts.slice(0, 10),
           commandCenter,
           contentIntelligence
@@ -1017,12 +1021,10 @@ export async function handleMcpJsonRpc(params: {
         await recordAudit({ repo, userId: user.userId, tool: toolName, scope: 'mcp:evolution:read', blogId: argBlogId, status: 'denied', authMethod: auth.authMethod, detail: access.error });
         return rpcResult(req.id, toolErr('ACCESS_DENIED', access.error), negotiatedProto);
       }
-      const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
       const data = await buildBrandCommandCenter({
         repo,
         workspace: access.owner.workspace,
-        brand: access.brand,
-        postInventory
+        brand: access.brand
       });
       await recordAudit({
         repo,
@@ -1052,7 +1054,7 @@ export async function handleMcpJsonRpc(params: {
       if (!interval.ok) {
         return rpcResult(req.id, toolErr('INVALID_INTERVAL', interval.error), negotiatedProto);
       }
-      const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+      const postInventory = await readPostWindow(repo, access.brand, interval.dateFrom, interval.dateTo);
       const rows = presentPostRows(
         selectPostsPublishedInWindow(access.owner.workspace, access.brand, null, interval.dateFrom, interval.dateTo, postInventory),
         access.brand.engagementRatioMode
@@ -1103,7 +1105,7 @@ export async function handleMcpJsonRpc(params: {
       }
       const compareMode = typeof args.compare === 'string' ? args.compare.trim().toLowerCase() : 'previous';
       const compareRange = compareMode === 'none' ? null : { dateFrom: interval.prevDateFrom, dateTo: interval.prevDateTo };
-      const postInventory = await repo.listPostInventory(access.brand.blogId, { network, limit: 1000 });
+      const postInventory = await readPostWindow(repo, access.brand, interval.dateFrom, interval.dateTo, network, compareRange);
       const data = await buildEvolutionDeepDive({
         repo,
         workspace: access.owner.workspace,
@@ -1689,7 +1691,7 @@ export async function handleMcpJsonRpc(params: {
       if (touchedNetworks.length > 0) {
         const syncedAt = new Date().toISOString();
         const [postInventory, oauthCredentials] = await Promise.all([
-          repo.listPostInventory(access.brand.blogId, { limit: 300 }).catch(() => []),
+          recentPostWindow(repo, access.brand).catch(() => []),
           repo.listOAuthCredentialsByBlog(access.brand.blogId).catch(() => [])
         ]);
         const commitRes = await runAtomicUserMutation(

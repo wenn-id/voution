@@ -1,5 +1,6 @@
 import { referrerHostSql } from '../services/referrerHost.js';
 import {
+  markInventoryIncomplete,
   mergePostRowPair,
   postInstant,
   postInventoryKeyOf,
@@ -4099,7 +4100,7 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async listPostInventory(
     blogId: number,
-    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number }
+    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number; allPages?: boolean }
   ): Promise<EvolutionPostRow[]> {
     await this.ensureReady();
     const limit = Math.max(1, Math.min(2000, Math.floor(options?.limit ?? 1000)));
@@ -4117,27 +4118,35 @@ export class D1PlatformRepository implements PlatformRepository {
       clauses.push('published_time <= ?');
       binds.push(options.untilIso);
     }
-    binds.push(limit);
-
-    const res = await this.withPostInventoryTable(() =>
-      this.db
-        .prepare(
-          `SELECT payload_json FROM post_inventory
-           WHERE ${clauses.join(' AND ')}
-           ORDER BY published_time DESC
-           LIMIT ?`
-        )
-        .bind(...binds)
-        .all<{ payload_json: string }>()
-    );
-
     const out: EvolutionPostRow[] = [];
-    for (const r of res.results) {
-      try {
-        out.push(JSON.parse(String(r.payload_json)) as EvolutionPostRow);
-      } catch {
-        // Skip corrupt row
+    type Row = { published_time: string; network: NetworkKey; post_key: string; payload_json: string };
+    let cursor: Row | undefined;
+    // Include the entire primary key in the cursor. Hundreds of posts can share one timestamp.
+    for (;;) {
+      const where = [...clauses];
+      const args = [...binds];
+      if (cursor) {
+        where.push('(published_time, network, post_key) < (?, ?, ?)');
+        args.push(cursor.published_time, cursor.network, cursor.post_key);
       }
+      const res = await this.withPostInventoryTable(() =>
+        this.db.prepare(`SELECT published_time, network, post_key, payload_json FROM post_inventory
+          WHERE ${where.join(' AND ')}
+          ORDER BY published_time DESC, network DESC, post_key DESC LIMIT ?`)
+          .bind(...args, limit).all<Row>()
+      );
+      for (const r of res.results) {
+        try {
+          const row = JSON.parse(r.payload_json) as EvolutionPostRow;
+          if (!row?.id || row.blogId !== blogId || row.network !== r.network || !row.publishedAt) {
+            markInventoryIncomplete(out, r.network);
+          } else out.push(row);
+        } catch {
+          markInventoryIncomplete(out, r.network);
+        }
+      }
+      if (!options?.allPages || res.results.length < limit) break;
+      cursor = res.results[res.results.length - 1];
     }
     return out;
   }

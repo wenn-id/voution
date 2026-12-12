@@ -83,7 +83,7 @@ export interface DailyMetricPoint {
   /** Oldest observation date behind the carried-forward audience stock; null = unknown. */
   followersAsOf?: string | null;
   /** Website visitors observed on this day (a daily count, not an audience stock). */
-  visitors?: number;
+  visitors?: number | null;
 }
 
 export interface EvolutionKpi {
@@ -302,7 +302,7 @@ export interface EvolutionInsightHeatmapCell {
   hourBlock: number;
   count: number;
   avgScore: number | null;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
 }
 
 export interface EvolutionInsightOutlier {
@@ -322,7 +322,7 @@ export interface EvolutionInsightOutlier {
 
 export interface EvolutionExploreInsights {
   sampleSize: number;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   medianScore: number | null;
   bestTimeHeatmap: EvolutionInsightHeatmapCell[];
   bestSlot: { dayLabel: string; hourRange: string; avgScore: number; count: number } | null;
@@ -353,6 +353,7 @@ export interface EvolutionExploreInsights {
 }
 
 export interface EvolutionDeepDiveData {
+  coverageNotice?: string | null;
   connected: boolean;
   network: NetworkKey;
   networkLabel: string;
@@ -441,15 +442,18 @@ export interface EvolutionSummaryResponse {
   }>;
   accountFilter?: string | null;
   historicalNetworks?: string[];
-  /** Reach totals are daily reach added up, not unique people for the period. */
-  reachBasis?: 'daily_sum';
+  /** Daily reach can count the same account on multiple days. */
+  reachBasis?: 'daily_sum' | 'provider_period_unique';
+  providerPeriodReach?: { value: number; since: string; until: string; metric: string } | null;
   /** Calendar of the daily rows: brand timezone, plus channels reported in the provider's own days. */
   dayConvention?: { timeZone: string; providerDays: Array<{ network: string; timeZone: string; note: string }> };
-  webUniqueVisitors?: { value: number; basis: 'period_distinct' | 'daily_sum' } | null;
+  webUniqueVisitors?: { value: number | null; basis: 'period_distinct' | 'daily_sum' } | null;
   /** Where the website days come from (raw events, materialised facts, legacy snapshot) and what is not retained. */
   webCoverage?: {
     sources: { raw: number; finalized: number; partial: number; legacy_snapshot: number };
     reachUnavailableDays: number;
+    visitorDates: string[];
+    trackedClicks: number | null;
     unretainedDays: number;
     retainedFrom: string | null;
     rawRetentionDays: number;
@@ -496,6 +500,9 @@ export interface MirrorChannelEntry {
   publishedAt: string;
   permalink: string | null;
   reach: number | null;
+  impressions: number | null;
+  exposure: string | null;
+  interactionBasis: string | null;
   views: number | null;
   interactions: number | null;
   engagementRate: number | null;
@@ -510,7 +517,7 @@ export interface CrossChannelMirrorGroup {
   similarityPct: number;
   publishedDate: string;
   winnerNetwork: NetworkKey | null;
-  winnerMetric: 'reach' | 'views' | 'interactions' | null;
+  winnerMetric: 'reach' | 'views' | 'impressions' | 'interactions' | null;
   winnerRatio: number | null;
   channels: MirrorChannelEntry[];
 }
@@ -529,7 +536,7 @@ export interface BrandContentIntelligence {
   isDefaultPillars: boolean;
   totalClassifiedPosts: number;
   medianScore: number | null;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   pillars: ContentPillarSummary[];
   topPillar: { id: string; label: string; postsCount: number; liftVsMedianPct: number | null } | null;
   postPillars: Record<string, { pillarId: string; pillarLabel: string; source: 'manual' | 'auto' | 'uncategorized' }>;
@@ -596,10 +603,10 @@ export interface BrandCommandCenter {
     network: NetworkKey;
     dayLabel: string;
     hourRange: string;
-    localDateTime: string;
+    localDateTime: string | null;
     sampleCount: number;
     avgScore: number;
-    scoreUnit: 'reach' | 'views' | 'interactions';
+    scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   } | null;
 }
 

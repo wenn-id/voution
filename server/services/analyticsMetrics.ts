@@ -1,4 +1,4 @@
-import { POST_INVENTORY_NETWORKS, countPublicationsInRange, describePostInventoryCoverage } from './postInventory.js';
+import { readPostWindow, POST_INVENTORY_NETWORKS, countPublicationsInRange, describePostInventoryCoverage } from './postInventory.js';
 import type { BeeloftDatabase, Brand, DailyMetricField, DailyMetricPoint, DeliveryTotals, DeliveryUnit, EvolutionPostRow, NetworkKey, PlatformRepository, PublicationBreakdown } from '../types.js';
 import { DAILY_FIELDS, DELIVERY_UNITS, deliveryUnit, emptyDeliveries, fieldMeasured, analyticsImportReason, importsMetric, unavailableFields, type CoverageField } from './metricCoverage.js';
 import { UNATTRIBUTED_ACCOUNT, connectedAccountKey, listMetricAccounts, rowAccountKey } from './metricAccounts.js';
@@ -95,6 +95,8 @@ export interface WebHistoryCoverageSummary {
   sources: { raw: number; finalized: number; partial: number; legacy_snapshot: number };
   /** Days whose distinct visitors cannot be computed (visitor identities are not retained). */
   reachUnavailableDays: number;
+  visitorDates: string[];
+  trackedClicks: number | null;
   /** Days of the window that lie before any retained website history: unknown, not zero. */
   unretainedDays: number;
   /** First reporting day with retained website history (raw or materialised); null when unknown. */
@@ -166,9 +168,9 @@ export async function buildLiveWebDaily(params: {
   const sources = { raw: 0, finalized: 0, partial: 0, legacy_snapshot: 0 };
   for (const row of series) if (row.webSource) sources[row.webSource] += 1;
   // A day that is not entirely raw and reports (or cannot report) visitors breaks period dedup.
-  const rawCoversWindow = series.every(
-    (row) => row.webSource === 'raw' || (!row.reachUnavailable && row.reach === 0)
-  );
+  const visitorDates = series.filter(row => fieldMeasured(row, 'reach')).map(row => row.date);
+  const tracked = series.filter(row => row.webSource && row.webSource !== 'legacy_snapshot' && fieldMeasured(row, 'clicks'));
+  const rawCoversWindow = series.every(row => !row.webSource || row.webSource === 'raw');
 
   // History that was removed before facts were kept is unknown rather than zero.
   const retainedFromIso =
@@ -184,8 +186,10 @@ export async function buildLiveWebDaily(params: {
 
   return {
     series,
-    rawCoversWindow,
+    rawCoversWindow: rawCoversWindow && !unretainedDays && (!history.retainedFromIso || bounds.sinceIso >= history.retainedFromIso),
     coverage: {
+      visitorDates,
+      trackedClicks: tracked.length ? tracked.reduce((sum, row) => sum + row.clicks, 0) : null,
       sources,
       reachUnavailableDays: series.filter((row) => row.reachUnavailable).length,
       unretainedDays,
@@ -326,7 +330,7 @@ export interface CanonicalBrandMetrics {
    * interval; `daily_sum` = retained raw events do not cover the window, so only daily counts exist.
    * null when the website is not part of the selection.
    */
-  webUniqueVisitors: { value: number; basis: 'period_distinct' | 'daily_sum' } | null;
+  webUniqueVisitors: { value: number | null; basis: 'period_distinct' | 'daily_sum' } | null;
   /**
    * Paid delivery (ad networks), kept apart from the platform totals above in the brand summary:
    * a platform's own figures can already include paid distribution, so adding both counts one
@@ -465,7 +469,7 @@ export async function computeCanonicalBrandMetrics(params: {
   const skipPubs = params.skipPublicationCounts === true;
   const postInventory = skipPubs
     ? (params.postInventory ?? [])
-    : (params.postInventory ?? (await repo.listPostInventory(brand.blogId, { limit: 1000 })));
+    : (params.postInventory ?? (await readPostWindow(repo, brand, dateFrom, dateTo)));
 
   const hasLiveWeb =
     Boolean(brand.connections.web?.connected) || (await repo.hasBrandWebEvents(brand.blogId));
@@ -662,7 +666,9 @@ export async function computeCanonicalBrandMetrics(params: {
           ),
           basis: 'period_distinct'
         }
-      : { value: liveWebSeries.reduce((sum, pt) => sum + pt.reach, 0), basis: 'daily_sum' };
+      : { value: liveWeb.coverage?.visitorDates.length
+          ? liveWebSeries.reduce((sum, pt) => sum + (fieldMeasured(pt, 'reach') ? pt.reach : 0), 0)
+          : null, basis: 'daily_sum' };
   }
   // In the brand rollup, ad networks are reported next to the platform totals, never inside them.
   const separatePaid = network === 'brandSummary';
@@ -797,7 +803,7 @@ export async function computeCanonicalBrandMetrics(params: {
         // Daily unique visitors are a count of one day. They are neither an audience stock nor
         // something to subtract between days (10 visitors then 2 is not a loss of 8 followers).
         const lastDay = accountPts[accountPts.length - 1];
-        if (lastDay) webVisitorsLatestDay = { date: lastDay.date, visitors: lastDay.followers };
+        if (lastDay && fieldMeasured(lastDay, 'reach')) webVisitorsLatestDay = { date: lastDay.date, visitors: lastDay.reach };
         continue;
       }
 
@@ -948,7 +954,7 @@ export async function computeCanonicalBrandMetrics(params: {
       }
       if (pt.measuredFields.length || pt.followersObserved) day.measured = true;
       if (net === 'web') {
-        if (!pt.reachUnavailable) day.visitors = pt.followers;
+        if (fieldMeasured(pt, 'reach')) day.visitors = pt.reach;
         if (pt.webSource) day.webSource = pt.webSource;
         if (pt.reachUnavailable) day.reachUnavailable = true;
       }
@@ -998,43 +1004,25 @@ export async function computeCanonicalBrandMetrics(params: {
   const interactions = series.reduce((sum, pt) => sum + pt.interactions, 0);
   const clicks = series.reduce((sum, pt) => sum + pt.clicks, 0);
 
-  // Resolve provider-deduplicated period-unique reach for single-channel views when a stored
-  // snapshot covers the requested date window closely (never show a 28d/30d figure on a 7d query).
+  // Period reach cannot be shifted, prorated or transferred between accounts.
   let providerPeriodReach: CanonicalBrandMetrics['providerPeriodReach'] = null;
-  if (network !== 'brandSummary' && network !== 'web' && selectedNetworks.length === 1) {
+  if (network !== 'brandSummary' && selectedNetworks.length === 1) {
     const net = selectedNetworks[0];
     const snap = workspace.metricSnapshots?.[String(brand.blogId)]?.[net];
-    const currentAcctKey = connectedAccountKey(brand, net);
-    const filterAllowsCurrent = !accountFilter || !currentAcctKey || accountFilter === currentAcctKey;
-    if (snap && filterAllowsCurrent) {
-      const reqStartMs = Date.parse(`${dateFrom}T00:00:00.000Z`);
-      const reqEndMs = Date.parse(`${dateTo}T00:00:00.000Z`);
-      const reqDays = Math.round((reqEndMs - reqStartMs) / 86400000) + 1;
-      const candidates = [snap.totals?.period_reach_30d, snap.totals?.period_reach_28d].filter(
-        (t): t is NonNullable<typeof t> =>
-          Boolean(t && typeof t.value === 'number' && Number.isFinite(t.value) && t.intervalStart && t.intervalEnd)
-      );
-      for (const cand of candidates) {
-        const sinceDay = cand.intervalStart!.slice(0, 10);
-        const untilDay = cand.intervalEnd!.slice(0, 10);
-        const candStartMs = Date.parse(`${sinceDay}T00:00:00.000Z`);
-        const candEndMs = Date.parse(`${untilDay}T00:00:00.000Z`);
-        if (!Number.isFinite(candStartMs) || !Number.isFinite(candEndMs)) continue;
-        const candDays = Math.round((candEndMs - candStartMs) / 86400000) + 1;
-        const endDiffDays = Math.abs(Math.round((reqEndMs - candEndMs) / 86400000));
-        const lenDiffDays = Math.abs(reqDays - candDays);
-        if (endDiffDays <= 1 && lenDiffDays <= 2) {
-          providerPeriodReach = {
-            value: cand.value,
-            basis: 'provider_period_unique',
-            since: sinceDay,
-            until: untilDay,
-            metric: cand.metric,
-            network: net
-          };
-          break;
-        }
-      }
+    const account = connectedAccountKey(brand, net);
+    const calendar = describeDayConvention(brand, [net]).providerDays[0]?.timeZone;
+    if (snap && account && calendar && (!accountFilter || accountFilter === account)
+        && accounts.every(a => a.accountId === account)) {
+      const bounds = calendar === META_REPORTING_TIME_ZONE
+        ? resolveLocalDayBounds(dateFrom, dateTo, calendar)
+        : null;
+      const cand = [snap.totals?.period_reach_28d, snap.totals?.period_reach_30d].find(t =>
+        t?.accountId === account && t.calendar === calendar && t.since === dateFrom && t.until === dateTo
+        && (!bounds || (t.intervalStart === bounds.sinceIso && t.intervalEnd === bounds.untilExclusiveIso))
+        && t.kind === 'range_total' && Number.isFinite(t.value) && t.value >= 0);
+      if (cand) providerPeriodReach = {
+        value: cand.value, basis: 'provider_period_unique', since: dateFrom, until: dateTo, metric: cand.metric, network: net
+      };
     }
   }
 
@@ -1212,7 +1200,8 @@ export function compareAccountDays(
 }
 
 /** A daily row as the API returns it: metric values are null on a day nothing was measured. */
-export type PresentedDailyPoint = Omit<DailyMetricPoint, 'impressions' | 'reach' | 'interactions' | 'clicks' | 'measured'> & {
+export type PresentedDailyPoint = Omit<DailyMetricPoint, 'impressions' | 'reach' | 'interactions' | 'clicks' | 'measured' | 'visitors'> & {
+  visitors?: number | null;
   impressions: number | null;
   reach: number | null;
   interactions: number | null;
@@ -1228,6 +1217,7 @@ export function presentDailySeries(series: DailyMetricPoint[]): PresentedDailyPo
   return series.map((pt) => ({
     ...pt,
     measured: pt.measured !== false,
+    visitors: pt.reachUnavailable ? null : pt.visitors,
     impressions: fieldMeasured(pt, 'impressions') ? pt.impressions : null,
     reach: fieldMeasured(pt, 'reach') ? pt.reach : null,
     interactions: fieldMeasured(pt, 'interactions') ? pt.interactions : null,

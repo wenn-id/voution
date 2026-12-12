@@ -20,6 +20,8 @@
       </div>
     </nav>
 
+    <p v-if="data.coverageNotice" class="text-sm text-muted-foreground" role="status">{{ data.coverageNotice }}</p>
+
     <!-- TAB 1: OVERVIEW -->
     <div
       v-if="activeTab === 'overview'"

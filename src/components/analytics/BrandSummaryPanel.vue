@@ -204,7 +204,7 @@
       :data="summary.contentIntelligence"
       :blog-id="blogId"
       :suggested-network="summary.commandCenter?.nextBestSlot?.network"
-      :suggested-local-time="summary.commandCenter?.nextBestSlot?.localDateTime"
+      :suggested-local-time="summary.commandCenter?.nextBestSlot?.localDateTime ?? undefined"
       @pillars-updated="$emit('pillarsUpdated')"
     />
 
@@ -448,7 +448,7 @@ async function remixPostInPlanner(post: EvolutionPostRow): Promise<void> {
   const query = buildPlannerRemixQuery({
     blogId: props.blogId,
     network: post.network,
-    scheduledAt: props.summary.commandCenter?.nextBestSlot?.localDateTime,
+    scheduledAt: props.summary.commandCenter?.nextBestSlot?.localDateTime ?? undefined,
     aiPrompt: `Create a fresh ${formatLabel(post.format)} follow-up for ${post.network} inspired by our top post: "${headline}". Keep an engaging hook and clear CTA.`,
     sourceNote: `Remix of top post: ${headline}`
   });

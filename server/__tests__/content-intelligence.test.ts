@@ -160,19 +160,19 @@ describe('Paket B: Cross-Channel Mirror Comparison & Content Pillar Intelligence
     expect(plannerPair.winnerMetric).toBe('reach');
     expect(plannerPair.winnerRatio).toBe(3);
 
-    // IG+TikTok pair: TikTok reach is null, so winner compares views (7000 vs 1400 = 5.0x) honestly instead of treating null reach as 0!
+    // Their view snapshots differ by a day of exposure. Show both values without a winner.
     const simPair = ci.mirrors.find((m: { matchBasis: string }) => m.matchBasis === 'caption_similarity');
     expect(simPair).toBeTruthy();
     expect(simPair.similarityPct).toBe(100);
-    expect(simPair.winnerNetwork).toBe('tiktok');
-    expect(simPair.winnerMetric).toBe('views');
-    expect(simPair.winnerRatio).toBe(5);
+    expect(simPair.winnerNetwork).toBeNull();
+    expect(simPair.winnerMetric).toBeNull();
+    expect(simPair.winnerRatio).toBeNull();
 
-    // Scoreboard reflects 1 win each for Instagram and TikTok.
+    // Only the comparable pair counts toward the scoreboard.
     const igBoard = ci.mirrorScoreboard.find((s: { network: string }) => s.network === 'instagram');
     const ttBoard = ci.mirrorScoreboard.find((s: { network: string }) => s.network === 'tiktok');
     expect(igBoard?.wins).toBe(1);
-    expect(ttBoard?.wins).toBe(1);
+    expect(ttBoard).toBeUndefined();
 
     await h.app.close();
   });

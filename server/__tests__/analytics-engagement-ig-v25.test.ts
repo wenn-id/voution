@@ -256,8 +256,8 @@ describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', ()
       value: 1000,
       unit: 'views',
       kind: 'range_total',
-      intervalEnd: '2026-12-03T10:00:00.000Z',
-      intervalStart: '2026-11-05T10:00:00.000Z'
+      intervalEnd: '2026-12-03T08:00:00.000Z',
+      intervalStart: '2026-11-05T08:00:00.000Z'
     });
     expect(igSnap?.totals['day:2026-12-01']).toMatchObject({
       value: 900,
