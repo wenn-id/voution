@@ -20,10 +20,12 @@ it('refreshes legacy Bluesky sessions and schedules the rotated token by JWT exp
   const unpadded = btoa(JSON.stringify({ exp })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const accessJwt = 'hdr.' + unpadded + '.sig';
   const request = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ accessJwt, refreshJwt: 'rotated' }));
-  const fresh = await ensureFreshOAuthCredential({ repo, cred: {
-    blogId: 1, userId: 1, network: 'bluesky', accessToken: 'old', refreshToken: 'refresh',
+  const cred = {
+    blogId: 1, userId: 1, network: 'bluesky' as const, accessToken: 'old', refreshToken: 'refresh',
     expiresAt: null, accountId: 'a', accountHandle: 'a', updatedAt: new Date().toISOString()
-  } });
+  };
+  await repo.saveOAuthCredential(cred);
+  const fresh = await ensureFreshOAuthCredential({ repo, cred });
   expect(fresh.expiresAt).toBe(new Date(exp * 1000).toISOString());
   expect((await repo.getOAuthCredential(1, 'bluesky'))?.refreshToken).toBe('rotated');
   await ensureFreshOAuthCredential({ repo, cred: fresh });
