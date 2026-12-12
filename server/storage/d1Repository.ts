@@ -2856,7 +2856,7 @@ export class D1PlatformRepository implements PlatformRepository {
     }
 
     for (const rep of user.workspace.studioReports) {
-      if (rep.publicEnabled) {
+      if (rep.publicEnabled && rep.shareToken) {
         stmts.push(
           this.db
             .prepare(
@@ -2868,7 +2868,7 @@ export class D1PlatformRepository implements PlatformRepository {
                  updated_at = excluded.updated_at
                WHERE public_studio_reports.user_id = excluded.user_id`
             )
-            .bind(rep.id, user.userId, rep.blogId, now, user.userId, writeToken)
+            .bind(rep.shareToken, user.userId, rep.blogId, now, user.userId, writeToken)
         );
       }
     }
@@ -3485,6 +3485,30 @@ export class D1PlatformRepository implements PlatformRepository {
       domain: row.domain ? String(row.domain) : null,
       updatedAt: String(row.updated_at)
     };
+  }
+
+  private smartLinkSchemaReady = false;
+
+  async smartLinkCounts(userId: number, linkId: string, increment?: string) {
+    await this.ensureReady();
+    if (!this.smartLinkSchemaReady) {
+      await this.db.prepare(`CREATE TABLE IF NOT EXISTS smart_link_counts (
+  user_id INTEGER NOT NULL,
+  link_id TEXT NOT NULL,
+  metric TEXT NOT NULL,
+  total INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, link_id, metric)
+)`).run();
+      this.smartLinkSchemaReady = true;
+    }
+    if (increment) {
+      await this.db.prepare(`INSERT INTO smart_link_counts (user_id, link_id, metric, total)
+        VALUES (?, ?, ?, 1) ON CONFLICT(user_id, link_id, metric) DO UPDATE SET total = total + 1`)
+        .bind(userId, linkId, increment).run();
+    }
+    const rows = await this.db.prepare('SELECT metric, total FROM smart_link_counts WHERE user_id = ? AND link_id = ?')
+      .bind(userId, linkId).all<{ metric: string; total: number }>();
+    return new Map((rows.results ?? []).map(row => [row.metric, row.total]));
   }
 
   async getPublicSmartLinkOwner(slug: string) {

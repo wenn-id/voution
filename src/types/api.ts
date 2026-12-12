@@ -1306,6 +1306,7 @@ export interface StudioReport {
   title: string;
   updatedAt: string;
   publicEnabled: boolean;
+  shareToken?: string;
   blocks: StudioBlock[];
 }
 

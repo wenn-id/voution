@@ -73,6 +73,7 @@ export interface PlatformSnapshot {
   invitations: InvitationRow[];
   brandsIndex: BrandIndexRow[];
   publicSmartlinks: Array<{ slug: string; userId: number; blogId: number; linkId: string; updatedAt: string }>;
+  smartLinkCounts?: Record<string, Record<string, number>>;
   publicStudioReports: Array<{ reportId: string; userId: number; blogId: number; updatedAt: string }>;
   webEvents: WebEventRow[];
   /** Additive facts of removed raw web events, keyed `${blogId}|${bucketIso}` (see webEventFacts.ts). */
@@ -402,13 +403,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
       this.data.publicStudioReports = this.data.publicStudioReports.filter((r) => r.userId !== copy.userId);
       for (const rep of copy.workspace.studioReports) {
-        if (rep.publicEnabled) {
+        if (rep.publicEnabled && rep.shareToken) {
           const takenByOther = this.data.publicStudioReports.some(
-            (r) => r.reportId === rep.id && r.userId !== copy.userId
+            (r) => r.reportId === rep.shareToken && r.userId !== copy.userId
           );
           if (takenByOther) continue;
           this.data.publicStudioReports.push({
-            reportId: rep.id,
+            reportId: rep.shareToken,
             userId: copy.userId,
             blogId: rep.blogId,
             updatedAt: now
@@ -713,6 +714,19 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.ensureReady();
     const hit = this.data.brandsIndex.find((b) => b.trackingKey === trackingKey);
     return hit ? { ...hit } : null;
+  }
+
+  async smartLinkCounts(userId: number, linkId: string, increment?: string) {
+    await this.ensureReady();
+    return this.withPersistLock(async () => {
+      const key = userId + ':' + linkId;
+      const counts = (this.data.smartLinkCounts ??= {})[key] ??= {};
+      if (increment) {
+        counts[increment] = (counts[increment] ?? 0) + 1;
+        await this.flushUnlocked();
+      }
+      return new Map(Object.entries(counts));
+    });
   }
 
   async getPublicSmartLinkOwner(slug: string) {

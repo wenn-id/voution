@@ -4253,11 +4253,20 @@ export function registerProductionExtraRoutes(
       });
       if (found.ok) return { data: found.item };
     }
-    // Check global public Studio index
+    const limited = await enforceRateLimit({
+      repo, reply, bucketKey: 'rl:studio:' + getClientIp(req), maxHits: 60, windowSeconds: 60,
+      message: 'Too many report requests.'
+    });
+    if (limited) return limited;
+    if (!/^share_[a-f0-9]{48}$/.test(id)) {
+      reply.code(404);
+      return { error: 'Studio report not found or not publicly shared.' };
+    }
+    reply.header('Cache-Control', 'no-store');
     const pubRef = await repo.getPublicStudioReportOwner(id);
     if (pubRef) {
       const owner = await repo.getUserById(pubRef.userId);
-      const report = owner?.workspace.studioReports.find((r) => r.id === id && r.publicEnabled);
+      const report = owner?.workspace.studioReports.find((r) => r.shareToken === id && r.publicEnabled);
       if (report) return { data: report };
     }
     reply.code(404);
@@ -4273,7 +4282,7 @@ export function registerProductionExtraRoutes(
       return { error: 'Reporting Studio is currently disabled by workspace administrator.', code: 'FEATURE_DISABLED' };
     }
     const body = (req.body ?? {}) as { blogId?: number; title?: string };
-    if (!body.title?.trim()) {
+    if (typeof body.title !== 'string' || !body.title.trim() || body.title.length > 200) {
       reply.code(400);
       return { error: 'Studio report title is required.' };
     }
@@ -4283,11 +4292,11 @@ export function registerProductionExtraRoutes(
       return { error: access.error };
     }
     const report: StudioReport = {
-      id: randomToken('stu', 5),
+      id: randomToken('stu', 16),
       blogId: access.brand.blogId,
       title: body.title.trim(),
       updatedAt: new Date().toISOString(),
-      publicEnabled: true,
+      publicEnabled: false,
       blocks: [{ id: `blk-${Date.now()}`, type: 'KPI_GRID', title: 'Core Metrics Overview' }]
     };
     access.owner.workspace.studioReports.unshift(report);
@@ -4319,9 +4328,27 @@ export function registerProductionExtraRoutes(
       return { error: found.status === 404 ? 'Studio report not found.' : found.error };
     }
     const report = found.item;
-    if (Array.isArray(body.blocks)) report.blocks = body.blocks;
+    if (body.title !== undefined && (typeof body.title !== 'string' || body.title.length > 200)) {
+      reply.code(400);
+      return { error: 'Invalid report title.' };
+    }
+    if (body.blocks !== undefined) {
+      if (!Array.isArray(body.blocks) || body.blocks.length > 50 ||
+          body.blocks.some(block => !block || typeof block.id !== 'string' || !block.id || block.id.length > 100 ||
+            !['KPI_GRID', 'LINE_CHART', 'TOP_POSTS', 'TEXT_BLOCK'].includes(block.type) ||
+            typeof block.title !== 'string' || block.title.length > 200 ||
+            (block.content !== undefined && (typeof block.content !== 'string' || block.content.length > 4000))) ||
+          new Set(body.blocks.map(block => block.id)).size !== body.blocks.length) {
+        reply.code(400);
+        return { error: 'Use up to 50 valid report blocks with distinct IDs.' };
+      }
+      report.blocks = body.blocks.map(({ id, type, title, content }) => ({ id, type, title, content }));
+    }
     if (typeof body.title === 'string' && body.title.trim()) report.title = body.title.trim();
-    if (typeof body.publicEnabled === 'boolean') report.publicEnabled = body.publicEnabled;
+    if (body.publicEnabled === false) {
+      report.publicEnabled = false;
+      delete report.shareToken;
+    }
     report.updatedAt = new Date().toISOString();
     await repo.saveUser(found.owner);
     return { data: report };
@@ -4351,8 +4378,9 @@ export function registerProductionExtraRoutes(
     }
     const report = found.item;
     report.publicEnabled = true;
+    report.shareToken = randomToken('share', 24);
     await repo.saveUser(found.owner);
-    return { data: { publicUrl: `${getRequestOrigin(req)}/reporting/studio/public/${report.id}` } };
+    return { data: { publicUrl: `${getRequestOrigin(req)}/reporting/studio/public/${report.shareToken}` } };
   });
 
   app.get('/api/v2/reporting/campaigns-dashboard', async (req, reply) => {

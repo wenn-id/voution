@@ -134,6 +134,21 @@ describe('Re-audit Medium Findings (#41-#47 / Audit #10-#16)', () => {
       headers: { cookie: editorCookie }
     });
     expect(shareDeck.statusCode).toBe(200);
+    expect(createDeck.json().data.publicEnabled).toBe(false);
+    const share = shareDeck.json().data.publicUrl.split('/').pop();
+    expect(share).toMatch(/^share_[a-f0-9]{48}$/);
+    const readPublic = (token: string) => app.inject({
+      method: 'GET', url: '/api/v2/reporting/studio/reports/' + token
+    });
+    expect((await readPublic(deckId)).statusCode).toBe(404);
+    expect((await readPublic(share)).statusCode).toBe(200);
+    const change = (payload: Record<string, unknown>) => app.inject({
+      method: 'PUT', url: '/api/v2/reporting/studio/versions/' + deckId + '/blocks',
+      headers: { cookie: editorCookie }, payload
+    });
+    expect((await change({ blocks: [{ type: 'unknown' }] })).statusCode).toBe(400);
+    expect((await change({ publicEnabled: false })).statusCode).toBe(200);
+    expect((await readPublic(share)).statusCode).toBe(404);
 
     // CLIENT_REVIEWER cannot edit the deck (403)
     const viewerEditDeck = await app.inject({

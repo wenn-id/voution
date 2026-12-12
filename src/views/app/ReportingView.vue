@@ -173,9 +173,13 @@
                 <input id="st-title" v-model="activeStudio.title" type="text" class="bm-input" />
               </div>
               <div class="bm-studio-actions">
-                <router-link :to="`/reporting/studio/public/${activeStudio.id}`" class="bm-open-public">
-                  Open public preview
-                </router-link>
+                <template v-if="activeStudio.shareToken">
+                  <router-link :to="'/reporting/studio/public/' + activeStudio.shareToken" class="bm-open-public">
+                    Open public link
+                  </router-link>
+                  <BmButton size="sm" @click="setSharing(false)">Revoke link</BmButton>
+                </template>
+                <BmButton v-else size="sm" @click="setSharing(true)">Create public link</BmButton>
                 <BmButton variant="primary" size="sm" @click="saveStudioBlocks">Save deck</BmButton>
               </div>
             </div>
@@ -579,6 +583,29 @@ function addBlock(type: StudioBlock['type']): void {
     title: type === 'KPI_GRID' ? 'Channel KPI Summary' : type === 'LINE_CHART' ? 'Growth Curve' : type === 'TOP_POSTS' ? 'Top Content' : 'Analyst Note',
     content: type === 'TEXT_BLOCK' ? 'Summary note for stakeholders.' : undefined
   });
+}
+
+async function setSharing(enabled: boolean) {
+  const report = activeStudio.value;
+  if (!report) return;
+  studioError.value = '';
+  try {
+    if (enabled) {
+      const res = await apiRequest<{ data: { publicUrl: string } }>(
+        '/api/v2/reporting/studio/reports/' + report.id + '/anonymous-link', { method: 'POST' }
+      );
+      report.shareToken = res.data.publicUrl.split('/').pop();
+    } else {
+      await apiRequest('/api/v2/reporting/studio/versions/' + report.id + '/blocks', {
+        method: 'PUT', body: JSON.stringify({ publicEnabled: false })
+      });
+      delete report.shareToken;
+    }
+    report.publicEnabled = enabled;
+    studioSaved.value = enabled ? 'Anyone with the link can view the saved report.' : 'Public link revoked.';
+  } catch (err) {
+    studioError.value = err instanceof Error ? err.message : 'Unable to update sharing.';
+  }
 }
 
 async function saveStudioBlocks(): Promise<void> {
