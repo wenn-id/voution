@@ -1,3 +1,4 @@
+import { requestPublicHttps, readBoundedBody } from '../security/publicHttps.js';
 import {
   applyStoredPostInsights,
   continuePostInventory,
@@ -3643,22 +3644,12 @@ export async function verifyLiveWebsiteTracker(params: {
   const maxRedirectHops = 2;
 
   try {
+    const signal = AbortSignal.timeout(8000);
     let finalRes: Response | null = null;
     for (let hop = 0; hop <= maxRedirectHops; hop += 1) {
-      const res = await fetchWithTimeout(
-        currentUrl,
-        {
-          method: 'GET',
-          redirect: 'manual',
-          headers: {
-            Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
-            'User-Agent': 'Voution-SiteVerifier/1.0'
-          }
-        },
-        8000
-      );
-
+      const res = await requestPublicHttps(currentUrl, { signal });
       if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel();
         const location = res.headers.get('location')?.trim();
         if (!location) {
           return {
@@ -3742,11 +3733,14 @@ export async function verifyLiveWebsiteTracker(params: {
       };
     }
 
-    const html = await finalRes.text();
+    const html = new TextDecoder().decode(await readBoundedBody(finalRes, 512 * 1024));
     const titleMatch = html.match(/<title[^>]*>([^<]{1,180})<\/title>/i);
     const pageTitle = titleMatch ? titleMatch[1].trim() : null;
-    const trackerDetected = /tracker\.js/i.test(html);
-    const keyMatched = Boolean(params.trackingKey && html.includes(params.trackingKey));
+    const scripts = html.replace(/<!--[\s\S]*?-->/g, '').match(/<script\b[^>]{1,4096}>/gi) ?? [];
+    const trackers = scripts.filter(tag => /\ssrc\s*=\s*["'](?:https:\/\/[^/"']+)?\/tracker\.js(?:\?[^"']*)?["']/i.test(tag));
+    const trackerDetected = trackers.length > 0;
+    const keyMatched = Boolean(params.trackingKey && trackers.some(tag =>
+      /\sdata-key\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1] === params.trackingKey));
 
     return {
       url: currentUrl,

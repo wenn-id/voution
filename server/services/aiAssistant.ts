@@ -95,6 +95,15 @@ export interface EffectiveAiConfigSummary {
   updatedAt: string | null;
 }
 
+export function matchesAiBase(target?: string, configured?: string): boolean {
+  const normalize = (value?: string) => new URL(value?.trim() || 'https://api.openai.com/v1').href.replace(/\/+$/, '');
+  try {
+    return normalize(target) === normalize(configured);
+  } catch {
+    return false;
+  }
+}
+
 export function resolveEffectiveAiEnv(
   env: EdgeEnv | undefined,
   meta?: PlatformGlobalMeta | null
@@ -113,7 +122,8 @@ export function resolveEffectiveAiEnv(
     };
   }
 
-  const apiKey = adminCfg.apiKey?.trim() || env?.OPENAI_API_KEY?.trim() || '';
+  const apiKey = adminCfg.apiKey?.trim() ||
+    (matchesAiBase(adminCfg.baseUrl || env?.OPENAI_BASE_URL, env?.OPENAI_BASE_URL) ? env?.OPENAI_API_KEY?.trim() : '');
   return {
     ...env,
     AI: apiKey ? undefined : env?.AI,

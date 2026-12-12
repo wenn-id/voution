@@ -548,7 +548,7 @@ async function verifyLiveWebsite(): Promise<void> {
     if (res.data.reachable) {
       savedBanner.value = res.data.keyMatched
         ? `Website ${res.data.domain} verified and tracker.js is active.`
-        : `Website ${res.data.domain} connected. Paste the tracker.js snippet into <head> to start streaming live visits.`;
+        : `Website ${res.data.domain} is reachable. Install the tracker.js snippet and verify again.`;
     }
   } catch (err) {
     errBanner.value = err instanceof Error ? err.message : 'Unable to verify website.';

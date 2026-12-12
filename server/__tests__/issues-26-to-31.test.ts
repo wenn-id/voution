@@ -1,3 +1,4 @@
+import { mockPublicHttps } from './mockPublicHttps.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -275,6 +276,7 @@ describe('Issues #26-#31 Final Hardening, Modularity & Scale Suite', () => {
 
   it('#30: validates HTTP 3xx redirect targets against SSRF rules in verifyLiveWebsiteTracker', async () => {
     // 1. Redirect to localhost is rejected without following
+    mockPublicHttps();
     const fetchLocalSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(null, {
         status: 302,
@@ -291,6 +293,7 @@ describe('Issues #26-#31 Final Hardening, Modularity & Scale Suite', () => {
 
     // 2. Redirect to cloud metadata IP is rejected without following
     vi.restoreAllMocks();
+    mockPublicHttps();
     const fetchMetaSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(null, {
         status: 301,
@@ -307,6 +310,7 @@ describe('Issues #26-#31 Final Hardening, Modularity & Scale Suite', () => {
 
     // 3. Safe public HTTPS redirect (1 hop) is followed and verified
     vi.restoreAllMocks();
+    mockPublicHttps();
     const fetchSafeSpy = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(

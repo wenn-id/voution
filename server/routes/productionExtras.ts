@@ -37,6 +37,7 @@ import {
 import {
   extractOpenAiMessageText,
   generateSocialPostDraft,
+  matchesAiBase,
   resolveEffectiveAiEnv,
   resolveGeminiModel,
   resolveOpenAiChatCompletionsUrl,
@@ -5801,6 +5802,11 @@ export function registerProductionExtraRoutes(
     const prev = meta.aiProviderConfig;
     const incomingKey = (body.apiKey || '').trim();
     const preservedAdminKey = prev?.provider === provider ? (prev.apiKey || '').trim() : '';
+    if (provider === 'openai_compatible' && !incomingKey &&
+        !matchesAiBase(cleanBaseUrl, preservedAdminKey ? prev?.baseUrl : req.env?.OPENAI_BASE_URL)) {
+      reply.code(400);
+      return { error: 'Enter a new API key when changing the provider URL.' };
+    }
     const nextAdminKey = incomingKey || preservedAdminKey;
     const hasEnvKey =
       provider === 'gemini'
@@ -5870,6 +5876,11 @@ export function registerProductionExtraRoutes(
       }
 
       const rawBase = (body.baseUrl || '').trim() || summary.baseUrl || 'https://api.openai.com/v1';
+      if (!body.apiKey?.trim() && !matchesAiBase(rawBase,
+        prevKey ? meta.aiProviderConfig?.baseUrl : req.env?.OPENAI_BASE_URL)) {
+        reply.code(400);
+        return { error: 'Enter a new API key for this provider URL.' };
+      }
       const safeBase = sanitizePublicHttpsUrl(rawBase);
       if (!safeBase) {
         reply.code(400);
@@ -5880,6 +5891,7 @@ export function registerProductionExtraRoutes(
         modelsUrl,
         {
           method: 'GET',
+          redirect: 'manual',
           headers: {
             Authorization: `Bearer ${apiKey}`,
             Accept: 'application/json'
@@ -5887,6 +5899,11 @@ export function registerProductionExtraRoutes(
         },
         12000
       );
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel?.().catch(() => {});
+        reply.code(502);
+        return { error: 'Gateway /models redirected unexpectedly. Use the direct public HTTPS Base URL.' };
+      }
       if (!res.ok) {
         reply.code(502);
         return { error: `Gateway /models returned HTTP ${res.status}. Verify API key and Base URL.` };
@@ -5973,6 +5990,11 @@ export function registerProductionExtraRoutes(
       }
 
       const rawBase = (body.baseUrl || '').trim() || summary.baseUrl || 'https://api.openai.com/v1';
+      if (!body.apiKey?.trim() && !matchesAiBase(rawBase,
+        prevKey ? meta.aiProviderConfig?.baseUrl : req.env?.OPENAI_BASE_URL)) {
+        reply.code(400);
+        return { error: 'Enter a new API key for this provider URL.' };
+      }
       const safeBase = sanitizePublicHttpsUrl(rawBase);
       if (!safeBase) {
         reply.code(400);
@@ -5997,6 +6019,7 @@ export function registerProductionExtraRoutes(
         resolveOpenAiChatCompletionsUrl(safeBase),
         {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             Authorization: `Bearer ${apiKey}`,
             'Content-Type': 'application/json'
@@ -6005,6 +6028,11 @@ export function registerProductionExtraRoutes(
         },
         20000
       );
+      if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+        await res.body?.cancel?.().catch(() => {});
+        reply.code(502);
+        return { error: 'Provider endpoint redirected unexpectedly. Use the direct public HTTPS Base URL.' };
+      }
       const latencyMs = Date.now() - started;
       const json = (await res.json().catch(() => ({}))) as {
         error?: { message?: string };

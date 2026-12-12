@@ -1,3 +1,5 @@
+import { vi } from 'vitest';
+import * as httpsTransport from '../security/publicHttps.js';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -1194,12 +1196,25 @@ describe('BeeloftMetric Production Multi-Tenant API, Security, Real-Time & Billi
     }
 
     // 5. Real tracker.js domain connection + live /s/collect hits reconcile into Website & Brand Summary
+    const before = await app.inject({
+      method: 'GET', url: '/api/v2/settings/brands/connections?blogId=' + blogId, headers: { cookie: adminCookie }
+    });
+    const key = before.json().trackingKey;
+    const site = vi.spyOn(httpsTransport, 'requestPublicHttps')
+      .mockResolvedValueOnce(new Response('tracker.js ' + key))
+      .mockResolvedValueOnce(new Response('<script src="/tracker.js" data-key="' + key + '"></script>'));
+    const missing = await app.inject({
+      method: 'POST', url: '/api/v2/settings/brands/connections/web/toggle',
+      headers: { cookie: adminCookie }, payload: { blogId, handle: 'brand.example', connect: true }
+    });
+    expect(missing.statusCode).toBe(400);
     const connWeb = await app.inject({
       method: 'POST',
       url: '/api/v2/settings/brands/connections/web/toggle',
       headers: { cookie: adminCookie },
-      payload: { blogId, handle: 'beeloftmetric.biz.id', connect: true }
+      payload: { blogId, handle: 'brand.example', connect: true }
     });
+    site.mockRestore();
     expect(connWeb.statusCode).toBe(200);
     expect(connWeb.json().data.verified).toBe(true);
 

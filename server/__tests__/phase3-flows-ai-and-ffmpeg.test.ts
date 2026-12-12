@@ -1141,6 +1141,15 @@ describe('Phase 3: VPS ffmpeg/YouTube streamer, Flows v2 & Knowledge AI Reply Ag
     });
     expect(badUrl.statusCode).toBe(400);
 
+    for (const path of ['', '/models', '/test']) {
+      const denied = await app.inject({
+        method: path ? 'POST' : 'PUT', url: '/api/v2/backoffice/ai-provider' + path,
+        headers: { cookie: adminCookie },
+        payload: { provider: 'openai_compatible', baseUrl: 'https://other.example/v1', model: 'test' }
+      });
+      expect(denied.statusCode).toBe(400);
+      expect(denied.json().error).toContain('new API key');
+    }
     // Admin switches model & clears reasoning effort while keeping server .env API key
     const saved = await app.inject({
       method: 'PUT',

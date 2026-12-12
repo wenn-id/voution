@@ -64,6 +64,7 @@ import {
   discoverLinkedInOrganization,
   getInstagramGraphBase,
   metaGraphUrl,
+  blueskyExpiry,
   normalizeGoogleAdsCustomerId,
   recordInitialMetricSnapshot,
   resolveGoogleAdsDeveloperToken,
@@ -1653,7 +1654,7 @@ export async function verifyAndConnectRealChannel(params: {
     network,
     accessToken: storedToken,
     refreshToken: storedRefresh,
-    expiresAt: null,
+    expiresAt: network === 'bluesky' ? blueskyExpiry(storedToken) : null,
     accountId: verifiedAccountId,
     accountHandle: verifiedHandle,
     updatedAt: nowIso

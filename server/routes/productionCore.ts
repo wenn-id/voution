@@ -2603,13 +2603,18 @@ export function registerProductionCoreRoutes(
     const trackingKey = brand.trackingKey || randomToken('bm_trk', 12);
     brand.trackingKey = trackingKey;
 
+    const limited = await enforceRateLimit({
+      repo, reply, bucketKey: 'rl:web-verify:' + user.userId, maxHits: 10, windowSeconds: 60,
+      message: 'Too many website checks. Try again in a minute.'
+    });
+    if (limited) return limited;
     const result = await verifyLiveWebsiteTracker({ rawUrl, trackingKey });
     if (result.error && !result.domain) {
       reply.code(400);
       return { error: result.error, data: result };
     }
 
-    if (result.reachable && result.domain) {
+    if (result.reachable && result.domain && result.trackerDetected && result.keyMatched) {
       const nowIso = new Date().toISOString();
       await runAtomicUserMutation(
         repo,
@@ -2797,11 +2802,17 @@ export function registerProductionCoreRoutes(
     if (shouldConnect) {
       if (network === 'web') {
         const rawDomain = (body.handle || brand.websiteDomain || '').trim();
-        const cleanDomain = rawDomain.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim();
-        if (!cleanDomain || !cleanDomain.includes('.')) {
+        const limited = await enforceRateLimit({
+          repo, reply, bucketKey: 'rl:web-verify:' + user.userId, maxHits: 10, windowSeconds: 60,
+          message: 'Too many website checks. Try again in a minute.'
+        });
+        if (limited) return limited;
+        const check = await verifyLiveWebsiteTracker({ rawUrl: rawDomain, trackingKey: brand.trackingKey || '' });
+        if (!check.reachable || !check.domain || !check.keyMatched) {
           reply.code(400);
-          return { error: 'Enter a valid website domain (for example: yoursite.com).' };
+          return { error: 'Install the matching tracker on the website before connecting.' };
         }
+        const cleanDomain = check.domain;
         target.connected = true;
         target.verified = true;
         target.authMode = 'tracker';
