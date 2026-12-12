@@ -1,3 +1,6 @@
+import { importGoogleCampaigns } from './sync/googleCampaigns.js';
+import { importTikTokCampaigns } from './sync/tiktokCampaigns.js';
+import { IncompleteImport } from './sync/adCampaignImport.js';
 import { requestPublicHttps, readBoundedBody } from '../security/publicHttps.js';
 import {
   applyStoredPostInsights,
@@ -25,7 +28,6 @@ import {
   resolveProviderCredentials,
   resolveTikTokAdsCredentials,
   returnedNumber,
-  runGoogleAdsSearchStream,
   upsertDailyPoint,
   upsertTopPosts,
   type ChannelSyncSummary,
@@ -1923,267 +1925,13 @@ export async function syncSingleChannel(params: {
         brand.connections.googleAds.accountHandle = nextHandle;
       }
 
-      const untilDate = today;
-      const sinceDate = shiftIsoDate(today, -29);
-      const microsToAmount = (raw: string | number | undefined): number => {
-        const n = returnedNumber(raw);
-        if (n === undefined) return 0;
-        return Number((n / 1_000_000).toFixed(2));
-      };
-
-      type GoogleAdsCustomerDailyRow = {
-        customer?: {
-          id?: string | number;
-          descriptiveName?: string;
-          descriptive_name?: string;
-          currencyCode?: string;
-          currency_code?: string;
-        };
-        segments?: { date?: string };
-        metrics?: {
-          impressions?: string | number;
-          clicks?: string | number;
-          interactions?: string | number;
-          costMicros?: string | number;
-          cost_micros?: string | number;
-          conversions?: string | number;
-          conversionsValue?: string | number;
-          conversions_value?: string | number;
-        };
-      };
-
-      const dailyQuery =
-        `SELECT customer.id, customer.descriptive_name, customer.currency_code, segments.date, ` +
-        `metrics.impressions, metrics.clicks, metrics.interactions, metrics.cost_micros ` +
-        `FROM customer WHERE segments.date BETWEEN '${sinceDate}' AND '${untilDate}' ORDER BY segments.date ASC`;
-
-      const dailyRes = await runGoogleAdsSearchStream<GoogleAdsCustomerDailyRow>({
-        customerId,
-        query: dailyQuery,
-        accessToken: cred.accessToken,
-        developerToken: devToken,
-        loginCustomerId: loginCustomerId || undefined,
-        env: params.env
+      const detail = await importGoogleCampaigns({
+        workspace, brand, accountId: customerId, currency: accountCurrency, now: nowIso,
+        since: shiftIsoDate(today, -29), until: today, accessToken: cred.accessToken,
+        developerToken: devToken, loginCustomerId: loginCustomerId || undefined, env: params.env
       });
-
-      if (!dailyRes.ok) {
-        if (dailyRes.status === 401 || dailyRes.status === 403) {
-          recordSyncStatus(gadsSnap, nowIso, ['impressions', 'clicks', 'interactions', 'campaigns']);
-          return `Google Ads API denied access (${dailyRes.message}; check developer token, MCC login-customer-id, or reconnect Google Ads)`;
-        }
-        return null;
-      }
-
-      let totalImpr = 0;
-      let totalClicks = 0;
-      let insightDays = 0;
-      for (const row of dailyRes.rows) {
-        const curCode = (row.customer?.currencyCode || row.customer?.currency_code || '').trim().toUpperCase();
-        if (!accountCurrency && curCode) accountCurrency = curCode;
-        const name = (row.customer?.descriptiveName || row.customer?.descriptive_name || '').trim();
-        if (name && (!brand.connections.googleAds.accountHandle || brand.connections.googleAds.accountHandle.includes('@'))) {
-          brand.connections.googleAds.accountHandle = name;
-        }
-        const date = row.segments?.date?.slice(0, 10);
-        if (!date) continue;
-        const impr = returnedNumber(row.metrics?.impressions);
-        const clicks = returnedNumber(row.metrics?.clicks);
-        const inter = returnedNumber(row.metrics?.interactions) ?? clicks;
-        const patch: { impressions?: number; clicks?: number; interactions?: number } = {};
-        if (impr !== undefined) patch.impressions = impr;
-        if (clicks !== undefined) patch.clicks = clicks;
-        if (inter !== undefined) patch.interactions = inter;
-        totalImpr += impr ?? 0;
-        totalClicks += clicks ?? 0;
-        insightDays += 1;
-        upsertDailyPoint(workspace, brand.blogId, 'googleAds', date, patch);
-      }
-
-      type GoogleAdsCampaignMetaRow = {
-        campaign?: {
-          id?: string | number;
-          name?: string;
-          status?: string;
-          advertisingChannelType?: string;
-          advertising_channel_type?: string;
-        };
-        campaignBudget?: { amountMicros?: string | number; amount_micros?: string | number };
-        campaign_budget?: { amountMicros?: string | number; amount_micros?: string | number };
-        customer?: { currencyCode?: string; currency_code?: string };
-      };
-      type GoogleAdsCampaignDailyRow = {
-        campaign?: { id?: string | number };
-        segments?: { date?: string };
-        metrics?: {
-          impressions?: string | number;
-          clicks?: string | number;
-          costMicros?: string | number;
-          cost_micros?: string | number;
-          conversions?: string | number;
-          conversionsValue?: string | number;
-          conversions_value?: string | number;
-        };
-      };
-
-      const [campMetaRes, campDailyRes] = await Promise.all([
-        runGoogleAdsSearchStream<GoogleAdsCampaignMetaRow>({
-          customerId,
-          query:
-            `SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type, ` +
-            `campaign_budget.amount_micros, customer.currency_code ` +
-            `FROM campaign WHERE campaign.status IN ('ENABLED', 'PAUSED') ORDER BY campaign.id ASC LIMIT 250`,
-          accessToken: cred.accessToken,
-          developerToken: devToken,
-          loginCustomerId: loginCustomerId || undefined,
-          env: params.env
-        }),
-        runGoogleAdsSearchStream<GoogleAdsCampaignDailyRow>({
-          customerId,
-          query:
-            `SELECT campaign.id, segments.date, metrics.impressions, metrics.clicks, ` +
-            `metrics.cost_micros, metrics.conversions, metrics.conversions_value ` +
-            `FROM campaign WHERE campaign.status IN ('ENABLED', 'PAUSED') ` +
-            `AND segments.date BETWEEN '${sinceDate}' AND '${untilDate}' ORDER BY segments.date ASC`,
-          accessToken: cred.accessToken,
-          developerToken: devToken,
-          loginCustomerId: loginCustomerId || undefined,
-          env: params.env
-        })
-      ]);
-
-      if (!campMetaRes.ok) {
-        unavailable.push('campaigns');
-        recordSyncStatus(gadsSnap, nowIso, unavailable);
-        return `${totalImpr.toLocaleString('en-US')} ad impressions (${insightDays} days, ${totalClicks.toLocaleString('en-US')} clicks); campaign sync failed (${campMetaRes.message})${partialNote(unavailable)}`;
-      }
-
-      const dailyByCampaign = new Map<
-        string,
-        Map<string, { date: string; spend: number; impressions: number; clicks: number; conversions: number; revenue: number }>
-      >();
-      if (campDailyRes.ok) {
-        for (const row of campDailyRes.rows) {
-          const cid = row.campaign?.id !== undefined ? String(row.campaign.id) : '';
-          const date = row.segments?.date?.slice(0, 10) || '';
-          if (!cid || !date) continue;
-          let byDate = dailyByCampaign.get(cid);
-          if (!byDate) {
-            byDate = new Map();
-            dailyByCampaign.set(cid, byDate);
-          }
-          const spend = microsToAmount(row.metrics?.costMicros ?? row.metrics?.cost_micros);
-          const impressions = returnedNumber(row.metrics?.impressions) ?? 0;
-          const clicks = returnedNumber(row.metrics?.clicks) ?? 0;
-          const conversions = Number((returnedNumber(row.metrics?.conversions) ?? 0).toFixed(2));
-          const revenue = Number(
-            (returnedNumber(row.metrics?.conversionsValue ?? row.metrics?.conversions_value) ?? 0).toFixed(2)
-          );
-          const prev = byDate.get(date);
-          if (prev) {
-            prev.spend = Number((prev.spend + spend).toFixed(2));
-            prev.impressions += impressions;
-            prev.clicks += clicks;
-            prev.conversions = Number((prev.conversions + conversions).toFixed(2));
-            prev.revenue = Number((prev.revenue + revenue).toFixed(2));
-          } else {
-            byDate.set(date, { date, spend, impressions, clicks, conversions, revenue });
-          }
-        }
-      } else {
-        unavailable.push('campaign daily breakdown');
-      }
-
-      const generationId = randomToken('gads', 6);
-      const seenCampaignIds = new Set<string>();
-      let campaignsSynced = 0;
-
-      for (const row of campMetaRes.rows) {
-        const c = row.campaign;
-        if (!c?.id) continue;
-        const extId = String(c.id);
-        if (seenCampaignIds.has(extId)) continue;
-        seenCampaignIds.add(extId);
-
-        const rowCurrency =
-          (row.customer?.currencyCode || row.customer?.currency_code || accountCurrency || '').trim().toUpperCase();
-        if (!accountCurrency && rowCurrency) accountCurrency = rowCurrency;
-
-        const budgetMicros =
-          row.campaignBudget?.amountMicros ??
-          row.campaignBudget?.amount_micros ??
-          row.campaign_budget?.amountMicros ??
-          row.campaign_budget?.amount_micros;
-        const dailyBudget = microsToAmount(budgetMicros);
-        const dailyMap = dailyByCampaign.get(extId);
-        const freshDaily = dailyMap
-          ? Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date))
-          : [];
-
-        const spend = Number(freshDaily.reduce((s, pt) => s + pt.spend, 0).toFixed(2));
-        const impressions = freshDaily.reduce((s, pt) => s + pt.impressions, 0);
-        const clicks = freshDaily.reduce((s, pt) => s + pt.clicks, 0);
-        const conversions = Number(freshDaily.reduce((s, pt) => s + pt.conversions, 0).toFixed(2));
-        const revenue = Number(freshDaily.reduce((s, pt) => s + pt.revenue, 0).toFixed(2));
-
-        const id = `google-${brand.blogId}-${extId}`;
-        const idx = workspace.adCampaigns.findIndex(
-          (a) =>
-            a.blogId === brand.blogId &&
-            a.platform === 'googleAds' &&
-            (a.id === id || a.externalId === extId)
-        );
-        const existing = idx >= 0 ? workspace.adCampaigns[idx] : undefined;
-
-        const mergedDaily = new Map<string, NonNullable<typeof existing>['dailyMetrics'] extends Array<infer T> | undefined ? T : never>();
-        for (const pt of existing?.dailyMetrics ?? []) mergedDaily.set(pt.date, pt);
-        for (const pt of freshDaily) mergedDaily.set(pt.date, pt);
-        const dailyMetrics = Array.from(mergedDaily.values())
-          .sort((a, b) => a.date.localeCompare(b.date))
-          .slice(-90);
-
-        const record = {
-          id,
-          externalId: extId,
-          source: 'imported' as const,
-          providerManageUrl: 'https://ads.google.com/',
-          ...(rowCurrency ? { currency: rowCurrency } : existing?.currency ? { currency: existing.currency } : {}),
-          blogId: brand.blogId,
-          platform: 'googleAds' as const,
-          name: (c.name || `Campaign ${extId}`).trim(),
-          objective: (c.advertisingChannelType || c.advertising_channel_type || 'SEARCH').trim(),
-          status: (c.status === 'ENABLED' ? 'ACTIVE' : 'PAUSED') as 'ACTIVE' | 'PAUSED',
-          dailyBudget,
-          spend,
-          impressions,
-          clicks,
-          conversions,
-          revenue,
-          conversionDefinition: 'google_ads:metrics.conversions',
-          metricsWindow: {
-            since: sinceDate,
-            until: untilDate,
-            preset: 'last_30d' as const
-          },
-          metricsAsOf: nowIso,
-          importGeneration: generationId,
-          dailyMetrics
-        };
-
-        if (idx >= 0) workspace.adCampaigns[idx] = { ...existing, ...record };
-        else workspace.adCampaigns.unshift(record);
-        campaignsSynced += 1;
-      }
-
-      brand.googleAdsImport = {
-        generationId,
-        completedAt: nowIso,
-        since: sinceDate,
-        until: untilDate,
-        preset: 'last_30d',
-        campaigns: campaignsSynced
-      };
-      recordSyncStatus(gadsSnap, nowIso, unavailable);
-      return `${totalImpr.toLocaleString('en-US')} ad impressions (${insightDays} days, ${totalClicks.toLocaleString('en-US')} clicks), ${campaignsSynced} Google Ads campaigns synced${partialNote(unavailable)}`;
+      recordSyncStatus(gadsSnap, nowIso, []);
+      return detail;
     }
 
     if (network === 'youtube') {
@@ -3234,205 +2982,12 @@ export async function syncSingleChannel(params: {
           : 'TikTok Ads analytics unavailable (configure TIKTOK_ADS_APP_ID + TIKTOK_ADS_APP_SECRET in Cloudflare secrets and reconnect TikTok Ads)';
       }
 
-      const headers = { 'Access-Token': cred.accessToken };
-      const untilDate = today;
-      const sinceDate = shiftIsoDate(today, -29);
-      let accountCurrency = '';
-
-      const advRes = await fetchWithTimeout(
-        `https://business-api.tiktok.com/open_api/v1.3/advertiser/info/?advertiser_ids=${encodeURIComponent(JSON.stringify([advertiserId]))}`,
-        { headers }
-      ).catch(() => null);
-      if (advRes?.ok) {
-        const advJson = (await advRes.json().catch(() => ({}))) as {
-          data?: { list?: Array<{ currency?: string; name?: string }> };
-        };
-        const adv = advJson.data?.list?.[0];
-        if (adv?.currency) accountCurrency = adv.currency.trim().toUpperCase();
-        if (adv?.name) brand.connections.tiktokAds.accountHandle = adv.name;
-      }
-
-      const dailyUrl = new URL('https://business-api.tiktok.com/open_api/v1.3/report/integrated/get/');
-      dailyUrl.searchParams.set('advertiser_id', advertiserId);
-      dailyUrl.searchParams.set('report_type', 'BASIC');
-      dailyUrl.searchParams.set('data_level', 'AUCTION_ADVERTISER');
-      dailyUrl.searchParams.set('dimensions', JSON.stringify(['stat_time_day']));
-      dailyUrl.searchParams.set('metrics', JSON.stringify(['impressions', 'reach', 'clicks', 'spend', 'conversion']));
-      dailyUrl.searchParams.set('start_date', sinceDate);
-      dailyUrl.searchParams.set('end_date', untilDate);
-      dailyUrl.searchParams.set('page_size', '100');
-
-      const dailyRes = await fetchWithTimeout(dailyUrl.toString(), { headers });
-      if (!dailyRes.ok) return null;
-      const dailyJson = (await dailyRes.json().catch(() => ({}))) as {
-        code?: number;
-        message?: string;
-        data?: {
-          list?: Array<{
-            dimensions?: { stat_time_day?: string };
-            metrics?: { impressions?: string; reach?: string; clicks?: string; spend?: string; conversion?: string };
-          }>;
-        };
-      };
-      if (dailyJson.code && dailyJson.code !== 0) {
-        recordSyncStatus(ttAdsSnap, nowIso, ['impressions', 'reach', 'clicks', 'interactions', 'campaigns']);
-        return `TikTok Marketing API rejected request (${dailyJson.message || `code ${dailyJson.code}`})`;
-      }
-
-      let totalImpr = 0;
-      let insightDays = 0;
-      for (const row of dailyJson.data?.list ?? []) {
-        const date = row.dimensions?.stat_time_day?.slice(0, 10);
-        if (!date) continue;
-        const impr = returnedNumber(row.metrics?.impressions);
-        const reach = returnedNumber(row.metrics?.reach);
-        const clicks = returnedNumber(row.metrics?.clicks);
-        const patch: { impressions?: number; reach?: number; clicks?: number; interactions?: number } = {};
-        if (impr !== undefined) patch.impressions = impr;
-        if (reach !== undefined) patch.reach = reach;
-        if (clicks !== undefined) {
-          patch.clicks = clicks;
-          patch.interactions = clicks;
-        }
-        totalImpr += impr ?? 0;
-        insightDays += 1;
-        upsertDailyPoint(workspace, brand.blogId, 'tiktokAds', date, patch);
-      }
-
-      const campListUrl = new URL('https://business-api.tiktok.com/open_api/v1.3/campaign/get/');
-      campListUrl.searchParams.set('advertiser_id', advertiserId);
-      campListUrl.searchParams.set('page_size', '100');
-
-      const campDailyUrl = new URL('https://business-api.tiktok.com/open_api/v1.3/report/integrated/get/');
-      campDailyUrl.searchParams.set('advertiser_id', advertiserId);
-      campDailyUrl.searchParams.set('report_type', 'BASIC');
-      campDailyUrl.searchParams.set('data_level', 'AUCTION_CAMPAIGN');
-      campDailyUrl.searchParams.set('dimensions', JSON.stringify(['campaign_id', 'stat_time_day']));
-      campDailyUrl.searchParams.set(
-        'metrics',
-        JSON.stringify(['spend', 'impressions', 'clicks', 'conversion', 'total_complete_payment_value'])
-      );
-      campDailyUrl.searchParams.set('start_date', sinceDate);
-      campDailyUrl.searchParams.set('end_date', untilDate);
-      campDailyUrl.searchParams.set('page_size', '1000');
-
-      const [campRes, campDailyRes] = await Promise.all([
-        fetchWithTimeout(campListUrl.toString(), { headers }).catch(() => null),
-        fetchWithTimeout(campDailyUrl.toString(), { headers }).catch(() => null)
-      ]);
-
-      let campaignsSynced = 0;
-      if (campRes?.ok) {
-        const campJson = (await campRes.json().catch(() => ({}))) as {
-          code?: number;
-          data?: {
-            list?: Array<{
-              campaign_id?: string;
-              campaign_name?: string;
-              objective_type?: string;
-              operation_status?: string;
-              budget?: number | string;
-            }>;
-          };
-        };
-        const dailyByCamp = new Map<
-          string,
-          Map<string, { date: string; spend: number; impressions: number; clicks: number; conversions: number; revenue: number }>
-        >();
-        if (campDailyRes?.ok) {
-          const cdJson = (await campDailyRes.json().catch(() => ({}))) as {
-            data?: {
-              list?: Array<{
-                dimensions?: { campaign_id?: string; stat_time_day?: string };
-                metrics?: {
-                  spend?: string;
-                  impressions?: string;
-                  clicks?: string;
-                  conversion?: string;
-                  total_complete_payment_value?: string;
-                };
-              }>;
-            };
-          };
-          for (const row of cdJson.data?.list ?? []) {
-            const cid = row.dimensions?.campaign_id ? String(row.dimensions.campaign_id) : '';
-            const date = row.dimensions?.stat_time_day?.slice(0, 10) || '';
-            if (!cid || !date) continue;
-            const map = dailyByCamp.get(cid) ?? new Map();
-            dailyByCamp.set(cid, map);
-            map.set(date, {
-              date,
-              spend: Number((returnedNumber(row.metrics?.spend) ?? 0).toFixed(2)),
-              impressions: returnedNumber(row.metrics?.impressions) ?? 0,
-              clicks: returnedNumber(row.metrics?.clicks) ?? 0,
-              conversions: Number((returnedNumber(row.metrics?.conversion) ?? 0).toFixed(2)),
-              revenue: Number((returnedNumber(row.metrics?.total_complete_payment_value) ?? 0).toFixed(2))
-            });
-          }
-        } else {
-          unavailable.push('campaign daily breakdown');
-        }
-
-        const generationId = randomToken('ttads', 6);
-        for (const c of campJson.data?.list ?? []) {
-          if (!c.campaign_id) continue;
-          const extId = String(c.campaign_id);
-          const freshDaily = Array.from(dailyByCamp.get(extId)?.values() ?? []).sort((a, b) =>
-            a.date.localeCompare(b.date)
-          );
-          const spend = Number(freshDaily.reduce((s, p) => s + p.spend, 0).toFixed(2));
-          const impressions = freshDaily.reduce((s, p) => s + p.impressions, 0);
-          const clicks = freshDaily.reduce((s, p) => s + p.clicks, 0);
-          const conversions = Number(freshDaily.reduce((s, p) => s + p.conversions, 0).toFixed(2));
-          const revenue = Number(freshDaily.reduce((s, p) => s + p.revenue, 0).toFixed(2));
-          const id = `tiktok-${brand.blogId}-${extId}`;
-          const idx = workspace.adCampaigns.findIndex(
-            (a) => a.blogId === brand.blogId && a.platform === 'tiktokAds' && (a.id === id || a.externalId === extId)
-          );
-          const existing = idx >= 0 ? workspace.adCampaigns[idx] : undefined;
-          const mergedDaily = new Map<string, { date: string; spend: number; impressions: number; clicks: number; conversions: number | null; revenue: number | null }>();
-          for (const pt of existing?.dailyMetrics ?? []) mergedDaily.set(pt.date, pt);
-          for (const pt of freshDaily) mergedDaily.set(pt.date, pt);
-          const record = {
-            id,
-            externalId: extId,
-            source: 'imported' as const,
-            providerManageUrl: 'https://ads.tiktok.com/',
-            ...(accountCurrency ? { currency: accountCurrency } : existing?.currency ? { currency: existing.currency } : {}),
-            blogId: brand.blogId,
-            platform: 'tiktokAds' as const,
-            name: (c.campaign_name || `Campaign ${extId}`).trim(),
-            objective: (c.objective_type || 'TRAFFIC').trim(),
-            status: (c.operation_status === 'ENABLE' ? 'ACTIVE' : 'PAUSED') as 'ACTIVE' | 'PAUSED',
-            dailyBudget: Number((returnedNumber(c.budget) ?? 0).toFixed(2)),
-            spend,
-            impressions,
-            clicks,
-            conversions,
-            revenue,
-            conversionDefinition: 'tiktok_ads:conversion',
-            metricsWindow: { since: sinceDate, until: untilDate, preset: 'last_30d' as const },
-            metricsAsOf: nowIso,
-            importGeneration: generationId,
-            dailyMetrics: Array.from(mergedDaily.values()).sort((a, b) => a.date.localeCompare(b.date)).slice(-90)
-          };
-          if (idx >= 0) workspace.adCampaigns[idx] = { ...existing, ...record };
-          else workspace.adCampaigns.unshift(record);
-          campaignsSynced += 1;
-        }
-        brand.tiktokAdsImport = {
-          generationId,
-          completedAt: nowIso,
-          since: sinceDate,
-          until: untilDate,
-          preset: 'last_30d',
-          campaigns: campaignsSynced
-        };
-      } else {
-        unavailable.push('campaigns');
-      }
-      recordSyncStatus(ttAdsSnap, nowIso, unavailable);
-      return `${totalImpr.toLocaleString('en-US')} TikTok ad impressions (${insightDays} days), ${campaignsSynced} campaigns synced${partialNote(unavailable)}`;
+      const detail = await importTikTokCampaigns({
+        workspace, brand, accountId: advertiserId, now: nowIso,
+        since: shiftIsoDate(today, -29), until: today
+      }, cred.accessToken);
+      recordSyncStatus(ttAdsSnap, nowIso, []);
+      return detail;
     }
 
     if (network === 'linkedin') {
@@ -3546,7 +3101,14 @@ export async function syncSingleChannel(params: {
       recordSyncStatus(liSnap, nowIso, liUnavailable);
       return `LinkedIn profile verified; analytics unavailable (${analyticsImportReason('linkedin')})`;
     }
-  } catch {
+  } catch (err) {
+    if (network === 'googleAds' || network === 'tiktokAds') {
+      const missing = ['campaigns', 'impressions', 'clicks', 'interactions'];
+      if (network === 'tiktokAds') missing.push('reach');
+      recordSyncStatus(getNetworkSnapshot(workspace, brand.blogId, network), nowIso, missing);
+      const reason = err instanceof IncompleteImport ? err.message : 'Invalid response or network failure';
+      return reason + partialNote(missing);
+    }
     return null;
   }
 
@@ -3608,6 +3170,9 @@ export async function syncBrandChannelMetrics(params: {
 
     const stored = await params.repo.getOAuthCredential(params.brand.blogId, conn.network);
     if (!stored?.accessToken) {
+      if (conn.network === 'googleAds' || conn.network === 'tiktokAds') {
+        recordSyncStatus(getNetworkSnapshot(params.workspace, params.brand.blogId, conn.network), nowIso, ['campaigns']);
+      }
       conn.verified = false;
       conn.authMode = 'unverified';
       skippedNetworks.push(conn.network);

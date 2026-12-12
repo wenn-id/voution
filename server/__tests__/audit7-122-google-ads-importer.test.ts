@@ -104,6 +104,18 @@ describe('audit #122: Google Ads API live importer (daily metrics, MCC discovery
           { status: 200 }
         );
       }
+      if (query.includes('FROM conversion_action')) {
+        return Response.json([{ results: [{ conversionAction: {
+          resourceName: 'customers/1234567890/conversionActions/7', category: 'PURCHASE',
+          valueSettings: { alwaysUseDefaultValue: false }, clickThroughLookbackWindowDays: '30', viewThroughLookbackWindowDays: '1'
+        } }] }]);
+      }
+      if (query.includes('segments.conversion_action')) {
+        return Response.json([{ results: ['2026-11-20', '2026-12-02'].map((date, i) => ({
+          campaign: { id: '5501' }, segments: { date, conversionAction: 'customers/1234567890/conversionActions/7' },
+          metrics: { conversions: i ? 2 : 3, conversionsValue: i ? 120 : 180 }
+        })) }]);
+      }
       if (url.includes('/v26/customers/1234567890/googleAds:searchStream') && query.includes('metrics.conversions_value')) {
         return new Response(
           JSON.stringify([

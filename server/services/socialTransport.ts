@@ -201,12 +201,16 @@ export async function runGoogleAdsSearchStream<T>(params: {
   }
 
   const rows: T[] = [];
-  if (Array.isArray(payload)) {
-    for (const chunk of payload) {
-      if (Array.isArray(chunk?.results)) rows.push(...chunk.results);
+  const chunks = Array.isArray(payload) ? payload : [payload];
+  if (!chunks.length) return { ok: false, status: 502, message: 'Empty Google Ads stream' };
+  for (const chunk of chunks) {
+    // A failed chunk can follow successful results inside HTTP 200. Discard the entire stream.
+    if (!chunk || typeof chunk !== 'object' || chunk.error || 'partialFailureError' in chunk ||
+        'partial_failure_error' in chunk || 'nextPageToken' in chunk ||
+        (!Array.isArray(chunk.results) && !(chunk.results === undefined && 'fieldMask' in chunk && 'requestId' in chunk))) {
+      return { ok: false, status: 502, message: 'Incomplete Google Ads stream' };
     }
-  } else if (payload && Array.isArray(payload.results)) {
-    rows.push(...payload.results);
+    for (const row of chunk.results ?? []) rows.push(row);
   }
   return { ok: true, rows };
 }
