@@ -19,6 +19,39 @@ export function mergeSyncedBrandState(
   const targetBrand = targetWorkspace.brands.find((b) => b.blogId === blogId && !b.deleted);
   const sourceBrand = syncedWorkspace.brands.find((b) => b.blogId === blogId);
   if (targetBrand && sourceBrand) {
+    // Commit a validated campaign generation together with its marker. An older
+    // scratch refresh must never replace a newer success, even on a failed attempt.
+    for (const net of ['googleAds', 'tiktokAds'] as const) {
+      if (!touched.has(net)) continue;
+      const key = String(blogId);
+      const attempt = syncedWorkspace.metricSnapshots?.[key]?.[net]?.lastSync;
+      const live = targetWorkspace.metricSnapshots?.[key]?.[net]?.lastSync;
+      if (!attempt || (live && live.at > attempt.at)) {
+        touched.delete(net);
+        continue;
+      }
+      const marker = sourceBrand[`${net}Import`];
+      if (attempt.status !== 'complete' || !marker || marker.completedAt !== attempt.at) {
+        targetWorkspace.metricSnapshots ??= {};
+        targetWorkspace.metricSnapshots[key] ??= {};
+        // Keep the live observations even when the failed request started on an older snapshot.
+        const snapshot = targetWorkspace.metricSnapshots[key][net] ?? syncedWorkspace.metricSnapshots![key][net];
+        if (snapshot) targetWorkspace.metricSnapshots[key][net] = { ...snapshot, lastSync: attempt };
+        touched.delete(net);
+        continue;
+      }
+      const generation = syncedWorkspace.adCampaigns.filter(c =>
+        c.blogId === blogId && c.platform === net && c.importGeneration === marker.generationId);
+      if (generation.length !== marker.campaigns) {
+        touched.delete(net);
+        continue;
+      }
+      const ids = new Set(generation.map(c => c.id));
+      targetWorkspace.adCampaigns = [...generation, ...targetWorkspace.adCampaigns.filter(c =>
+        c.blogId !== blogId || c.platform !== net || !ids.has(c.id))];
+      targetBrand[`${net}Import`] = marker;
+      if (net === 'googleAds') targetBrand.googleAdsLoginCustomerId = sourceBrand.googleAdsLoginCustomerId;
+    }
     for (const net of touched) {
       const srcConn = sourceBrand.connections[net];
       const dstConn = targetBrand.connections[net];
@@ -62,24 +95,20 @@ export function mergeSyncedBrandState(
     }
   }
 
-  // Merge ad campaigns for any touched ad networks.
-  const adPlatforms = new Set<'metaAds' | 'googleAds' | 'tiktokAds'>();
-  if (touched.has('metaAds')) adPlatforms.add('metaAds');
-  if (touched.has('googleAds')) adPlatforms.add('googleAds');
-  if (touched.has('tiktokAds')) adPlatforms.add('tiktokAds');
-  if (adPlatforms.size > 0) {
+  // Meta has resumable imports and independent live status and budget edits.
+  if (touched.has('metaAds')) {
     const baseline = new Map(originalCampaigns?.filter((c) => c.blogId === blogId).map((c) => [c.id, c]));
     const liveMeta = new Map(targetWorkspace.adCampaigns
       .filter((c) => c.blogId === blogId && c.platform === 'metaAds')
       .map((c) => [c.id, c]));
     targetWorkspace.adCampaigns = targetWorkspace.adCampaigns.filter(
-      (c) => !(c.blogId === blogId && adPlatforms.has(c.platform))
+      (c) => !(c.blogId === blogId && c.platform === 'metaAds')
     );
     const syncedAds = syncedWorkspace.adCampaigns.filter(
-      (c) => c.blogId === blogId && adPlatforms.has(c.platform)
+      (c) => c.blogId === blogId && c.platform === 'metaAds'
     );
     for (const synced of syncedAds) {
-      const live = synced.platform === 'metaAds' ? liveMeta.get(synced.id) : undefined;
+      const live = liveMeta.get(synced.id);
       if (!live) {
         targetWorkspace.adCampaigns.push(synced);
         continue;
@@ -107,6 +136,6 @@ export function mergeSyncedBrandState(
         budgetOverlapDetected: live.budgetOverlapDetected
       });
     }
-    if (adPlatforms.has('metaAds')) targetWorkspace.adCampaigns.push(...liveMeta.values());
+    targetWorkspace.adCampaigns.push(...liveMeta.values());
   }
 }

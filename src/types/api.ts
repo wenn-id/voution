@@ -914,12 +914,15 @@ export interface AdCampaign {
   objective: string;
   status: 'ACTIVE' | 'PAUSED';
   dailyBudget: number;
-  spend: number;
-  impressions: number;
-  clicks: number;
+  spend: number | null;
+  impressions: number | null;
+  clicks: number | null;
   conversions: number | null;
   revenue: number | null;
   conversionDefinition?: string;
+  conversionValue?: number | null;
+  revenueDefinition?: string;
+  attributionWindow?: string;
   externalId?: string;
   source?: 'imported' | 'local';
   providerManageUrl?: string;
@@ -950,6 +953,8 @@ export interface AdCampaign {
 }
 
 export interface AdCampaignTotals {
+  warnings?: string[];
+  available?: boolean;
   spendByCurrency: Array<{
     /** null = the provider did not return a currency; never the brand's currency. */
     currency: string | null;
@@ -959,11 +964,13 @@ export interface AdCampaignTotals {
     /** null = no click recorded for this spend. */
     cpc: number | null;
     revenue: number | null;
+    revenueCampaigns?: number;
+    revenueSpend?: number;
     roas: number | null;
     campaigns: number;
   }>;
-  impressions: number;
-  clicks: number;
+  impressions: number | null;
+  clicks: number | null;
   /** null when there are no clicks, or amounts of different currencies or windows would be divided. */
   avgCpc: number | null;
   avgCpcCurrency: string | null;

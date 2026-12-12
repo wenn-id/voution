@@ -1,3 +1,4 @@
+import { campaignWarnings, readCampaign, revenueBasis } from '../services/adCampaignMetrics.js';
 import { validDailyBudget } from '../security/brandAccess.js';
 import { summarizeEffectiveAiConfig } from '../services/aiAssistant.js';
 import {
@@ -5660,94 +5661,20 @@ export function registerProductionCoreRoutes(
     const connectedAdPlatforms = (['metaAds', 'googleAds', 'tiktokAds'] as const).filter(
       (p) => brand.connections[p]?.connected
     );
-    const pendingGeneration = brand.metaAdsSyncCursor?.generationId;
+    const warnings = campaignWarnings(access.owner.workspace, brand, q.platform);
+    const interval = requestedInterval && {
+      ...requestedInterval, preset: q.dateFrom ? 'custom' : `last_${requestedInterval.days}d`
+    };
     let campaigns = access.owner.workspace.adCampaigns
       .filter((c) => c.blogId === blogId)
       .map((c) => {
+        const measured = readCampaign(access.owner.workspace, brand, c, interval);
         const imported = isImportedAdCampaign(c);
-        // Meta rows imported before conversions were requested carry hard-coded zeros, not
-        // measurements: they are unavailable until the next sync reads the purchase actions.
-        const unmeasuredConversions = imported && c.platform === 'metaAds' && !c.conversionDefinition;
-        // Which import the figures belong to. Only a completed import is reported as current.
-        const published =
-          c.platform === 'metaAds'
-            ? brand.metaAdsImport?.generationId
-            : c.platform === 'googleAds'
-              ? brand.googleAdsImport?.generationId
-              : c.platform === 'tiktokAds'
-                ? brand.tiktokAdsImport?.generationId
-                : undefined;
-        let metricsStatus: 'current' | 'pending' | 'stale' | 'window_unknown' | 'window_mismatch' | 'local' = !imported
-          ? 'local'
-          : !c.importGeneration || !c.metricsWindow
-            ? 'window_unknown'
-            : c.importGeneration === published
-              ? 'current'
-              : pendingGeneration && c.importGeneration === pendingGeneration
-                ? 'pending'
-                : 'stale';
-        let measured = unmeasuredConversions ? { ...c, conversions: null, revenue: null } : { ...c };
-        if (requestedInterval && imported && metricsStatus === 'current') {
-          const { dateFrom: winFrom, dateTo: winTo, days: winDays } = requestedInterval;
-          const exactWindowMatch =
-            c.metricsWindow?.since === winFrom && c.metricsWindow?.until === winTo;
-          if (!exactWindowMatch) {
-            const hasDailySeries = Array.isArray(c.dailyMetrics) && c.dailyMetrics.length > 0;
-            const windowCoversRequest = Boolean(
-              c.metricsWindow?.since &&
-                c.metricsWindow?.until &&
-                c.metricsWindow.since <= winFrom &&
-                c.metricsWindow.until >= winTo
-            );
-            const zeroDeliveryWithinWindow =
-              windowCoversRequest && c.spend === 0 && c.impressions === 0 && c.clicks === 0;
-            if (hasDailySeries) {
-              const inWin = c.dailyMetrics!.filter((pt) => pt.date >= winFrom && pt.date <= winTo);
-              const spend = Number(inWin.reduce((s, pt) => s + pt.spend, 0).toFixed(2));
-              const impressions = inWin.reduce((s, pt) => s + pt.impressions, 0);
-              const clicks = inWin.reduce((s, pt) => s + pt.clicks, 0);
-              const convRows = inWin.filter((pt) => pt.conversions !== null);
-              const revRows = inWin.filter((pt) => pt.revenue !== null);
-              const conversions =
-                convRows.length > 0
-                  ? convRows.reduce((s, pt) => s + (pt.conversions ?? 0), 0)
-                  : c.conversionDefinition && inWin.length === 0
-                    ? 0
-                    : null;
-              const revenue =
-                revRows.length > 0
-                  ? Number(revRows.reduce((s, pt) => s + (pt.revenue ?? 0), 0).toFixed(2))
-                  : c.conversionDefinition && inWin.length === 0
-                    ? 0
-                    : null;
-              measured = {
-                ...measured,
-                spend,
-                impressions,
-                clicks,
-                conversions,
-                revenue,
-                metricsWindow: { since: winFrom, until: winTo, preset: q.dateFrom ? 'custom' : `last_${winDays}d` }
-              };
-            } else if (zeroDeliveryWithinWindow) {
-              measured = {
-                ...measured,
-                metricsWindow: { since: winFrom, until: winTo, preset: q.dateFrom ? 'custom' : `last_${winDays}d` }
-              };
-            } else {
-              metricsStatus = 'window_mismatch';
-            }
-          }
-        }
         return {
           ...measured,
-          metricsStatus,
-          // Unit cost and return of this row; null when the denominator is missing or zero (#150).
           ...campaignUnitRatios(measured),
           source: c.source ?? (imported ? 'imported' : 'local'),
-          providerManageUrl: imported
-            ? c.providerManageUrl || getProviderManageUrl(c.platform)
-            : c.providerManageUrl
+          providerManageUrl: imported ? c.providerManageUrl || getProviderManageUrl(c.platform) : c.providerManageUrl
         };
       });
     if (q.platform && q.platform !== 'ALL') {
@@ -5756,7 +5683,7 @@ export function registerProductionCoreRoutes(
     // Totals: one row per currency, never face values of different currencies added together, and
     // only rows of the completed import matching the requested window.
     const counted = campaigns.filter(
-      (c) => c.metricsStatus !== 'pending' && c.metricsStatus !== 'stale' && c.metricsStatus !== 'window_mismatch'
+      (c) => c.metricsStatus === 'current' || (!interval && (c.metricsStatus === 'local' || c.metricsStatus === 'window_unknown'))
     );
     const byCurrency = new Map<
       string,
@@ -5765,6 +5692,7 @@ export function registerProductionCoreRoutes(
         spend: number;
         clicks: number;
         revenue: number;
+        bases: Set<string>;
         revenueSpend: number;
         revenueCampaigns: number;
         campaigns: number;
@@ -5782,13 +5710,15 @@ export function registerProductionCoreRoutes(
         if (!prior) windowKeys.set(key, { platform: c.platform, ...c.metricsWindow, asOf });
         else if (asOf && (!prior.asOf || asOf > prior.asOf)) prior.asOf = asOf;
       }
-      if (!hasMoney) continue;
+      // Verified zero delivery still has a provider currency.
+      if (!hasMoney && !c.dailyCoverage) continue;
       const currency = c.currency?.trim().toUpperCase() || null;
       const bucket = byCurrency.get(currency ?? '') ?? {
         currency,
         spend: 0,
         clicks: 0,
         revenue: 0,
+        bases: new Set<string>(),
         revenueSpend: 0,
         revenueCampaigns: 0,
         campaigns: 0
@@ -5799,6 +5729,7 @@ export function registerProductionCoreRoutes(
       bucket.campaigns += 1;
       // ROAS only over campaigns whose purchase value was reported; the others are not zero revenue.
       if (c.revenue !== null) {
+        bucket.bases.add(revenueBasis(c));
         bucket.revenue += c.revenue;
         bucket.revenueSpend += c.spend;
         bucket.revenueCampaigns += 1;
@@ -5812,7 +5743,9 @@ export function registerProductionCoreRoutes(
       // null = no click was recorded for this spend; never a cost of 0.
       cpc: ratioOrNull(b.spend, b.clicks),
       revenue: b.revenueCampaigns > 0 ? b.revenue : null,
-      roas: b.revenueCampaigns > 0 && b.revenueSpend > 0 ? b.revenue / b.revenueSpend : null,
+      revenueCampaigns: b.revenueCampaigns,
+      revenueSpend: b.revenueSpend,
+      roas: b.bases.size === 1 && b.currency && b.revenueSpend > 0 ? b.revenue / b.revenueSpend : null,
       campaigns: b.campaigns
     }));
     const distinctWindows = new Set([...windowKeys.values()].map((w) => `${w.since}|${w.until}`));
@@ -5826,7 +5759,10 @@ export function registerProductionCoreRoutes(
       blendedRoasNote = 'Not shown: campaign figures cover different date windows.';
     } else if (spendByCurrency.length === 1) {
       blendedRoas = spendByCurrency[0].roas;
-      if (blendedRoas === null) blendedRoasNote = 'No purchase value was reported.';
+      if ([...byCurrency.values()].some(b => b.bases.size > 1)) blendedRoasNote = 'Purchase definitions or attribution windows differ.';
+      else if (blendedRoas === null) blendedRoasNote = 'No purchase value was reported for positive spend.';
+      else if (spendByCurrency[0].revenueCampaigns < spendByCurrency[0].campaigns)
+        blendedRoasNote = `Only ${spendByCurrency[0].revenueCampaigns} of ${spendByCurrency[0].campaigns} campaigns reported purchase value.`;
       else if (windowUnknownCampaigns > 0) blendedRoasNote = 'Date window of these figures is unknown until the next completed import.';
     }
     // Average CPC follows the same rule as blended ROAS: one verified currency and one date window.
@@ -5845,11 +5781,16 @@ export function registerProductionCoreRoutes(
     return {
       data: {
         connectedPlatforms: connectedAdPlatforms,
-        campaigns,
+        campaigns: campaigns.map(c => c.metricsStatus === 'window_mismatch' || (interval && c.metricsStatus === 'window_unknown')
+          ? { ...c, spend: null, impressions: null, clicks: null, conversions: null, conversionValue: null, revenue: null,
+              cpa: null, cpc: null, roas: null }
+          : c),
         totals: {
+          warnings,
+          available: counted.length > 0,
           spendByCurrency,
-          impressions: counted.reduce((sum, c) => sum + c.impressions, 0),
-          clicks: counted.reduce((sum, c) => sum + c.clicks, 0),
+          impressions: counted.length ? counted.reduce((sum, c) => sum + c.impressions, 0) : null,
+          clicks: counted.length ? counted.reduce((sum, c) => sum + c.clicks, 0) : null,
           avgCpc,
           avgCpcCurrency: avgCpc === null ? null : spendByCurrency[0].currency,
           avgCpcNote,

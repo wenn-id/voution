@@ -135,7 +135,7 @@ describe('#124 Advertising totals follow the selected date window from per-campa
     expect(res.statusCode).toBe(200);
     return res.json().data as {
       campaigns: Array<AdCampaign & { metricsStatus: string }>;
-      totals: { spendByCurrency: Array<{ spend: number }>; impressions: number; excluded: { windowMismatch?: number } };
+      totals: { spendByCurrency: Array<{ spend: number }>; impressions: number | null; excluded: { windowMismatch?: number } };
     };
   };
 
@@ -160,7 +160,7 @@ describe('#124 Advertising totals follow the selected date window from per-campa
       expect(week.campaigns[0].metricsStatus).toBe('window_mismatch');
       expect(week.totals.excluded.windowMismatch).toBe(1);
       expect(week.totals.spendByCurrency).toHaveLength(0);
-      expect(week.totals.impressions).toBe(0);
+      expect(week.totals.impressions).toBeNull();
     });
 
     it(`an invalid or reversed interval is rejected (${label})`, async () => {
