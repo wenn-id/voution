@@ -114,6 +114,7 @@ export function kpiIconType(kpi: Pick<KpiSummaryLike, 'id' | 'label'>, index: nu
 
 export function shortKpiLabel(kpi: Pick<KpiSummaryLike, 'id' | 'label'>): string {
   const type = kpiIconType(kpi, 0);
+  if (type === 'impressions' && /views/i.test(kpi.label)) return kpi.label;
   if (type === 'impressions') return 'Total impressions';
   if (type === 'reach') return 'Daily reach';
   if (type === 'audience') return 'Audience';

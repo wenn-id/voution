@@ -19,7 +19,8 @@ import type {
   NetworkKey,
   PlatformRepository
 } from '../types.js';
-import { computeCanonicalBrandMetrics } from './analyticsMetrics.js';
+import { fieldMeasured } from './metricCoverage.js';
+import { compareAccountDays, measuredTotal, computeCanonicalBrandMetrics, type CanonicalBrandMetrics } from './analyticsMetrics.js';
 import { connectedAccountKey } from './metricAccounts.js';
 import { describePostInventoryCoverage, postLocalDate, selectPostsPublishedInWindow } from './postInventory.js';
 import { presentPostRows } from './postMetrics.js';
@@ -162,7 +163,7 @@ function buildContentGroup(
   const days = Math.max(1, dates.length);
   const count = items.length;
   const viewsList = items.map((r) => (r.impressionsUnit === 'views' ? r.impressions : null));
-  const imprList = items.map((r) => r.impressions);
+  const imprList = items.map((r) => r.impressionsUnit === 'impressions' ? r.impressions : null);
   const reachList = items.map((r) => r.reach);
   const interList = items.map((r) => r.interactions ?? null);
   const erList = items.map((r) => r.engagementRate);
@@ -219,7 +220,7 @@ function buildContentGroup(
       date,
       count: dayItems.length,
       views: sumNullable(dayItems.map((r) => (r.impressionsUnit === 'views' ? r.impressions : null))),
-      impressions: sumNullable(dayItems.map((r) => r.impressions)),
+      impressions: sumNullable(dayItems.map((r) => r.impressionsUnit === 'impressions' ? r.impressions : null)),
       reach: sumNullable(dayItems.map((r) => r.reach)),
       avgReach: avgNullable(dayItems.map((r) => r.reach)),
       interactions: sumNullable(dayItems.map((r) => r.interactions ?? null)),
@@ -281,7 +282,7 @@ function buildAutoHashtags(items: EvolutionPostRow[]): EvolutionAutoHashtagRow[]
       hashtag: display,
       postsCount: rows.length,
       views: sumNullable(rows.map((r) => (r.impressionsUnit === 'views' ? r.impressions : null))),
-      impressions: sumNullable(rows.map((r) => r.impressions)),
+      impressions: sumNullable(rows.map((r) => r.impressionsUnit === 'impressions' ? r.impressions : null)),
       reach: sumNullable(rows.map((r) => r.reach)),
       likes: sumNullable(rows.map((r) => r.likes)),
       comments: sumNullable(rows.map((r) => r.comments)),
@@ -517,7 +518,7 @@ function buildExploreInsights(
 
 function compareMetric(current: number | null, previous: number | null): EvolutionCompareMetric {
   if (current === null || previous === null) return { current, previous, deltaPct: null };
-  if (previous === 0) return { current, previous, deltaPct: current === 0 ? 0 : null };
+  if (previous === 0) return { current, previous, deltaPct: null };
   return {
     current,
     previous,
@@ -526,36 +527,37 @@ function compareMetric(current: number | null, previous: number | null): Evoluti
 }
 
 function compareSeriesLikeForLike(
-  currentTotal: number | null,
-  previousTotal: number | null,
-  curDates: string[],
-  prevDates: string[],
-  curByDate: Map<string, { measured?: boolean; impressions: number | null; reach: number | null; interactions?: number | null }>,
-  prevByDate: Map<string, { measured?: boolean; impressions: number | null; reach: number | null; interactions?: number | null }>,
+  current: CanonicalBrandMetrics,
+  previous: CanonicalBrandMetrics,
   field: 'impressions' | 'reach' | 'interactions'
 ): EvolutionCompareMetric {
-  const len = Math.min(curDates.length, prevDates.length);
-  let curSum = 0;
-  let prevSum = 0;
-  let compared = 0;
-  for (let i = 0; i < len; i += 1) {
-    const cPt = curByDate.get(curDates[i]);
-    const pPt = prevByDate.get(prevDates[i]);
-    if (!cPt || !pPt || cPt.measured === false || pPt.measured === false) continue;
-    const cv = cPt[field];
-    const pv = pPt[field];
-    if (typeof cv !== 'number' || !Number.isFinite(cv) || typeof pv !== 'number' || !Number.isFinite(pv)) continue;
-    curSum += cv;
-    prevSum += pv;
-    compared += 1;
+  function byAccount(metrics: CanonicalBrandMetrics) {
+    const rows: Record<string, Record<string, number>> = {};
+    for (const account of metrics.accounts) {
+      rows[account.network + '::' + account.accountId] = Object.fromEntries(
+        account.series.filter((pt) => fieldMeasured(pt, field)).map((pt) => [pt.date, pt[field]])
+      );
+    }
+    if (metrics.connectedNetworks.includes('web') && metrics.webCoverage) {
+      rows.web = Object.fromEntries(metrics.series.filter((pt) => fieldMeasured(pt, field)).map((pt) => [pt.date, pt[field]]));
+    }
+    return rows;
   }
-  if (compared === 0 || prevSum <= 0) {
-    return { current: currentTotal, previous: previousTotal, deltaPct: null };
-  }
+  const paired = compareAccountDays(
+    byAccount(current), byAccount(previous), current.dateFrom, previous.dateFrom,
+    Math.max(current.series.length, previous.series.length)
+  );
+  const observedCurrent = measuredTotal(current, field);
+  const observedPrevious = measuredTotal(previous, field);
   return {
-    current: currentTotal,
-    previous: previousTotal,
-    deltaPct: Number((((curSum - prevSum) / prevSum) * 100).toFixed(1))
+    current: paired.comparedAccountDays ? paired.currentValue : observedCurrent,
+    previous: paired.comparedAccountDays ? paired.previousValue : observedPrevious,
+    deltaPct: paired.changePct === null ? null : Number(paired.changePct.toFixed(1)),
+    observedCurrent,
+    observedPrevious,
+    comparedAccountDays: paired.comparedAccountDays,
+    expectedAccountDays: paired.expectedAccountDays,
+    ...(field === 'impressions' ? { unit: current.deliveryUnit } : {})
   };
 }
 
@@ -596,6 +598,7 @@ export async function buildEvolutionDeepDive(params: {
   const postInventory =
     params.postInventory ?? (await repo.listPostInventory(brand.blogId, { network, limit: 1000 }));
 
+  const activeAccountId = params.accountId ?? connectedAccountKey(brand, network);
   const current = await computeCanonicalBrandMetrics({
     repo,
     workspace,
@@ -604,12 +607,11 @@ export async function buildEvolutionDeepDive(params: {
     dateFrom,
     dateTo,
     fillMissingDates: true,
-    accountId: params.accountId,
+    accountId: activeAccountId,
     postInventory,
     skipPublicationCounts: true
   });
 
-  const activeAccountId = params.accountId ?? connectedAccountKey(brand, network);
   const allWindowRows = presentPostRows(
     selectPostsPublishedInWindow(workspace, brand, network, dateFrom, dateTo, postInventory, activeAccountId),
     brand.engagementRatioMode
@@ -785,7 +787,6 @@ export async function buildEvolutionDeepDive(params: {
 
   let compare: EvolutionCompareSummary | null = null;
   if (compareRange) {
-    const prevDates = enumerateDates(compareRange.dateFrom, compareRange.dateTo);
     const prev = await computeCanonicalBrandMetrics({
       repo,
       workspace,
@@ -807,10 +808,9 @@ export async function buildEvolutionDeepDive(params: {
       postInventory,
       activeAccountId
     );
-    const prevByDate = new Map(prev.series.map((pt) => [pt.date, pt]));
-    const prevPostCoverage = describePostInventoryCoverage(workspace, brand, [network], compareRange.dateFrom, postInventory)[0];
+    const prevPostCoverage = describePostInventoryCoverage(workspace, brand, [network], compareRange.dateFrom, postInventory, activeAccountId)[0];
     const contentCompare =
-      prevPostCoverage && prevPostCoverage.status === 'partial'
+      prevPostCoverage && prevPostCoverage.status !== 'complete'
         ? { current: allWindowRows.length, previous: prevRows.length, deltaPct: null }
         : compareMetric(allWindowRows.length, prevRows.length);
 
@@ -818,33 +818,9 @@ export async function buildEvolutionDeepDive(params: {
       dateFrom: compareRange.dateFrom,
       dateTo: compareRange.dateTo,
       metrics: {
-        impressions: compareSeriesLikeForLike(
-          current.impressions,
-          prev.impressions,
-          dates,
-          prevDates,
-          seriesByDate,
-          prevByDate,
-          'impressions'
-        ),
-        reach: compareSeriesLikeForLike(
-          current.reach,
-          prev.reach,
-          dates,
-          prevDates,
-          seriesByDate,
-          prevByDate,
-          'reach'
-        ),
-        interactions: compareSeriesLikeForLike(
-          current.interactions,
-          prev.interactions,
-          dates,
-          prevDates,
-          seriesByDate,
-          prevByDate,
-          'interactions'
-        ),
+        impressions: compareSeriesLikeForLike(current, prev, 'impressions'),
+        reach: compareSeriesLikeForLike(current, prev, 'reach'),
+        interactions: compareSeriesLikeForLike(current, prev, 'interactions'),
         followers: compareMetric(
           current.followersObserved ? current.latestFollowers : null,
           prev.followersObserved ? prev.latestFollowers : null
@@ -858,7 +834,9 @@ export async function buildEvolutionDeepDive(params: {
     connected: current.connected,
     network,
     networkLabel: conn?.label ?? network,
-    accountHandle: conn?.accountHandle ?? null,
+    accountHandle: activeAccountId && activeAccountId !== conn?.accountId
+      ? current.accounts.find((a) => a.accountId === activeAccountId)?.handle ?? null
+      : conn?.accountHandle ?? null,
     brandName: brand.name,
     interval: { dateFrom, dateTo, days },
     sections: sectionsForNetwork(network, contentGroups, hasAct, autoHashtags.length > 0),

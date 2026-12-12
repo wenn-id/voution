@@ -336,7 +336,14 @@ export interface UserProfile {
 
 export type DailyMetricField = 'impressions' | 'reach' | 'interactions' | 'clicks';
 
+export type DeliveryUnit = 'impressions' | 'views' | 'pageviews';
+export type DeliveryTotals = Record<DeliveryUnit, number | null>;
+
 export interface DailyMetricPoint {
+  /** Presence is independent of value. Old workspace rows have no field mask. */
+  measuredFields?: DailyMetricField[];
+  /** Reporting only. Native deliveries for this date, kept separate across networks. */
+  deliveries?: DeliveryTotals;
   date: string;
   impressions: number;
   reach: number;
@@ -689,6 +696,12 @@ export interface EvolutionAutoHashtagRow {
 }
 
 export interface EvolutionCompareMetric {
+  /** Full observed sums, separately from the matched values used for deltaPct. */
+  observedCurrent?: number | null;
+  observedPrevious?: number | null;
+  comparedAccountDays?: number;
+  expectedAccountDays?: number;
+  unit?: 'impressions' | 'views' | 'pageviews';
   current: number | null;
   previous: number | null;
   deltaPct: number | null;
@@ -888,8 +901,10 @@ export interface ReportArchiveItem {
   createdAt: string;
   status: 'READY' | 'GENERATING';
   summaryMetrics: {
-    impressions: number;
-    reach: number;
+    deliveryUnit?: 'impressions' | 'views' | 'pageviews';
+    deliveryTotals?: Record<'impressions' | 'views' | 'pageviews', number | null>;
+    impressions: number | null;
+    reach: number | null;
     /** null = no account had a known opening balance, so no net change can be stated. */
     followersDelta: number | null;
     /** Planner posts with a successful delivery + posts published directly on connected channels. */
@@ -941,11 +956,11 @@ export interface ReportSectionSnapshot {
 
 export interface ReportArchiveDailyRow {
   date: string;
-  impressions: number;
-  reach: number;
+  impressions: number | null;
+  reach: number | null;
   /** null = no follower observation behind this day (rendered as n/a). */
   followers: number | null;
-  clicks: number;
+  clicks: number | null;
 }
 
 export interface StudioBlock {

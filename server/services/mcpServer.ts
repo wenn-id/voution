@@ -17,7 +17,7 @@ import type {
   RouteReply
 } from '../types.js';
 import { isNetworkKey, ensureBrandConnectionMap, SYSTEM_REPORT_TEMPLATES } from '../workspaceTemplate.js';
-import { comparePeriodsLikeForLike, computeCanonicalBrandMetrics } from './analyticsMetrics.js';
+import { comparePeriodsLikeForLike, computeCanonicalBrandMetrics, measuredTotal } from './analyticsMetrics.js';
 import { buildBrandCommandCenter, validateMonthlyGoalsInput } from './commandCenter.js';
 import { buildEvolutionDeepDive } from './contentInsights.js';
 import {
@@ -948,6 +948,7 @@ export async function handleMcpJsonRpc(params: {
         postInventory
       });
       const previous = await computeCanonicalBrandMetrics({
+        comparisonUnit: current.deliveryUnit,
         repo,
         workspace: access.owner.workspace,
         brand: access.brand,
@@ -991,10 +992,10 @@ export async function handleMcpJsonRpc(params: {
           timeZone: access.brand.timezone,
           window: { dateFrom: interval.dateFrom, dateTo: interval.dateTo, days: interval.days },
           connectedNetworks: current.connectedNetworks,
-          impressions: current.impressions,
-          reach: current.reach,
-          interactions: current.interactions,
-          clicks: current.clicks,
+          ...current.deliveryTotals,
+          reach: measuredTotal(current, 'reach'),
+          interactions: measuredTotal(current, 'interactions'),
+          clicks: measuredTotal(current, 'clicks'),
           latestFollowers: current.latestFollowers,
           followersAsOf: current.followersAsOf,
           engagement: current.engagement,

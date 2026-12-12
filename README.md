@@ -50,7 +50,9 @@ Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare
 
 ### 4. Verified Analytics & Command Center
 - Cross-channel KPI aggregation, 90-day Instagram `rebackfill=1`, ephemeral Instagram Stories archiving, organic vs paid separation, Content Pillar & Cross-Channel Mirror comparison, monthly goal pacing, proactive viral/drop alerts, 3D real-time web telemetry (`/tracker.js`), and binary PDF 1.4 / RFC 4180 CSV exports.
-- Strict data honesty: `null` / unavailable provider metrics are never coerced to `0`.
+- Daily metrics record which fields the connector measured. An explicit zero counts. Missing fields stay blank in CSV and unavailable in the API. Legacy provider zeros without measurement evidence are treated as unknown.
+- Brand summaries expose separate `deliveryTotals` for impressions, views and website pageviews. The legacy `impressions` KPI ID and chart slot use the headline `deliveryUnit`. Read `series[].deliveries` for the native daily counts. CSV uses the native header and appends other measured units. MCP returns separate named totals.
+- Changes compare the same account on matching day offsets. Deep-dive comparisons show the paired values, coverage and full observed sums separately. A zero baseline or no shared days yields no percentage.
 
 ### 5. Universal AI Agent Connector (Remote MCP + OAuth 2.1 PKCE + OpenAPI 3.1)
 - Works with **Antigravity**, **Cursor**, **Claude (1-click OAuth 2.1 Remote Connector & Code/Desktop)**, **ChatGPT (Custom MCP & GPT Actions)**, **n8n**, and any JSON-RPC 2.0 MCP client.

@@ -13,7 +13,7 @@
       </select>
       <div class="bm-ic-readout__metrics" aria-live="polite">
         <span v-if="showBars">
-          Impressions <strong>{{ activePoint.impressions === null ? '-' : activePoint.impressions.toLocaleString() }}</strong>
+          {{ barLabel }} <strong>{{ activePoint.impressions === null ? '-' : activePoint.impressions.toLocaleString() }}</strong>
         </span>
         <span v-if="showLine">
           Reach <strong>{{ activePoint.reach === null ? '-' : activePoint.reach.toLocaleString() }}</strong>
@@ -33,7 +33,7 @@
         :viewBox="`0 0 ${width} ${height}`"
         class="bm-ic-svg"
         role="group"
-        aria-label="Interactive daily impressions and reach chart"
+        :aria-label="`Interactive daily ${barLabel} and reach chart`"
         @pointerleave="activeIdx = null"
       >
         <defs>
@@ -149,7 +149,7 @@
             fill="transparent"
             tabindex="0"
             role="button"
-            :aria-label="pt.measured === false ? `${pt.date}: no data recorded` : `${pt.date}: ${pt.impressions ?? 'unknown'} impressions, ${pt.reach ?? 'unknown'} reach`"
+            :aria-label="pt.measured === false ? `${pt.date}: no data recorded` : `${pt.date}: ${pt.impressions ?? 'unknown'} ${barLabel}, ${pt.reach ?? 'unknown'} reach`"
             @pointerenter="activeIdx = idx"
             @click="selectedIdx = idx"
             @focus="activeIdx = idx"
@@ -171,11 +171,13 @@ import { barGeometry, chartAxisMax, type BarGeometry } from '@/utils/metricChart
 const props = withDefaults(
   defineProps<{
     series: DailyMetricPoint[];
+    barLabel?: string;
     showBars?: boolean;
     showLine?: boolean;
     liquidStyle?: boolean;
   }>(),
   {
+    barLabel: 'Impressions',
     showBars: true,
     showLine: true,
     liquidStyle: false

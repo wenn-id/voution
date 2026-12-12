@@ -30,7 +30,7 @@ describe('audit #115: lifetime and rolling counters are not daily metrics', () =
     expect(sumField(await h.series(), 'impressions')).toBe(0);
     expect(sumField(await h.series(), 'reach')).toBe(0);
     expect(await h.kpi('impressions')).toBe(0);
-    expect(await h.kpi('reach')).toBe(0);
+    expect(await h.kpi('reach')).toBe('—');
 
     // The lifetime value is preserved, explicitly named, outside the daily series.
     const snap = await h.snapshot();
@@ -110,7 +110,7 @@ describe('audit #115: lifetime and rolling counters are not daily metrics', () =
     expect(sumField(await h.series(), 'impressions')).toBe(0);
     expect(sumField(await h.series(), 'reach')).toBe(0);
     expect(await h.kpi('impressions')).toBe(0);
-    expect(await h.kpi('reach')).toBe(0);
+    expect(await h.kpi('reach')).toBe('—');
     expect((await h.snapshot())?.objects['video:tv1']?.latest.values.views).toBe(1000);
     expect((await h.snapshot())?.coverage).toMatchObject({ basis: 'recent_objects', objectLimit: 15, objectsObserved: 1, objectsCovered: 1 });
     await h.app.close();
@@ -148,8 +148,8 @@ describe('audit #115: lifetime and rolling counters are not daily metrics', () =
     await h.sync(pinterest);
     expect(sumField(await h.series(), 'impressions')).toBe(0);
     expect(sumField(await h.series(), 'reach')).toBe(0);
-    expect(await h.kpi('impressions')).toBe(0);
-    expect(await h.kpi('reach')).toBe(0);
+    expect(await h.kpi('impressions')).toBe('—');
+    expect(await h.kpi('reach')).toBe('—');
     const total = (await h.snapshot())?.totals.monthly_views;
     expect(total).toMatchObject({ value: 3000, kind: 'rolling', unit: 'views' });
     expect(total?.intervalStart).toBeTruthy();
@@ -196,8 +196,8 @@ describe('audit #115: lifetime and rolling counters are not daily metrics', () =
     };
     await h.repo.saveUser(userRow);
     await h.sync(youtube(1_000_000));
-    expect(await h.kpi('impressions')).toBe(0);
-    expect(await h.kpi('reach')).toBe(0);
+    expect(await h.kpi('impressions')).toBe('—');
+    expect(await h.kpi('reach')).toBe('—');
     const rows = await h.series();
     expect(rows.find((r) => r.date === '2026-11-30')?.invalid).toEqual(expect.arrayContaining(['impressions', 'reach', 'interactions']));
     // The stored legacy numbers are kept for audit, only flagged.

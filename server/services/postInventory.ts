@@ -1,5 +1,5 @@
 import type { BeeloftDatabase, Brand, EvolutionPostRow, NetworkKey, PostDeliveryResult, PostInventoryState } from '../types.js';
-import { connectedAccountKey } from './metricAccounts.js';
+import { connectedAccountKey, UNATTRIBUTED_ACCOUNT } from './metricAccounts.js';
 import { getNetworkSnapshot } from './metricSnapshots.js';
 import { buildUnmeasuredPostRow } from './postMetrics.js';
 import { brandDayOfTimestamp, localDateOf } from './reportingDay.js';
@@ -627,12 +627,18 @@ export function describePostInventoryCoverage(
   brand: Brand,
   networks: NetworkKey[],
   dateFrom: string,
-  extraPosts?: EvolutionPostRow[]
+  extraPosts?: EvolutionPostRow[],
+  accountId?: string
 ): PostInventoryCoverage[] {
   const out: PostInventoryCoverage[] = [];
   for (const network of networks) {
     if (!POST_INVENTORY_NETWORKS.includes(network)) continue;
     if (!brand.connections[network]?.connected) continue;
+    // Sync cursors describe only the live account, never an earlier account's inventory.
+    if (accountId && accountId !== connectedAccountKey(brand, network)) {
+      out.push({ network, status: 'unknown', coveredFrom: null });
+      continue;
+    }
     const state = getPostInventoryState(workspace, brand.blogId, network);
     if (!state || (!state.complete && state.coveredFrom === null)) {
       out.push({ network, status: 'unknown', coveredFrom: null });
@@ -707,7 +713,9 @@ export function selectPostsPublishedInWindow(
     if (row.blogId !== brand.blogId) continue;
     if (network && row.network !== network) continue;
     const expectedAccount = network ? singleAccountId : connectedAccountKey(brand, row.network);
-    if (!sameAccount(row.accountId, expectedAccount)) continue;
+    if (accountId && network) {
+      if ((row.accountId ?? connectedAccountKey(brand, network) ?? UNATTRIBUTED_ACCOUNT) !== accountId) continue;
+    } else if (!sameAccount(row.accountId, expectedAccount)) continue;
     const day = postLocalDate(row, brand.timezone);
     if (day < dateFrom || day > dateTo) continue;
     out.push({ ...row, publishedAt: day });

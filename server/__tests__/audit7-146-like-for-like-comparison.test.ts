@@ -29,7 +29,7 @@ describe('Analytics audit #33 (#146): an incomplete previous period never inflat
         '+0.0% vs previous 7 days, like for like on the 1 of 7 days measured in both periods (100 vs 100); the rest is not comparable'
       );
       expect(data.comparison).toMatchObject({
-        metric: 'impressions',
+        metric: 'views',
         basis: 'subset',
         changePct: 0,
         currentValue: 100,

@@ -68,6 +68,7 @@ export interface UserStatus {
 }
 
 export interface DailyMetricPoint {
+  deliveries?: Record<'impressions' | 'views' | 'pageviews', number | null>;
   date: string;
   /** Null on a day of the interval without any stored observation (unknown, not zero). */
   impressions: number | null;
@@ -273,6 +274,12 @@ export interface EvolutionAutoHashtagRow {
 }
 
 export interface EvolutionCompareMetric {
+  /** Full observed sums, separately from the matched values used for deltaPct. */
+  observedCurrent?: number | null;
+  observedPrevious?: number | null;
+  comparedAccountDays?: number;
+  expectedAccountDays?: number;
+  unit?: 'impressions' | 'views' | 'pageviews';
   current: number | null;
   previous: number | null;
   deltaPct: number | null;
@@ -368,6 +375,8 @@ export interface EvolutionDeepDiveData {
 }
 
 export interface EvolutionSummaryResponse {
+  deliveryUnit?: 'impressions' | 'views' | 'pageviews';
+  deliveryTotals?: Record<'impressions' | 'views' | 'pageviews', number | null>;
   connected: boolean;
   network: string;
   networkLabel?: string;
@@ -386,7 +395,9 @@ export interface EvolutionSummaryResponse {
    * periods are compared. `subset` = the periods are not equally covered; `unavailable` = nothing comparable.
    */
   comparison?: {
-    metric: 'impressions';
+    metric: 'impressions' | 'views' | 'pageviews';
+    comparedAccountDays: number;
+    expectedAccountDays: number;
     basis: 'full' | 'subset' | 'unavailable';
     changePct: number | null;
     currentValue: number;
@@ -449,7 +460,7 @@ export interface EvolutionSummaryResponse {
    */
   webCollection?: { rejectedRequests: number; days: number } | null;
   /** Ad-network delivery, reported next to (never inside) the platform totals of the brand summary. */
-  paidTotals?: { networks: string[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
+  paidTotals?: { networks: string[]; impressions: number | null; reach: number | null; interactions: number | null; clicks: number | null } | null;
   /** UMKM Command Center: calendar-month goal pace, data-backed weekly action brief, and next best slot. */
   commandCenter?: BrandCommandCenter | null;
   /** Cross-Channel Mirror Comparison and Content Pillar Intelligence for the selected window. */
@@ -660,8 +671,10 @@ export interface ReportArchiveItem {
   createdAt: string;
   status: 'READY' | 'GENERATING';
   summaryMetrics: {
-    impressions: number;
-    reach: number;
+    deliveryUnit?: 'impressions' | 'views' | 'pageviews';
+    deliveryTotals?: Record<'impressions' | 'views' | 'pageviews', number | null>;
+    impressions: number | null;
+    reach: number | null;
     followersDelta: number | null;
     postsPublished: number;
   };
