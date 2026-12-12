@@ -5135,6 +5135,21 @@ export class D1PlatformRepository implements PlatformRepository {
       .run();
   }
 
+  async reserveMediaBytes(id: string, userId: number, size: number, expires: number): Promise<boolean> {
+    await this.ensureReady();
+    await this.db.prepare(`CREATE TABLE IF NOT EXISTS media_holds (
+      id TEXT PRIMARY KEY, user_id INTEGER, bytes INTEGER, expires INTEGER)`).run();
+    const result = await this.db.batch([
+      this.db.prepare('DELETE FROM media_holds WHERE expires <= ?').bind(Date.now()),
+      this.db.prepare(`INSERT INTO media_holds SELECT ?, ?, ?, ?
+        WHERE (SELECT COALESCE(SUM(size_bytes),0) FROM media_assets WHERE user_id = ?)
+          + (SELECT COALESCE(SUM(bytes),0) FROM media_holds h WHERE user_id = ?
+             AND NOT EXISTS (SELECT 1 FROM media_assets a WHERE a.id = h.id)) + ? <= ?
+        RETURNING id`).bind(id, userId, size, expires, userId, userId, size, 5 * 1024 ** 3)
+    ]);
+    return Boolean((result[1] as { results?: unknown[] }).results?.length);
+  }
+
   async saveMediaAsset(row: MediaAssetRow): Promise<void> {
     await this.ensureReady();
     await this.db

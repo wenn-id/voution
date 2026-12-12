@@ -82,6 +82,7 @@ export interface PlatformSnapshot {
   postInventory?: Record<string, EvolutionPostRow>;
   oauthStates: OAuthStateRow[];
   oauthCredentials: OAuthCredentialRow[];
+  mediaHolds?: Array<{ id: string; userId: number; size: number; expires: number }>;
   mediaAssets: MediaAssetRow[];
   paymentOrders: PaymentOrderRow[];
   couponRedemptions?: Array<{ orderId: string; couponCode: string; userId: number; createdAt: string }>;
@@ -1732,6 +1733,20 @@ export class MemoryPlatformRepository implements PlatformRepository {
       (m) => !(m.ownerUserId === ownerUserId && m.userId === userId)
     );
     await this.flush();
+  }
+
+  async reserveMediaBytes(id: string, userId: number, size: number, expires: number): Promise<boolean> {
+    await this.ensureReady();
+    return this.withPersistLock(async () => {
+      const assets = this.data.mediaAssets;
+      const holds = (this.data.mediaHolds ?? []).filter(h => h.expires > Date.now() && !assets.some(a => a.id === h.id));
+      const total = assets.reduce((n, a) => n + (a.userId === userId ? a.sizeBytes : 0), 0)
+        + holds.reduce((n, h) => n + (h.userId === userId ? h.size : 0), 0);
+      if (total + size > 5 * 1024 ** 3) return false;
+      this.data.mediaHolds = [...holds, { id, userId, size, expires }];
+      await this.flushUnlocked();
+      return true;
+    });
   }
 
   async saveMediaAsset(row: MediaAssetRow): Promise<void> {

@@ -231,7 +231,8 @@ describe('Oracle VPS Self-Hosted Voution Media Server (End-to-End HTTP + Worker 
     expect(unauth.status).toBe(401);
 
     // 3. Init multipart via Worker
-    const part1 = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+    const part1 = new Uint8Array(8 * 1024 * 1024);
+    part1.set([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
     const part2 = new Uint8Array([0x56, 0x4f, 0x55, 0x54, 0x49, 0x4f, 0x32, 0x36]); // VOUTION26
     const init = await app.inject({
       method: 'POST',
@@ -265,6 +266,10 @@ describe('Oracle VPS Self-Hosted Voution Media Server (End-to-End HTTP + Worker 
     });
     expect(badMagic.status).toBe(400);
 
+    const overflow = await fetch(mediaSrv.baseUrl + '/multipart/' + uploadId + '/part/3', {
+      method: 'PUT', headers: { 'X-Upload-Token': uploadToken }, body: part2
+    });
+    expect(overflow.status).toBe(400);
     // Upload Part 1 DIRECTLY to VPS (with browser Origin CORS verification)
     const directP1 = await fetch(`${mediaSrv.baseUrl}/multipart/${uploadId}/part/1`, {
       method: 'PUT',
@@ -336,15 +341,15 @@ describe('Oracle VPS Self-Hosted Voution Media Server (End-to-End HTTP + Worker 
     expect(done.statusCode).toBe(200);
     expect(done.json().data.storage).toBe('vps');
     expect(done.json().data.url).toBe(`${mediaSrv.baseUrl}/m/${mediaId}.mp4`);
-    expect(done.json().data.sizeBytes).toBe(20);
+    expect(done.json().data.sizeBytes).toBe(8388616);
 
     // Public Range 206 streaming + ETag 304 + 416 + path traversal 404
     const rng = await fetch(`${mediaSrv.baseUrl}/m/${mediaId}.mp4`, {
-      headers: { Range: 'bytes=12-19' }
+      headers: { Range: 'bytes=8388608-8388615' }
     });
     expect(rng.status).toBe(206);
     expect(rng.headers.get('cache-control')).toBe('public, no-cache');
-    expect(rng.headers.get('content-range')).toBe('bytes 12-19/20');
+    expect(rng.headers.get('content-range')).toBe('bytes 8388608-8388615/8388616');
     expect(rng.headers.get('accept-ranges')).toBe('bytes');
     expect(await rng.text()).toBe('VOUTIO26');
 
@@ -355,7 +360,7 @@ describe('Oracle VPS Self-Hosted Voution Media Server (End-to-End HTTP + Worker 
     expect(notMod.status).toBe(304);
 
     const oob = await fetch(`${mediaSrv.baseUrl}/m/${mediaId}.mp4`, {
-      headers: { Range: 'bytes=999-1200' }
+      headers: { Range: 'bytes=9000000-9000010' }
     });
     expect(oob.status).toBe(416);
 

@@ -1,3 +1,4 @@
+import { validWorkspaceBody, requestLimit } from './security/requestBounds.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -158,7 +159,7 @@ export async function buildApp(
 
   const app = Fastify({
     logger: false,
-    bodyLimit: 17 * 1024 * 1024
+    bodyLimit: 1024 * 1024
   });
 
   await app.register(cors, (): FastifyCorsOptionsDelegateCallback => (req, cb) => {
@@ -287,7 +288,7 @@ export async function buildApp(
     path: string,
     handler: RouteHandler
   ) => {
-    app[method](path, async (fReq, fReply) => {
+    app[method](path, { bodyLimit: requestLimit(path) }, async (fReq, fReply) => {
       const headersObj: Record<string, string | undefined> = {};
       for (const [k, v] of Object.entries(fReq.headers)) {
         headersObj[k.toLowerCase()] = Array.isArray(v) ? v[0] : v;
@@ -359,6 +360,9 @@ export async function buildApp(
         return fReply.code(403).send(csrfDenied);
       }
 
+      if (!validWorkspaceBody(path, routeReq.body)) {
+        return fReply.code(400).send({ error: 'Invalid field type, value or collection size.' });
+      }
       const res = await handler(routeReq, replyAdapter);
 
       if (isRedirectHttpPayload(res)) {

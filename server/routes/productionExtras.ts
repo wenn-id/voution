@@ -680,6 +680,7 @@ export function registerProductionExtraRoutes(
       return { error: access.error };
     }
     const initialized = await initMultipartMediaUpload({
+      repo,
       env: req.env,
       userId: access.owner.userId,
       blogId: access.brand.blogId,

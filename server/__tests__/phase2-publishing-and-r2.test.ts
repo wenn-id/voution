@@ -243,7 +243,8 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
     });
     const otherCookie = extractCookie(otherReg.headers['set-cookie']);
 
-    const part1 = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+    const part1 = new Uint8Array(8 * 1024 * 1024);
+    part1.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
     const part2 = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]);
 
     const initRes = await ctx.app.inject({
@@ -312,6 +313,17 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
     });
     expect(up2.statusCode).toBe(200);
 
+    const missing = await ctx.app.inject({
+      method: 'POST',
+      url: `/api/v2/media/multipart/${uploadId}/complete`,
+      headers: { cookie: ctx.cookie, 'x-upload-token': uploadToken },
+      payload: {
+        parts: [
+          { partNumber: 2, etag: up2.json().data.etag },
+        ]
+      }
+    });
+    expect(missing.statusCode).toBe(400);
     const done = await ctx.app.inject({
       method: 'POST',
       url: `/api/v2/media/multipart/${uploadId}/complete`,
@@ -335,14 +347,14 @@ describe('Phase 2: 11-Platform Publishing Parity, R2 Multipart, CSV Bulk Import 
     });
     expect(rangeRes.statusCode).toBe(206);
     expect(rangeRes.headers['accept-ranges']).toBe('bytes');
-    expect(rangeRes.headers['content-range']).toBe('bytes 4-11/20');
+    expect(rangeRes.headers['content-range']).toBe('bytes 4-11/8388616');
     expect(rangeRes.rawPayload.toString('ascii')).toBe('ftypisom');
 
     // Out-of-bounds range -> 416
     const badRange = await ctx.app.inject({
       method: 'GET',
       url: `/api/v2/media/${mediaId}`,
-      headers: { range: 'bytes=500-600' }
+      headers: { range: 'bytes=9000000-9000010' }
     });
     expect(badRange.statusCode).toBe(416);
 

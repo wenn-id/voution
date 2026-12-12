@@ -1,3 +1,4 @@
+import { readBoundedBody } from '../security/publicHttps.js';
 import { hmacSha256Hex, randomToken, timingSafeEqualStr } from '../security/crypto.js';
 import type { EdgeEnv, MediaAssetRow, PlatformRepository, R2UploadedPartLike } from '../types.js';
 
@@ -592,6 +593,7 @@ export async function verifyMultipartUploadToken(
 }
 
 export async function initMultipartMediaUpload(params: {
+  repo: PlatformRepository;
   env?: EdgeEnv;
   userId: number;
   blogId: number;
@@ -637,7 +639,7 @@ export async function initMultipartMediaUpload(params: {
   }
 
   const totalBytes = Number(params.totalBytes);
-  if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+  if (!Number.isSafeInteger(totalBytes) || totalBytes <= 0) {
     return { status: 400, code: 'INVALID_SIZE', error: 'totalBytes must be a positive integer.' };
   }
   if (totalBytes > MAX_MULTIPART_FILE_BYTES) {
@@ -652,6 +654,9 @@ export async function initMultipartMediaUpload(params: {
   const safeName = (params.filename || 'upload').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
   const ext = MIME_EXTENSIONS[mime] || 'bin';
   const exp = Date.now() + MULTIPART_TOKEN_TTL_MS;
+  if (!await params.repo.reserveMediaBytes(id, params.userId, totalBytes, exp)) {
+    return { status: 413, code: 'MEDIA_QUOTA', error: 'Account media quota exceeded (5 GiB including active uploads).' };
+  }
 
   if (vps) {
     const uploadId = randomToken('vmp', 12);
@@ -787,6 +792,10 @@ export async function uploadMultipartMediaPart(params: {
   if (params.bytes.byteLength > MAX_MULTIPART_PART_BYTES) {
     return { status: 413, error: 'Single multipart chunk exceeds 16 MB limit.' };
   }
+  const remaining = params.claims.totalBytes - (params.partNumber - 1) * RECOMMENDED_MULTIPART_CHUNK_BYTES;
+  if (params.bytes.byteLength !== Math.min(remaining, RECOMMENDED_MULTIPART_CHUNK_BYTES)) {
+    return { status: 400, error: 'Part size does not match signed upload size.' };
+  }
   if (params.partNumber === 1 && !matchesMediaMagicBytes(params.claims.mimeType, params.bytes)) {
     return {
       status: 400,
@@ -877,6 +886,10 @@ export async function completeMultipartMediaUpload(params: {
     normalized.push({ partNumber: num, etag });
   }
   normalized.sort((a, b) => a.partNumber - b.partNumber);
+  if (normalized.length !== Math.ceil(params.claims.totalBytes / RECOMMENDED_MULTIPART_CHUNK_BYTES) ||
+      normalized.some((part, index) => part.partNumber !== index + 1)) {
+    return { status: 400, error: 'All consecutive parts starting with part 1 are required.' };
+  }
 
   if (params.claims.backend === 'vps') {
     const vps = resolveVpsMediaConfig(params.env);
@@ -897,6 +910,7 @@ export async function completeMultipartMediaUpload(params: {
             userId: params.claims.userId,
             filename: params.claims.filename,
             mimeType: params.claims.mimeType,
+            totalBytes: params.claims.totalBytes,
             parts: normalized
           })
         },
@@ -958,6 +972,12 @@ export async function completeMultipartMediaUpload(params: {
   }
   const mp = bucket.resumeMultipartUpload(params.claims.r2Key, params.claims.uploadId);
   await mp.complete(normalized);
+  const probe = await bucket.get(params.claims.r2Key, { range: { offset: 0, length: Math.min(32, params.claims.totalBytes) } });
+  const head = probe?.body ? await readBoundedBody(new Response(probe.body), 32).catch(() => null) : null;
+  if (!head || probe?.size !== params.claims.totalBytes || !matchesMediaMagicBytes(params.claims.mimeType, head)) {
+    await bucket.delete(params.claims.r2Key);
+    return { status: 400, error: 'Completed media size or signature mismatch.' };
+  }
 
   await params.repo.saveMediaAsset({
     id: params.claims.id,

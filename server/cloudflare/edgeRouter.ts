@@ -1,3 +1,4 @@
+import { validWorkspaceBody, requestLimit } from '../security/requestBounds.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
 import {
   DEFAULT_CONTENT_SECURITY_POLICY,
@@ -251,11 +252,7 @@ export async function handleEdgeApiRequest(
     url.pathname.includes('/part/');
 
   if (request.method !== 'GET' && request.method !== 'HEAD') {
-    const maxBytes = isMultipartChunkRoute
-      ? 16 * 1024 * 1024
-      : url.pathname === '/api/v2/media/upload'
-        ? 15 * 1024 * 1024
-        : 1 * 1024 * 1024;
+    const maxBytes = requestLimit(url.pathname);
     const declaredLen = Number(request.headers.get('content-length') || '0');
     if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
       const tooLargeHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
@@ -359,11 +356,7 @@ export async function handleEdgeApiRequest(
   let rawBytes: Uint8Array | undefined = undefined;
   let parsedBody: unknown = undefined;
   if (request.method !== 'GET' && request.method !== 'HEAD') {
-    const maxBytes = isMultipartChunkRoute
-      ? 16 * 1024 * 1024
-      : url.pathname === '/api/v2/media/upload'
-        ? 15 * 1024 * 1024
-        : 1 * 1024 * 1024;
+    const maxBytes = requestLimit(url.pathname);
     const declaredLen = Number(request.headers.get('content-length') || '0');
     if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
       const tooLargeHeaders = new Headers({ 'Content-Type': 'application/json; charset=utf-8' });
@@ -515,6 +508,12 @@ export async function handleEdgeApiRequest(
       applyCorsHeaders(csrfHeaders);
       applySecurityHeaders(csrfHeaders, isHttps);
       return new Response(JSON.stringify(csrfDenied), { status: 403, headers: csrfHeaders });
+    }
+    if (!validWorkspaceBody(matchedPath, parsedBody)) {
+      const headers = new Headers({ 'Content-Type': 'application/json' });
+      applyCorsHeaders(headers);
+      applySecurityHeaders(headers, isHttps);
+      return new Response(JSON.stringify({ error: 'Invalid field type, value or collection size.' }), { status: 400, headers });
     }
     const result = await hit.handler(routeReq, reply);
 

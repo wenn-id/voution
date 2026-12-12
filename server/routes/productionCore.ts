@@ -4007,7 +4007,7 @@ export function registerProductionCoreRoutes(
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { status?: 'UNREAD' | 'PENDING' | 'RESOLVED' };
-    if (!body.status) {
+    if (!body.status || !['UNREAD', 'PENDING', 'RESOLVED'].includes(body.status)) {
       reply.code(400);
       return { error: 'Thread status is required.' };
     }

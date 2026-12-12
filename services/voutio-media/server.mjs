@@ -184,6 +184,7 @@ export function verifyUploadToken(token, expectedUploadId, secret) {
       !parsed ||
       typeof parsed.id !== 'string' ||
       !MEDIA_ID_RE.test(parsed.id) ||
+      !Number.isSafeInteger(parsed.totalBytes) || parsed.totalBytes <= 0 || parsed.totalBytes > 1024 ** 3 ||
       parsed.uploadId !== expectedUploadId ||
       !UPLOAD_ID_RE.test(parsed.uploadId) ||
       typeof parsed.mimeType !== 'string' ||
@@ -866,6 +867,14 @@ export function createVoutioMediaServer(options) {
         count += 1;
       }
     }
+    for (const entry of await fsp.readdir(tmpDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const directory = path.join(tmpDir, entry.name);
+      for (const part of await fsp.readdir(directory).catch(() => [])) {
+        const stat = await fsp.stat(path.join(directory, part)).catch(() => null);
+        if (stat?.isFile()) used += stat.size;
+      }
+    }
     cachedUsedBytes = used;
     cachedObjectCount = count;
     lastUsageScan = now;
@@ -880,8 +889,11 @@ export function createVoutioMediaServer(options) {
     return null;
   }
 
+  const writingParts = new Set();
+  let reservedBytes = 0;
   async function hasStorageCapacity(incomingBytes) {
     const { usedBytes } = await scanUsage();
+    incomingBytes += reservedBytes;
     if (usedBytes + incomingBytes > maxStorageBytes) {
       return {
         ok: false,
@@ -1148,52 +1160,66 @@ export function createVoutioMediaServer(options) {
           sendJson(res, 400, { error: `partNumber must be between 1 and ${DEFAULT_MAX_PARTS}.` }, origin);
           return;
         }
-        const declaredLen = Number(req.headers['content-length'] || '0');
-        if (Number.isFinite(declaredLen) && declaredLen > maxPartBytes) {
-          sendJson(res, 413, { error: 'Chunk exceeds 16 MB limit.' }, origin);
+        const chunk = 8 * 1024 * 1024;
+        const expected = Math.min(chunk, claims.totalBytes - (partNumber - 1) * chunk);
+        const key = uploadId + ':' + partNumber;
+        if (expected <= 0 || expected > maxPartBytes || writingParts.has(key) ||
+            (req.headers['content-length'] && Number(req.headers['content-length']) !== expected)) {
+          sendJson(res, 400, { error: 'Unexpected part or length.' }, origin);
           return;
         }
-        const cap = await hasStorageCapacity(declaredLen > 0 ? declaredLen : maxPartBytes);
-        if (!cap.ok) {
-          sendJson(res, 507, { error: cap.error }, origin);
-          return;
-        }
+        writingParts.add(key);
+        reservedBytes += expected;
+        try {
+          const cap = await hasStorageCapacity(0);
+          if (!cap.ok) {
+            sendJson(res, 507, { error: cap.error }, origin);
+            return;
+          }
 
-        const upDir = path.join(tmpDir, uploadId);
-        await fsp.mkdir(upDir, { recursive: true });
-        const partFile = path.join(upDir, `part-${String(partNumber).padStart(5, '0')}.bin`);
-        const partTmp = `${partFile}.tmp-${Date.now()}`;
-        const written = await readStreamToFile(req, partTmp, maxPartBytes);
-        if (written.exceeded) {
-          sendJson(res, 413, { error: 'Chunk exceeds 16 MB limit.' }, origin);
-          return;
-        }
-        if (written.totalBytes === 0) {
-          await fsp.rm(partTmp, { force: true }).catch(() => {});
-          sendJson(res, 400, { error: 'Uploaded chunk is empty.' }, origin);
-          return;
-        }
-        if (partNumber === 1 && !matchesMagicBytes(claims.mimeType.toLowerCase(), written.head)) {
-          await fsp.rm(partTmp, { force: true }).catch(() => {});
+          const upDir = path.join(tmpDir, uploadId);
+          if (!await fsp.stat(upDir).catch(() => null)) {
+            sendJson(res, 400, { error: 'Upload expired or already completed.' }, origin);
+            return;
+          }
+          const partFile = path.join(upDir, `part-${String(partNumber).padStart(5, '0')}.bin`);
+          const partTmp = `${partFile}.tmp-${Date.now()}`;
+          const written = await readStreamToFile(req, partTmp, expected);
+          if (written.exceeded) {
+            sendJson(res, 413, { error: 'Chunk exceeds signed length.' }, origin);
+            return;
+          }
+          if (written.totalBytes !== expected) {
+            await fsp.rm(partTmp, { force: true }).catch(() => {});
+            sendJson(res, 400, { error: 'Chunk length mismatch.' }, origin);
+            return;
+          }
+          if (partNumber === 1 && !matchesMagicBytes(claims.mimeType.toLowerCase(), written.head)) {
+            await fsp.rm(partTmp, { force: true }).catch(() => {});
+            sendJson(
+              res,
+              400,
+              { error: `Uploaded file binary signature does not match "${claims.mimeType}".` },
+              origin
+            );
+            return;
+          }
+          await fsp.rename(partTmp, partFile);
+          cachedUsedBytes += expected;
+          const nowTime = new Date();
+          await fsp.utimes(upDir, nowTime, nowTime).catch(() => {});
+          const etag = `"${written.sha256.slice(0, 32)}"`;
           sendJson(
             res,
-            400,
-            { error: `Uploaded file binary signature does not match "${claims.mimeType}".` },
+            200,
+            { data: { partNumber, etag, sizeBytes: written.totalBytes } },
             origin
           );
           return;
+        } finally {
+          reservedBytes -= expected;
+          writingParts.delete(key);
         }
-        await fsp.rename(partTmp, partFile);
-        const nowTime = new Date();
-        await fsp.utimes(upDir, nowTime, nowTime).catch(() => {});
-        const etag = `"${written.sha256.slice(0, 32)}"`;
-        sendJson(
-          res,
-          200,
-          { data: { partNumber, etag, sizeBytes: written.totalBytes } },
-          origin
-        );
-        return;
       }
 
       // Abort multipart upload (HMAC token OR internal secret)
@@ -1439,6 +1465,10 @@ export function createVoutioMediaServer(options) {
           }
           expectedTotal += pst.size;
         }
+        if (expectedTotal !== body.totalBytes || sorted.some((part, i) => part.partNumber !== i + 1)) {
+          sendJson(res, 400, { error: 'Incomplete upload or size mismatch.' }, origin);
+          return;
+        }
         if (expectedTotal <= 0 || expectedTotal > maxFileBytes) {
           sendJson(res, 413, { error: 'Combined multipart size exceeds 1 GB limit.' }, origin);
           return;
@@ -1509,7 +1539,7 @@ export function createVoutioMediaServer(options) {
         }
 
         const headBuf = Buffer.concat(headChunks);
-        if (!matchesMagicBytes(mime, headBuf)) {
+        if (writtenTotal !== body.totalBytes || !matchesMagicBytes(mime, headBuf)) {
           await fsp.rm(outTmp, { force: true }).catch(() => {});
           sendJson(res, 400, { error: `Assembled file binary signature does not match "${mime}".` }, origin);
           return;
