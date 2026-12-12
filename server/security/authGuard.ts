@@ -886,6 +886,17 @@ export async function resolveAuthContext(
   repo: PlatformRepository,
   options?: AuthResolveOptions
 ): Promise<AuthContext | null> {
+  // Authentication alone never needs large collections. Select only the
+  // collections consumed by each route family before loading a workspace.
+  if (!options?.chunks) {
+    const path = (req.url || '').split('?')[0];
+    const chunks: UserHydrationOptions['chunks'] =
+      path.startsWith('/mcp') || path.includes('/delete-profile') ? 'all' :
+      path.includes('/inbox/threads') ? ['inboxThreads', 'threadMessages'] :
+      /\/(planner|tasks|evolution|reports|hashtags|reporting|autolists|restore-brand)(\/|$)/.test(path)
+        ? ['plannerPosts', 'deletedPosts'] : 'none';
+    options = { ...options, chunks };
+  }
   // 1. Check session cookie
   const rawCookie = getCookieValue(req, SESSION_COOKIE_NAME);
   if (rawCookie) {

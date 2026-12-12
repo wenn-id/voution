@@ -2239,7 +2239,7 @@ export interface PlatformRepository {
     nowIso: string,
     options?: { onlyUserId?: number; staleSeconds?: number; limit?: number }
   ): Promise<ScheduledPostIndexRow[]>;
-  claimScheduledPost(postId: string, staleSeconds?: number): Promise<string | null>;
+  claimScheduledPost(postId: string, staleSeconds?: number, ownerId?: number): Promise<string | null>;
   renewPublishClaim(postId: string, claimToken: string): Promise<boolean>;
   claimManualPostPublish(params: {
     postId: string;

@@ -1487,7 +1487,7 @@ export async function handleMcpJsonRpc(params: {
             }
           }
           const post: PlannerPost = {
-            id: randomToken('post', 4),
+            id: randomToken('post', 16),
             blogId: access.brand.blogId,
             text,
             scheduledAt: resolvedSchedule.utcIso,
@@ -1844,7 +1844,7 @@ export async function handleMcpJsonRpc(params: {
             }
             const cleanInlineOverrides = sanitizeNetworkOverrides(args.networkOverrides);
             targetPost = {
-              id: randomToken('post', 4),
+              id: randomToken('post', 16),
               blogId: access.brand.blogId,
               text,
               scheduledAt: preparedScheduleIso,
