@@ -646,18 +646,20 @@ export async function runScheduledJobs(
       : { attempted: 0, delivered: 0, failed: 0, cancelled: 0, ambiguous: 0 };
   estStmts += 3 + flowSummary.attempted * 10;
 
-  // 3.5. Background channel metrics + 24h Stories auto-sync (at most 1 stale channel per cron tick)
+  // 3.5. Background channel metrics + 24h Stories auto-sync
   let syncedChannelsCount = 0;
   const shouldAutoSync = options.autoSyncStaleChannels ?? (isGlobalCron && Boolean(env));
   if (shouldAutoSync && estStmts + 16 <= stmtBudget) {
     const staleCutoffIso = new Date(nowMs - AUTO_SYNC_INTERVAL_MS).toISOString();
     const staleCreds = await repo.listStaleOAuthCredentials(staleCutoffIso, {
       onlyUserId: options.onlyUserId,
-      limit: 1
+      limit: 4
     });
     estStmts += 1;
-    const candidate = staleCreds[0];
-    if (candidate) {
+    // Finish in-flight work, but never start another sync past the tick budget.
+    const syncDeadline = nowMs + (isVpsCron ? 40_000 : 15_000);
+    for (const candidate of staleCreds) {
+      if (Date.now() >= syncDeadline || estStmts + 15 > stmtBudget) break;
       // Advance updated_at first so a broken/revoked credential rotates to the back of the queue
       // instead of starving every other channel on subsequent cron ticks.
       await repo.touchOAuthCredentialSync(candidate.blogId, candidate.network, nowIso);

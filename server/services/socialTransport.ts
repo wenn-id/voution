@@ -633,7 +633,7 @@ export function listOAuthProviderStatuses(
       envHint: 'TIKTOK_CLIENT_KEY + TIKTOK_CLIENT_SECRET',
       callbackUrl: cb('tiktok'),
       directAuthLabel: 'TikTok Open API Access Token',
-      directAuthPlaceholder: 'act.... (user.info.stats + video.list)',
+      directAuthPlaceholder: 'act.... (user.info.stats + video.list + video.publish + video.upload)',
       directAuthHelp: 'Pulls real followers, total likes, and recent TikTok video views & engagement.'
     },
     {

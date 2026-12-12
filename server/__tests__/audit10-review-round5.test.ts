@@ -1,3 +1,5 @@
+import * as socialSync from '../services/socialSync.js';
+import { WorkspaceConflictError } from '../types.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -435,6 +437,47 @@ describe('PR #241 CodeRabbit round-5 review follow-ups', { timeout: 30000 }, () 
     expect(cmpAfterHeal.activeBudgetOps).toEqual(['adop_budget_inflight']);
     expect(cmpAfterHeal.budgetOverlapDetected).toBe(true);
 
+    await app.close();
+  });
+
+  it('requires both TikTok publish grants and runs provider sync once across a save conflict (#227, #230)', async () => {
+    const { db } = createSqliteD1Adapter();
+    const repo = new D1PlatformRepository(db);
+    const app = await buildApp(repo, {
+      APP_ENCRYPTION_KEY: ENC_KEY, PUBLIC_APP_URL: ORIGIN,
+      TIKTOK_CLIENT_KEY: 'client', TIKTOK_CLIENT_SECRET: 'secret'
+    });
+    const owner = await registerVerifiedUser(app, 'sync-tiktok@voution.test');
+    let scope = 'video.list,video.upload';
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) =>
+      Response.json(urlOf(input).includes('/oauth/token/')
+        ? { access_token: 'token', open_id: 'account', scope }
+        : { data: { user: { display_name: 'Customer', follower_count: 12 } } })
+    );
+    const connect = async () => {
+      const auth = await app.inject({
+        method: 'GET', url: `/api/v2/oauth/tiktok/authorize?blogId=${owner.blogId}&mode=popup`,
+        headers: { cookie: owner.cookie }
+      });
+      expect(auth.statusCode).toBe(200);
+      const query = new URL(auth.json().data.authorizeUrl).searchParams;
+      expect(query.get('scope')?.split(',')).toEqual(expect.arrayContaining(['video.publish', 'video.upload']));
+      return app.inject({
+        method: 'GET', url: '/api/v2/oauth/tiktok/callback?code=fixture&state=' + encodeURIComponent(query.get('state')!),
+        headers: { cookie: owner.cookie + '; ' + extractCookie(auth.headers['set-cookie']) }
+      });
+    };
+    expect((await connect()).body).toContain('video.publish');
+    expect(await repo.getOAuthCredential(owner.blogId, 'tiktok')).toBeNull();
+    scope += ',video.publish';
+    const sync = vi.spyOn(socialSync, 'syncSingleChannel').mockImplementation(async ({ brand }) => {
+      brand.connections.tiktok.accountHandle = '@synced';
+      vi.spyOn(repo, 'saveUser').mockRejectedValueOnce(new WorkspaceConflictError(owner.userId));
+      return null;
+    });
+    expect((await connect()).body).toContain('&quot;ok&quot;:true');
+    expect(sync).toHaveBeenCalledTimes(1);
+    expect((await repo.getUserById(owner.userId))!.workspace.brands[0].connections.tiktok.accountHandle).toBe('@synced');
     await app.close();
   });
 

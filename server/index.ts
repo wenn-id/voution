@@ -11,7 +11,7 @@ import type { PlatformRepository } from './types.js';
 const PORT = Number(process.env.PORT || 4000);
 const HOST = process.env.HOST || '127.0.0.1';
 const SQLITE_DB_PATH = (process.env.SQLITE_DB_PATH || '').trim();
-const CRON_INTERVAL_MS = Math.max(60_000, Number(process.env.CRON_INTERVAL_MS || 5 * 60 * 1000));
+const CRON_INTERVAL_MS = Math.max(60_000, Number(process.env.CRON_INTERVAL_MS || 60_000));
 const ENABLE_CRON = process.env.ENABLE_CRON !== 'false';
 const SERVE_SPA = process.env.SERVE_SPA !== 'false';
 
@@ -56,6 +56,7 @@ async function start() {
 
   if (ENABLE_CRON && SQLITE_DB_PATH) {
     const runTick = async () => {
+      const startedAt = Date.now();
       let delay = CRON_INTERVAL_MS;
       try {
         const summary = await runScheduledJobs(repo, env, { pruneExpired: true, runtime: 'vps' });
@@ -66,7 +67,7 @@ async function start() {
         console.error('[voution-api] cron error:', err);
       } finally {
         if (!shuttingDown) {
-          cronTimer = setTimeout(runTick, delay);
+          cronTimer = setTimeout(runTick, Math.max(1000, delay - (Date.now() - startedAt)));
           cronTimer.unref();
         }
       }

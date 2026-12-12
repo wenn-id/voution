@@ -2,7 +2,7 @@ import { fetchWithTimeout } from '../security/authGuard.js';
 import { resolveBrandAccess } from '../security/brandAccess.js';
 import { randomToken, sha256Base64Url } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
-import { syncSingleChannel } from './socialSync.js';
+import { mergeSyncedBrandState, syncSingleChannel } from './socialSync.js';
 import { importsMetric } from './metricCoverage.js';
 import { beginMetricAccount } from './metricAccounts.js';
 import { ensureBrandConnectionMap } from '../workspaceTemplate.js';
@@ -327,7 +327,7 @@ export async function buildOAuthAuthorizeUrl(params: {
     u.searchParams.set('client_key', tt.clientId);
     u.searchParams.set('redirect_uri', callbackUri);
     u.searchParams.set('state', state);
-    u.searchParams.set('scope', 'user.info.basic,user.info.stats,video.list');
+    u.searchParams.set('scope', 'user.info.basic,user.info.stats,video.list,video.publish,video.upload');
     u.searchParams.set('response_type', 'code');
     u.searchParams.set('disable_auto_auth', '1');
     authorizeUrl = u.toString();
@@ -737,8 +737,12 @@ export async function exchangeOAuthCallback(params: {
           redirect_uri: callbackUri
         })
       });
-      const tJson = (await tRes.json()) as { access_token?: string; refresh_token?: string; open_id?: string; expires_in?: number };
+      const tJson = (await tRes.json()) as { scope?: string; access_token?: string; refresh_token?: string; open_id?: string; expires_in?: number };
       if (!tRes.ok || !tJson.access_token) return { error: 'TikTok token exchange failed.', popup: isPopup };
+      const granted = new Set(String(tJson.scope ?? '').split(/[\s,]+/));
+      if (!granted.has('video.publish') || !granted.has('video.upload')) {
+        return { error: 'Reconnect TikTok and grant video.publish and video.upload permissions.', popup: isPopup };
+      }
       accessToken = tJson.access_token;
       refreshToken = tJson.refresh_token || null;
       expiresInSec = tJson.expires_in || 86400;
@@ -1094,34 +1098,33 @@ export async function exchangeOAuthCallback(params: {
     );
     if (!activation?.value) return;
 
+    // Provider requests and inventory writes must not repeat on workspace conflicts.
+    const scratch = structuredClone(activation.user.workspace);
+    const scratchBrand = scratch.brands.find((b) => b.blogId === stateRow.blogId && !b.deleted);
+    if (!scratchBrand) return;
+    if (importsMetric(params.network, 'followers', accountId)) {
+      recordInitialMetricSnapshot(scratch, scratchBrand, params.network, initialFollowers);
+    }
+    await syncSingleChannel({
+      repo: params.repo, env, workspace: scratch, brand: scratchBrand,
+      network: params.network, cred: savedCred
+    });
+
     await runAtomicUserMutation(params.repo, stateRow.userId, async (user) => {
       const brand = user.workspace.brands.find((b) => b.blogId === stateRow.blogId);
       const conn = brand?.connections?.[params.network];
       if (!brand || !conn || !conn.connected) {
         return { save: false, value: null };
       }
-      // Verify BOTH the dedicated connectAttemptId and accountId still match before recording
-      // metric account history or syncing so an overlapping newer connect is never overwritten.
+      // A reconnect or deletion during the network calls supersedes these metrics.
       if (
-        conn.connectAttemptId !== connectAttemptId ||
+        brand.deleted || conn.connectAttemptId !== connectAttemptId ||
         (conn.accountId || '').trim() !== (savedCred.accountId || '').trim()
       ) {
         return { save: false, value: null };
       }
-      // Metric account history was already switched atomically with the connection identity above.
-      // Only seed a connect-day follower row for channels that actually import followers; paid/local
-      // channels without followers must never seed a synthetic zero row before real daily rows arrive.
-      if (importsMetric(params.network, 'followers', accountId)) {
-        recordInitialMetricSnapshot(user.workspace, brand, params.network, initialFollowers);
-      }
-      await syncSingleChannel({
-        repo: params.repo,
-        env,
-        workspace: user.workspace,
-        brand,
-        network: params.network,
-        cred: savedCred
-      });
+      mergeSyncedBrandState(user.workspace, scratch, stateRow.blogId, [params.network],
+        activation.user.workspace.adCampaigns);
       return { save: true, value: true };
     });
   });

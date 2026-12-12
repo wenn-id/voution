@@ -1,3 +1,4 @@
+import * as socialSync from '../services/socialSync.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -28,6 +29,25 @@ async function markConnected(
 }
 
 describe('Audit #8 Must-Fix (#1-#6): cron auto-sync, subrequest cap, atomic /sync + rate limit, like-for-like compare, account isolation, tab preservation', () => {
+  it.each([false, true])('rotates multiple stale channels within the tick deadline (slow=%s, #232)', async (slow) => {
+    setToday(TODAY);
+    const h = await createSyncHarness('cron-batch@beeloft.id', 'instagram');
+    const cred = (await h.repo.getOAuthCredential(h.blogId, 'instagram'))!;
+    const old = new Date(Date.parse(TODAY) - 8 * 3600_000).toISOString();
+    await h.repo.saveOAuthCredential({ ...cred, network: 'facebook', updatedAt: old });
+    await h.repo.touchOAuthCredentialSync(h.blogId, 'instagram', old);
+    await markConnected(h, 'instagram');
+    await markConnected(h, 'facebook');
+    const sync = vi.spyOn(socialSync, 'syncBrandChannelMetrics').mockImplementation(async ({ onlyNetwork }) => {
+      if (slow) vi.setSystemTime(Date.parse(TODAY) + 45_000);
+      return { syncedNetworks: [onlyNetwork!], skippedNetworks: [], partialNetworks: [], details: {} };
+    });
+    const tick = await runScheduledJobs(h.repo, undefined, { onlyUserId: h.userId, autoSyncStaleChannels: true });
+    expect(tick.syncedChannelsCount).toBe(slow ? 1 : 2);
+    expect(new Set(sync.mock.calls.map(([args]) => args.onlyNetwork)).size).toBe(slow ? 1 : 2);
+    await h.app.close();
+  });
+
   it('#1: cron auto-syncs 1 stale connected channel (>6h old), archives 24h Stories to D1, and skips once fresh', async () => {
     setToday(TODAY);
     const h = await createSyncHarness('audit8-cron@beeloft.id', 'instagram');
