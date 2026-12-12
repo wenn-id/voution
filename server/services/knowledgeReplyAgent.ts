@@ -400,7 +400,7 @@ export async function draftKnowledgeBackedReply(
         console.warn('[ai-reply] Gemini reply draft returned HTTP', res.status);
       }
     } catch (err) {
-      console.warn('[ai-reply] Gemini reply draft failed:', err instanceof Error ? err.message : 'unknown error');
+      console.warn('[ai-reply] Gemini reply draft failed:', err instanceof Error ? err.name : 'unknown error');
     }
   }
 

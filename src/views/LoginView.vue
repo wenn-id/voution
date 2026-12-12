@@ -52,6 +52,11 @@
               required
             />
           </div>
+          <TurnstileWidget
+            ref="inviteTurnstileRef"
+            v-model="inviteTurnstileToken"
+            action="accept_invite"
+          />
           <p v-if="errorMsg" class="bm-auth-error" role="alert">{{ errorMsg }}</p>
           <BmButton type="submit" variant="primary" :loading="submitting">
             {{ inviteNeedsTwoFactor ? 'Verify 2FA & join workspace' : 'Activate & join workspace' }}
@@ -249,6 +254,8 @@ const loginTurnstileToken = ref('');
 const loginTurnstileRef = ref<{ reset: () => void; enabled: boolean } | null>(null);
 const forgotTurnstileToken = ref('');
 const forgotTurnstileRef = ref<{ reset: () => void; enabled: boolean } | null>(null);
+const inviteTurnstileToken = ref('');
+const inviteTurnstileRef = ref<{ reset: () => void; enabled: boolean } | null>(null);
 const errorMsg = ref('');
 const statusBanner = ref('');
 const submitting = ref(false);
@@ -419,8 +426,12 @@ async function submitResetPassword(): Promise<void> {
 }
 
 async function submitAcceptInvite(): Promise<void> {
-  submitting.value = true;
   errorMsg.value = '';
+  if (inviteTurnstileRef.value?.enabled && !inviteTurnstileToken.value) {
+    errorMsg.value = 'Please complete the human verification challenge before joining.';
+    return;
+  }
+  submitting.value = true;
   try {
     const token = String(route.query.token || '');
     const res = await apiRequest<{
@@ -432,11 +443,13 @@ async function submitAcceptInvite(): Promise<void> {
       body: JSON.stringify({
         token,
         password: newPassword.value,
-        totpCode: inviteNeedsTwoFactor.value ? inviteTotpCode.value : undefined
+        totpCode: inviteNeedsTwoFactor.value ? inviteTotpCode.value : undefined,
+        'cf-turnstile-response': inviteTurnstileToken.value || undefined
       })
     });
     if (res.requiresTwoFactor) {
       inviteNeedsTwoFactor.value = true;
+      inviteTurnstileRef.value?.reset();
       await nextTick();
       inviteTotpInput.value?.focus();
       return;
@@ -444,6 +457,7 @@ async function submitAcceptInvite(): Promise<void> {
     await store.bootstrap();
     await router.push(`/evolution/brandSummary?blogId=${res.primaryBlogId || store.activeBlogId}`);
   } catch (err) {
+    inviteTurnstileRef.value?.reset();
     errorMsg.value = err instanceof Error ? err.message : 'Unable to accept invitation.';
   } finally {
     submitting.value = false;

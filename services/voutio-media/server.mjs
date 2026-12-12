@@ -579,10 +579,18 @@ export function createVoutioMediaServer(options) {
       return meta;
     }
 
+    if (ffmpegQueue.length >= maxFfmpegQueue) {
+      meta.processingStatus = 'error';
+      meta.processingError = 'Video transcode queue is full. Please retry shortly.';
+      await writeMetaAtomic(metaPath, meta);
+      throw Object.assign(new Error(meta.processingError), { statusCode: 503 });
+    }
+
     meta.processingStatus = 'queued';
     await writeMetaAtomic(metaPath, meta);
 
-    return runQueuedFfmpeg(async () => {
+    try {
+      return await runQueuedFfmpeg(async () => {
       const current = await readMetaJson(metaPath, null);
       if (!current) return null;
       current.processingAttempts = Number(current.processingAttempts || 0) + 1;
@@ -749,7 +757,17 @@ export function createVoutioMediaServer(options) {
         await writeMetaAtomic(metaPath, current).catch(() => {});
         return current;
       }
-    });
+      });
+    } catch (queueErr) {
+      if (queueErr?.statusCode === 503) {
+        const latest = (await readMetaJson(metaPath, meta)) || meta;
+        latest.processingStatus = 'error';
+        latest.processingError =
+          queueErr.message || 'Video transcode queue is full. Please retry shortly.';
+        await writeMetaAtomic(metaPath, latest).catch(() => {});
+      }
+      throw queueErr;
+    }
   }
 
   function streamUploadToYoutube(params) {

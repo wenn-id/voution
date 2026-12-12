@@ -139,7 +139,7 @@ export async function verifyPassword(
   expectedHashHex: string,
   saltHex: string
 ): Promise<boolean> {
-  if (!expectedHashHex || !saltHex || typeof password !== 'string' || password.length > MAX_PASSWORD_LENGTH) {
+  if (!expectedHashHex || !saltHex || typeof password !== 'string') {
     return false;
   }
   const saltBytes = hexToBytes(saltHex);

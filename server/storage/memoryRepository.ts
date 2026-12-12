@@ -358,8 +358,14 @@ export class MemoryPlatformRepository implements PlatformRepository {
           ) ?? null
         : null;
 
+      const prevUserResets = options?.deleteAllPasswordResetsForUser
+        ? this.data.passwordResets.filter((r) => r.userId === copy.userId)
+        : null;
       if (resetHit) {
         resetHit.used = true;
+      }
+      if (options?.deleteAllPasswordResetsForUser) {
+        this.data.passwordResets = this.data.passwordResets.filter((r) => r.userId !== copy.userId);
       }
 
       const nextVersion = expectedVersion + 1;
@@ -506,6 +512,12 @@ export class MemoryPlatformRepository implements PlatformRepository {
       } catch (flushErr) {
         // Durable snapshot write failed: revert ONLY this user's mutation, OAuth upsert, and reset
         // consumption BEFORE releasing persistLock so no other save ever captures provisional state.
+        if (prevUserResets) {
+          this.data.passwordResets = [
+            ...this.data.passwordResets.filter((r) => r.userId !== copy.userId),
+            ...prevUserResets
+          ];
+        }
         if (resetHit) {
           resetHit.used = false;
           // A prune that overlapped this save may have dropped the provisionally-used row; put it
@@ -628,11 +640,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async deleteUserPasswordResets(userId: number): Promise<void> {
     await this.ensureReady();
-    const prevLen = this.data.passwordResets.length;
-    this.data.passwordResets = this.data.passwordResets.filter((r) => r.userId !== userId);
-    if (this.data.passwordResets.length !== prevLen) {
-      await this.flush();
-    }
+    await this.withPersistLock(async () => {
+      const prevLen = this.data.passwordResets.length;
+      this.data.passwordResets = this.data.passwordResets.filter((r) => r.userId !== userId);
+      if (this.data.passwordResets.length !== prevLen) {
+        await this.flushUnlocked();
+      }
+    });
   }
 
   async createInvitation(inv: InvitationRow, memberId?: string): Promise<void> {

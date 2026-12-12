@@ -129,18 +129,23 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function logout(): Promise<{ ok: boolean; error?: string }> {
-    let serverErr: string | undefined;
+    error.value = '';
     try {
       await apiRequest('/api/v2/auth/logout', { method: 'POST' });
+      clearLocalSession();
+      return { ok: true };
     } catch (err) {
-      serverErr =
+      if (err instanceof ApiError && err.status === 401) {
+        clearLocalSession();
+        return { ok: true };
+      }
+      const serverErr =
         err instanceof Error
           ? err.message
-          : 'Could not reach the server to invalidate the session; local state was cleared.';
+          : 'Could not reach the server to invalidate the session. Please try logging out again.';
       error.value = serverErr;
+      return { ok: false, error: serverErr };
     }
-    clearLocalSession();
-    return serverErr ? { ok: false, error: serverErr } : { ok: true };
   }
 
   async function refreshConnections(): Promise<void> {

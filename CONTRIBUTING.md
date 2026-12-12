@@ -4,7 +4,7 @@ Voution is proprietary software licensed under **All Rights Reserved** (see [LIC
 
 ## External Contributions & Licensing Policy
 
-This repository is source-available for transparency and security auditing, not open-source licensed for general redistribution. **Unsolicited external pull requests are not accepted** unless you have prior written maintainer approval and execute a Contributor License Agreement (CLA) assigning rights to the copyright holder. Bug reports and security disclosures are welcome via GitHub Issues or [SECURITY.md](./SECURITY.md).
+This repository is source-available for transparency and security auditing, not open-source licensed for general redistribution. **Unsolicited external pull requests are not accepted** unless you have prior written maintainer approval and execute a Contributor License Agreement (CLA) assigning rights to the copyright holder. Non-security bug reports are welcome via GitHub Issues. Security vulnerabilities must be reported privately via the channels in [SECURITY.md](./SECURITY.md) (never open a public GitHub issue for security reports).
 
 ## Maintainer Development Workflow
 

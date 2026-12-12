@@ -48,6 +48,7 @@ export async function apiRequest<T>(
       : null;
 
   let res: Response;
+  let text: string;
   try {
     res = await fetch(url, {
       credentials: 'include',
@@ -55,6 +56,7 @@ export async function apiRequest<T>(
       headers,
       signal: controller.signal
     });
+    text = await res.text();
   } catch (err) {
     if (timedOut) {
       throw new ApiError('Request timed out. Please check your connection and try again.', 408);
@@ -64,8 +66,6 @@ export async function apiRequest<T>(
     if (timer) clearTimeout(timer);
     if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
   }
-
-  const text = await res.text();
   let parsed: Record<string, unknown> | null = null;
   if (text) {
     try {

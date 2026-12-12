@@ -3248,6 +3248,18 @@ export class D1PlatformRepository implements PlatformRepository {
       );
     }
 
+    if (options?.deleteAllPasswordResetsForUser) {
+      stmts.push(
+        this.db
+          .prepare(
+            `DELETE FROM password_resets
+             WHERE user_id = ?
+               AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+          )
+          .bind(user.userId, user.userId, writeToken)
+      );
+    }
+
     if (storedUpsertCred) {
       stmts.push(
         this.db
@@ -5921,8 +5933,14 @@ export class D1PlatformRepository implements PlatformRepository {
            (SELECT COUNT(*) FROM web_events WHERE created_at < ?) AS we,
            (SELECT COUNT(*) FROM rate_limits WHERE reset_at <= ?) AS rl,
            (SELECT MIN(created_at) FROM web_events) AS oldest,
-           (SELECT COUNT(*) FROM invitations WHERE status != 'PENDING' OR created_at <= ?) AS inv,
-           (SELECT COUNT(*) FROM pending_flow_deliveries WHERE status IN ('SENT', 'FAILED') AND updated_at <= ?) AS pfd,
+           (SELECT COUNT(*) FROM invitations WHERE status IN ('ACCEPTED', 'REVOKED') OR created_at <= ?) AS inv,
+           (SELECT COUNT(*) FROM pending_flow_deliveries p
+             WHERE p.status IN ('SENT', 'FAILED')
+               AND p.updated_at <= ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM flow_delivery_receipts r
+                 WHERE r.delivery_key = p.delivery_key AND r.inbox_recorded = 0
+               )) AS pfd,
            (SELECT COUNT(*) FROM flow_delivery_receipts WHERE inbox_recorded = 1 AND sent_at <= ?) AS fdr`
       )
       .bind(nowIso, nowIso, oauthCutoffIso, fullCutoffIso, nowMs, thirtyDaysAgoIso, thirtyDaysAgoIso, thirtyDaysAgoIso)
@@ -5993,18 +6011,26 @@ export class D1PlatformRepository implements PlatformRepository {
       pruneBatch.push(
         this.db
           .prepare(
-            "DELETE FROM invitation_links WHERE token IN (SELECT token FROM invitations WHERE status != 'PENDING' OR created_at <= ?)"
+            "DELETE FROM invitation_links WHERE token IN (SELECT token FROM invitations WHERE status IN ('ACCEPTED', 'REVOKED') OR created_at <= ?)"
           )
           .bind(thirtyDaysAgoIso),
         this.db
-          .prepare("DELETE FROM invitations WHERE status != 'PENDING' OR created_at <= ?")
+          .prepare("DELETE FROM invitations WHERE status IN ('ACCEPTED', 'REVOKED') OR created_at <= ?")
           .bind(thirtyDaysAgoIso)
       );
     }
     if (Number(counts?.pfd ?? 0) > 0) {
       pruneBatch.push(
         this.db
-          .prepare("DELETE FROM pending_flow_deliveries WHERE status IN ('SENT', 'FAILED') AND updated_at <= ?")
+          .prepare(
+            `DELETE FROM pending_flow_deliveries
+             WHERE status IN ('SENT', 'FAILED')
+               AND updated_at <= ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM flow_delivery_receipts r
+                 WHERE r.delivery_key = pending_flow_deliveries.delivery_key AND r.inbox_recorded = 0
+               )`
+          )
           .bind(thirtyDaysAgoIso)
       );
     }

@@ -50,21 +50,74 @@ describe('Frontend audit hardening (LOW-34, LOW-35, LOW-36)', () => {
         })
     );
     await expect(apiRequest('/api/slow', { timeoutMs: 25 })).rejects.toMatchObject({ status: 408 });
+
+    // Timeout remains active through response body reading
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_input, init) => {
+      const fakeResponse = {
+        ok: true,
+        status: 200,
+        text: () =>
+          new Promise<string>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () =>
+              reject(new DOMException('Aborted', 'AbortError'))
+            );
+          })
+      } as unknown as Response;
+      return fakeResponse;
+    });
+    await expect(apiRequest('/api/slow-body', { timeoutMs: 25 })).rejects.toMatchObject({ status: 408 });
   });
 
-  it('LOW-34: transient bootstrap failure stays retryable and logout surfaces server error', async () => {
+  it('LOW-34: transient bootstrap failure stays retryable and failed logout preserves local session until server confirms or returns 401', async () => {
     const store = useAppStore();
     vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('Network offline'));
     expect(await store.ensureBootstrapped()).toBe(false);
     expect(store.bootstrapStatus).toBe('error');
     expect(store.bootstrapped).toBe(false);
 
-    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+    // Bootstrap an authenticated session first
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    fetchSpy
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            userId: 42,
+            email: 'owner@voution.test',
+            name: 'Owner',
+            plan: 'STARTER',
+            status: 'ACTIVE',
+            role: 'USER',
+            emailVerified: true,
+            validUntil: '2099-01-01T00:00:00.000Z',
+            brandLimit: 2,
+            features: {},
+            authorities: ['ROLE_USER'],
+            brands: [{ blogId: 10, name: 'Main Brand' }]
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: {} }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: [] }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: [], trackingKey: 'tk_1' }), { status: 200 }));
+    expect(await store.bootstrap()).toBe(true);
+    expect(store.isAuthenticated).toBe(true);
+
+    // 503 logout failure surfaces error and preserves local authenticated state for retry
+    fetchSpy.mockResolvedValueOnce(
       new Response(JSON.stringify({ error: 'Service unavailable' }), { status: 503 })
     );
-    const logoutRes = await store.logout();
-    expect(logoutRes.ok).toBe(false);
-    expect(logoutRes.error).toContain('Service unavailable');
+    const failedLogout = await store.logout();
+    expect(failedLogout.ok).toBe(false);
+    expect(failedLogout.error).toContain('Service unavailable');
+    expect(store.isAuthenticated).toBe(true);
+
+    // 401 logout means session is already invalid on server, so local state clears cleanly
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401 })
+    );
+    const expiredLogout = await store.logout();
+    expect(expiredLogout.ok).toBe(true);
     expect(store.isAuthenticated).toBe(false);
   });
 });

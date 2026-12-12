@@ -1480,9 +1480,13 @@ export async function syncSingleChannel(params: {
           insightDays += 1;
           upsertDailyPoint(workspace, brand.blogId, 'metaAds', row.date_start.slice(0, 10), patch);
         }
-        const nextInsightUrl = sanitizeAllowedPagingNextUrl(insightPage.paging?.next, ['graph.facebook.com']);
-        if (!nextInsightUrl) {
+        const rawNextInsightUrl = insightPage.paging?.next;
+        if (!rawNextInsightUrl) {
           insightsComplete = true;
+          break;
+        }
+        const nextInsightUrl = sanitizeAllowedPagingNextUrl(rawNextInsightUrl, ['graph.facebook.com']);
+        if (!nextInsightUrl) {
           break;
         }
         if (insightPages >= MAX_META_INSIGHT_PAGES) break;

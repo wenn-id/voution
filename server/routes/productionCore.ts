@@ -940,20 +940,25 @@ export function registerProductionCoreRoutes(
       acceptedTotpStep = otpCheck.step;
     }
 
-    const shouldUpgradeHash = needsPasswordRehash(user.passwordHash);
+    const verifiedHash = user.passwordHash;
+    const verifiedSalt = user.passwordSalt;
+    const shouldUpgradeHash = needsPasswordRehash(verifiedHash);
     if (shouldUpgradeHash || acceptedTotpStep !== null) {
       const upgraded = shouldUpgradeHash ? await hashPassword(password) : null;
       const recorded = await runAtomicUserMutation(
         repo,
         user.userId,
         (fresh) => {
+          if (fresh.passwordHash !== verifiedHash || fresh.passwordSalt !== verifiedSalt) {
+            return { save: false, value: { replayed: false, staleCredential: true } };
+          }
           if (acceptedTotpStep !== null) {
             const prevStep =
               typeof fresh.workspace.user.lastTotpStep === 'number'
                 ? fresh.workspace.user.lastTotpStep
                 : null;
             if (prevStep !== null && acceptedTotpStep <= prevStep) {
-              return { save: false, value: { replayed: true } };
+              return { save: false, value: { replayed: true, staleCredential: false } };
             }
             fresh.workspace.user.lastTotpStep = acceptedTotpStep;
           }
@@ -961,10 +966,14 @@ export function registerProductionCoreRoutes(
             fresh.passwordHash = upgraded.hashHex;
             fresh.passwordSalt = upgraded.saltHex;
           }
-          return { save: true, value: { replayed: false } };
+          return { save: true, value: { replayed: false, staleCredential: false } };
         },
         { initialUser: user, hydration: { chunks: 'none' } }
       );
+      if (recorded?.value?.staleCredential) {
+        reply.code(401);
+        return { error: 'Credentials changed while signing in. Please sign in again.' };
+      }
       if (recorded?.value?.replayed) {
         reply.code(401);
         return { error: 'This two-factor authentication code was already used. Wait for the next code.' };
@@ -1575,8 +1584,18 @@ export function registerProductionCoreRoutes(
       { initialUser: user }
     );
     if (commit2fa?.value?.replayed) {
+      reply.clearCookie(OAUTH_2FA_COOKIE, {
+        path: '/api/v2/auth/oauth',
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: isHttpsRequest(req)
+      });
       reply.code(401);
-      return { error: 'This two-factor authentication code was already used. Wait for the next code.' };
+      return {
+        code: 'OAUTH_2FA_RESTART_REQUIRED',
+        restartRequired: true,
+        error: 'This two-factor authentication code was already used. Please restart social sign-in and enter a fresh code.'
+      };
     }
 
     reply.clearCookie(OAUTH_2FA_COOKIE, {
@@ -1624,7 +1643,7 @@ export function registerProductionCoreRoutes(
     const tokenExpiresAt = user.workspace.user.verificationTokenExpiresAt;
     if (tokenExpiresAt && Number.isFinite(Date.parse(tokenExpiresAt)) && Date.now() > Date.parse(tokenExpiresAt)) {
       reply.code(400);
-      return { error: 'This verification link has expired. Request a new verification email from Settings.' };
+      return { error: 'This verification link has expired. Sign in and request a new verification email from Settings.' };
     }
     const pendingRefUid =
       !user.workspace.affiliation?.referralCredited &&
@@ -1649,6 +1668,62 @@ export function registerProductionCoreRoutes(
       });
     }
     return { ok: true, email: user.email };
+  });
+
+  app.post('/api/v2/auth/resend-verification', async (req, reply) => {
+    const auth = await requireAuthContext(req, reply, repo, { chunks: 'none' });
+    if (!auth) return { error: 'Authentication required.' };
+    if (auth.authMethod !== 'session') {
+      reply.code(403);
+      return { code: 'HUMAN_SESSION_REQUIRED', error: 'Resending verification email requires a signed-in browser session.' };
+    }
+    if (!assertTrustedBrowserOrigin(req, reply)) {
+      return { error: 'Untrusted request origin.' };
+    }
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:email:verify-resend:${auth.user.userId}`,
+      maxHits: 3,
+      windowSeconds: 900,
+      message: 'Too many verification email requests. Please wait 15 minutes before requesting another.'
+    });
+    if (rl) return rl;
+    if (auth.user.emailVerified) {
+      return { ok: true, alreadyVerified: true, verificationEmailSent: false };
+    }
+    const freshToken = randomToken('vrf', 20);
+    const expiresAt = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+    const updated = await runAtomicUserMutation(
+      repo,
+      auth.user.userId,
+      (fresh) => {
+        if (fresh.emailVerified) return { save: false, value: { alreadyVerified: true as const, email: fresh.email } };
+        fresh.verificationToken = freshToken;
+        fresh.workspace.user.verificationTokenExpiresAt = expiresAt;
+        return { save: true, value: { alreadyVerified: false as const, email: fresh.email } };
+      },
+      { initialUser: auth.user, hydration: { chunks: 'none' } }
+    );
+    if (!updated || updated.value.alreadyVerified) {
+      return { ok: true, alreadyVerified: true, verificationEmailSent: false };
+    }
+    const origin = getRequestOrigin(req);
+    const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(freshToken)}`;
+    const delivery = await sendTransactionalEmail(req.env, {
+      to: updated.value.email,
+      subject: 'Verify your Voution email address',
+      text: `Confirm your Voution email address within 48 hours:\n${verifyUrl}`,
+      html: renderBrandedEmailHtml({
+        origin,
+        heading: 'Verify your email address',
+        bodyHtml: '<p style="margin:0;">Use the button below to confirm your Voution email address. This link expires in 48 hours.</p>',
+        ctaLabel: 'Verify your email address',
+        ctaUrl: verifyUrl,
+        footerNote: 'You requested a fresh email verification link from your Voution workspace.'
+      })
+    });
+    return { ok: true, alreadyVerified: false, verificationEmailSent: delivery.delivered };
   });
 
   app.post('/api/v2/auth/bootstrap-admin', async (req, reply) => {
@@ -1872,7 +1947,10 @@ export function registerProductionCoreRoutes(
         },
         {
           initialUser: user,
-          saveOptions: { consumePasswordResetTokenHash: tokenHash }
+          saveOptions: {
+            consumePasswordResetTokenHash: tokenHash,
+            deleteAllPasswordResetsForUser: true
+          }
         }
       );
       if (!resetCommitted) {
@@ -1887,7 +1965,6 @@ export function registerProductionCoreRoutes(
       throw err;
     }
     await repo.deleteUserSessions(user.userId);
-    await repo.deleteUserPasswordResets(user.userId);
 
     return { ok: true };
   });
@@ -1915,7 +1992,7 @@ export function registerProductionCoreRoutes(
     const inviteToken = readStringField(body.token).trim();
     const invitePassword = readStringField(body.password);
     const inviteTotpCode = readStringField(body.totpCode).trim();
-    if (!inviteToken || isStoredTokenHash(inviteToken) || !invitePassword || invitePassword.length > 128) {
+    if (!inviteToken || isStoredTokenHash(inviteToken) || !invitePassword) {
       reply.code(400);
       return { error: 'Invitation token and password are required.' };
     }
@@ -2103,7 +2180,7 @@ export function registerProductionCoreRoutes(
 
       if (collaborator && acceptedInviteTotpStep !== null) {
         const stepToSave = acceptedInviteTotpStep;
-        await runAtomicUserMutation(
+        const totpReserved = await runAtomicUserMutation(
           repo,
           collaborator.userId,
           (fresh) => {
@@ -2119,6 +2196,13 @@ export function registerProductionCoreRoutes(
           },
           { hydration: { chunks: 'none' } }
         );
+        if (!totpReserved?.value) {
+          await repo.releaseInvitationClaim(inv.token);
+          reply.code(401);
+          return {
+            error: 'This two-factor authentication code was already used. Wait for the next code and try again.'
+          };
+        }
       }
 
       const collabUserId = collaborator.userId;
@@ -2313,7 +2397,7 @@ export function registerProductionCoreRoutes(
       passwordRotated = true;
     }
 
-    await repo.saveUser(user);
+    await repo.saveUser(user, passwordRotated ? { deleteAllPasswordResetsForUser: true } : undefined);
     if (emailChanged && freshVerificationToken) {
       const origin = getRequestOrigin(req);
       const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(freshVerificationToken)}`;
@@ -2334,7 +2418,6 @@ export function registerProductionCoreRoutes(
     }
     if (passwordRotated) {
       await repo.deleteUserSessions(user.userId);
-      await repo.deleteUserPasswordResets(user.userId);
       await issueUserSession({ repo, req, reply, userId: user.userId });
     }
     const safeUser = presentSafeUserProfile(user.workspace.user);
@@ -2603,8 +2686,9 @@ export function registerProductionCoreRoutes(
   });
 
   app.put('/api/v2/brands/:blogId/alerts/config', async (req, reply) => {
-    const user = await requireUser(req, reply, repo);
-    if (!user) return { error: 'Authentication required.' };
+    const auth = await requireAuthContext(req, reply, repo);
+    if (!auth) return { error: 'Authentication required.' };
+    const user = auth.user;
     const { blogId } = req.params as { blogId: string };
     const access = await resolveBrandAccess(repo, user, blogId, { requireAdmin: true });
     if (!access.ok) {
@@ -2617,6 +2701,21 @@ export function registerProductionCoreRoutes(
     if (!parsed.ok) {
       reply.code(400);
       return { error: parsed.error };
+    }
+    if (auth.authMethod !== 'session') {
+      const currentConfig = resolveBrandAlertConfig(access.brand);
+      const currentWebhook = (currentConfig.webhookUrl || '').trim();
+      const nextWebhook = (parsed.config.webhookUrl || '').trim();
+      const changesWebhook = Boolean(nextWebhook && nextWebhook !== currentWebhook);
+      const enablesEmail = Boolean(parsed.config.emailEnabled && !currentConfig.emailEnabled);
+      if (changesWebhook || enablesEmail) {
+        reply.code(403);
+        return {
+          code: 'HUMAN_SESSION_REQUIRED',
+          error:
+            'Configuring external alert destinations (webhookUrl or email delivery) requires a signed-in human browser session; API tokens may only adjust alert thresholds.'
+        };
+      }
     }
     const updated = await runAtomicUserMutation(
       repo,
@@ -3868,9 +3967,12 @@ export function registerProductionCoreRoutes(
       })
     };
     access.owner.workspace.reportsHistory.unshift(report);
-    if (access.owner.workspace.reportsHistory.length > 200) {
-      access.owner.workspace.reportsHistory = access.owner.workspace.reportsHistory.slice(0, 200);
-    }
+    let keptForBrand = 0;
+    access.owner.workspace.reportsHistory = access.owner.workspace.reportsHistory.filter((item) => {
+      if (item.blogId !== brand.blogId) return true;
+      keptForBrand += 1;
+      return keptForBrand <= 200;
+    });
     await repo.saveUser(access.owner);
     return { data: report };
   });
@@ -5671,18 +5773,21 @@ export function registerProductionCoreRoutes(
     // Validate the whole edit before touching the stored link, so a rejected edit changes nothing.
     let nextSlug: string | null = null;
     if (typeof body.slug === 'string' && body.slug.trim()) {
-      const cleaned = normalizeSmartLinkSlug(body.slug);
-      if (!cleaned || cleaned.length < 2) {
-        reply.code(400);
-        return { error: 'SmartLink slug must contain at least 2 characters.' };
-      }
-      if (cleaned !== current.slug) {
-        const conflict = await repo.getPublicSmartLinkOwner(cleaned);
-        if (conflict && conflict.linkId !== current.id) {
-          reply.code(409);
-          return { error: `The public URL /bio/${cleaned} is already taken.` };
+      const submittedRaw = body.slug.trim().toLowerCase();
+      if (submittedRaw !== current.slug) {
+        const cleaned = normalizeSmartLinkSlug(body.slug);
+        if (!cleaned || cleaned.length < 2) {
+          reply.code(400);
+          return { error: 'SmartLink slug must contain at least 2 characters.' };
         }
-        nextSlug = cleaned;
+        if (cleaned !== current.slug) {
+          const conflict = await repo.getPublicSmartLinkOwner(cleaned);
+          if (conflict && conflict.linkId !== current.id) {
+            reply.code(409);
+            return { error: `The public URL /bio/${cleaned} is already taken.` };
+          }
+          nextSlug = cleaned;
+        }
       }
     }
 

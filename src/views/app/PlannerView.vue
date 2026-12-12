@@ -1012,9 +1012,9 @@
                       role="button"
                       tabindex="0"
                       :aria-label="`Preview slide ${idx + 1}`"
-                      @click="previewSlideIndex = idx"
-                      @keydown.enter.prevent="previewSlideIndex = idx"
-                      @keydown.space.prevent="previewSlideIndex = idx"
+                      @click="selectPreviewTile(idx)"
+                      @keydown.enter.prevent="selectPreviewTile(idx)"
+                      @keydown.space.prevent="selectPreviewTile(idx)"
                     >
                       <img v-if="mediaThumbSrc(item)" :src="mediaThumbSrc(item)" :alt="`Slide ${idx + 1}`" />
                       <span v-else class="vm-media-placeholder">{{ item.type }}</span>
@@ -1027,9 +1027,9 @@
                       role="button"
                       tabindex="0"
                       aria-label="Preview slide 1"
-                      @click="previewSlideIndex = 0"
-                      @keydown.enter.prevent="previewSlideIndex = 0"
-                      @keydown.space.prevent="previewSlideIndex = 0"
+                      @click="selectPreviewTile(0)"
+                      @keydown.enter.prevent="selectPreviewTile(0)"
+                      @keydown.space.prevent="selectPreviewTile(0)"
                     >
                       <img v-if="mediaThumbSrc(postForm.media[0])" :src="mediaThumbSrc(postForm.media[0])" alt="Slide 1" />
                     </div>
@@ -1041,9 +1041,9 @@
                         role="button"
                         tabindex="0"
                         :aria-label="`Preview slide ${idx + 2}`"
-                        @click="previewSlideIndex = idx + 1"
-                        @keydown.enter.prevent="previewSlideIndex = idx + 1"
-                        @keydown.space.prevent="previewSlideIndex = idx + 1"
+                        @click="selectPreviewTile(idx + 1)"
+                        @keydown.enter.prevent="selectPreviewTile(idx + 1)"
+                        @keydown.space.prevent="selectPreviewTile(idx + 1)"
                       >
                         <img v-if="mediaThumbSrc(item)" :src="mediaThumbSrc(item)" :alt="`Slide ${idx + 2}`" />
                       </div>
@@ -1056,9 +1056,9 @@
                       role="button"
                       tabindex="0"
                       aria-label="Preview slide 1"
-                      @click="previewSlideIndex = 0"
-                      @keydown.enter.prevent="previewSlideIndex = 0"
-                      @keydown.space.prevent="previewSlideIndex = 0"
+                      @click="selectPreviewTile(0)"
+                      @keydown.enter.prevent="selectPreviewTile(0)"
+                      @keydown.space.prevent="selectPreviewTile(0)"
                     >
                       <img v-if="mediaThumbSrc(postForm.media[0])" :src="mediaThumbSrc(postForm.media[0])" alt="Slide 1" />
                     </div>
@@ -1070,9 +1070,9 @@
                         role="button"
                         tabindex="0"
                         :aria-label="`Preview slide ${idx + 2}`"
-                        @click="previewSlideIndex = idx + 1"
-                        @keydown.enter.prevent="previewSlideIndex = idx + 1"
-                        @keydown.space.prevent="previewSlideIndex = idx + 1"
+                        @click="selectPreviewTile(idx + 1)"
+                        @keydown.enter.prevent="selectPreviewTile(idx + 1)"
+                        @keydown.space.prevent="selectPreviewTile(idx + 1)"
                       >
                         <img v-if="mediaThumbSrc(item)" :src="mediaThumbSrc(item)" :alt="`Slide ${idx + 2}`" />
                         <span v-if="idx === 2 && postForm.media.length > 4" class="vm-fb-more tabular-nums">
@@ -2266,6 +2266,11 @@ const previewViewport = ref<'desktop' | 'mobile'>('desktop');
 const devicePreviewNet = ref<NetworkKey>('instagram');
 const previewSlideIndex = ref(0);
 const previewVideoPlaying = ref(false);
+
+function selectPreviewTile(idx: number): void {
+  previewVideoPlaying.value = false;
+  previewSlideIndex.value = idx;
+}
 const activeOverrideNet = ref<NetworkKey | null>(null);
 const composerIdempotencyKey = ref('');
 const draggingMedia = ref(false);
@@ -3458,7 +3463,7 @@ async function markPublished(post: PlannerPost): Promise<void> {
 async function runDueQueueNow(): Promise<void> {
   pageError.value = '';
   try {
-    await apiRequest('/api/v2/planner/run-scheduler', { method: 'POST' });
+    await apiRequest('/api/v2/planner/run-scheduler', { method: 'POST', timeoutMs: 120_000 });
     await loadPlanner();
   } catch (err) {
     pageError.value = err instanceof Error ? err.message : 'Unable to run scheduled queue.';
@@ -3662,6 +3667,7 @@ async function handleCoverScrubChange(ev: Event): Promise<void> {
 async function uploadCoverImageDataUrl(filename: string, mimeType: string, dataBase64: string): Promise<string> {
   const res = await apiRequest<{ data: { url: string } }>('/api/v2/media/upload', {
     method: 'POST',
+    timeoutMs: 120_000,
     body: JSON.stringify({
       blogId: store.activeBlogId,
       filename,
@@ -3881,6 +3887,7 @@ async function uploadSingleMediaFile(file: File, fileIndex: number, totalFiles: 
       };
     }>('/api/v2/media/upload', {
       method: 'POST',
+      timeoutMs: 120_000,
       body: JSON.stringify({
         blogId: store.activeBlogId,
         filename: file.name,

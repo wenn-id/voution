@@ -22,6 +22,7 @@ run_worker_first = [
 ]
 
 [vars]
+NODE_ENV = "production"
 PUBLIC_APP_URL = "https://voution.com"
 MEDIA_SERVER_URL = "https://media.voution.com"
 

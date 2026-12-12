@@ -776,9 +776,10 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { uploadId } = req.params as { uploadId: string };
-    const q = (req.query ?? {}) as { uploadToken?: string };
     const body = (req.body ?? {}) as { uploadToken?: string };
-    const token = req.headers?.['x-upload-token'] || q.uploadToken || body.uploadToken;
+    const token =
+      (typeof req.headers?.['x-upload-token'] === 'string' ? req.headers['x-upload-token'] : undefined) ||
+      body.uploadToken;
     const claims = await verifyMultipartUploadToken(token, uploadId, req.env);
     if (!claims) {
       reply.code(401);
@@ -1176,15 +1177,36 @@ export function registerProductionExtraRoutes(
     if (!sigBytes || sigBytes.length !== 32 || !payloadBytes) return null;
     let sigHex = '';
     for (let i = 0; i < sigBytes.length; i += 1) sigHex += sigBytes[i].toString(16).padStart(2, '0');
-    let parsed: { user_id?: string; algorithm?: string; issued_at?: number };
+    let parsedUnknown: unknown;
     try {
-      parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as typeof parsed;
+      parsedUnknown = JSON.parse(new TextDecoder().decode(payloadBytes));
     } catch {
       return null;
     }
-    if (parsed.algorithm && String(parsed.algorithm).toUpperCase() !== 'HMAC-SHA256') {
+    if (!parsedUnknown || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
       return null;
     }
+    const rawObj = parsedUnknown as Record<string, unknown>;
+    if (rawObj.algorithm !== undefined) {
+      if (typeof rawObj.algorithm !== 'string' || rawObj.algorithm.toUpperCase() !== 'HMAC-SHA256') {
+        return null;
+      }
+    }
+    if (
+      rawObj.user_id !== undefined &&
+      typeof rawObj.user_id !== 'string' &&
+      typeof rawObj.user_id !== 'number'
+    ) {
+      return null;
+    }
+    if (rawObj.issued_at !== undefined && typeof rawObj.issued_at !== 'number') {
+      return null;
+    }
+    const parsed: { user_id?: string; algorithm?: string; issued_at?: number } = {
+      user_id: rawObj.user_id !== undefined ? String(rawObj.user_id) : undefined,
+      algorithm: typeof rawObj.algorithm === 'string' ? rawObj.algorithm : undefined,
+      issued_at: typeof rawObj.issued_at === 'number' ? rawObj.issued_at : undefined
+    };
     for (const secret of secrets) {
       if (!secret) continue;
       const expectedHex = (await hmacSha256Hex(secret, encodedPayload)).toLowerCase();
@@ -1241,11 +1263,62 @@ export function registerProductionExtraRoutes(
       reply.code(401);
       return { error: 'Invalid Meta signed_request.' };
     }
-    const confirmationCode = randomToken('mdd', 10);
+    const providerUserId = typeof parsed.user_id === 'string' ? parsed.user_id.trim() : '';
+    if (!providerUserId) {
+      reply.code(400);
+      return { error: 'Missing Meta user_id in signed_request.' };
+    }
+    const nowIso = new Date().toISOString();
+    const persisted = await repo.updateGlobalMeta((globalMeta) => {
+      const existingMap = { ...(globalMeta.metaDataDeletionRequests ?? {}) };
+      const existing = Object.values(existingMap).find(
+        (entry) => entry.providerUserId === providerUserId
+      );
+      if (existing) {
+        return { save: false, value: existing };
+      }
+      const confirmationCode = randomToken('mdd', 10);
+      const record = {
+        confirmationCode,
+        providerUserId,
+        status: 'PENDING' as const,
+        requestedAt: nowIso,
+        updatedAt: nowIso
+      };
+      existingMap[confirmationCode] = record;
+      const entries = Object.entries(existingMap);
+      globalMeta.metaDataDeletionRequests =
+        entries.length > 1000 ? Object.fromEntries(entries.slice(-1000)) : existingMap;
+      return { save: true, value: record };
+    });
+    const confirmationCode = persisted.value.confirmationCode;
     const origin = getRequestOrigin(req);
     return {
       url: `${origin}/legal/data-deletion?code=${encodeURIComponent(confirmationCode)}`,
       confirmation_code: confirmationCode
+    };
+  });
+
+  app.get('/api/v2/public/meta/data-deletion/:code', async (req, reply) => {
+    const code = String((req.params as { code?: string }).code || '').trim();
+    if (!code || code.length > 128) {
+      reply.code(400);
+      return { error: 'Invalid confirmation code.' };
+    }
+    const globalMeta = await repo.getGlobalMeta();
+    const record = globalMeta.metaDataDeletionRequests?.[code];
+    if (!record) {
+      reply.code(404);
+      return { error: 'Data deletion request not found.' };
+    }
+    reply.header('Cache-Control', 'no-store');
+    return {
+      data: {
+        confirmationCode: record.confirmationCode,
+        status: record.status,
+        requestedAt: record.requestedAt,
+        updatedAt: record.updatedAt
+      }
     };
   });
 
@@ -6471,7 +6544,8 @@ export function registerProductionExtraRoutes(
     }
 
     await repo.saveUser(target);
-    if (demotedFromAdmin) {
+    const shouldRevokeSessions = demotedFromAdmin || body.role === 'USER';
+    if (shouldRevokeSessions) {
       await repo.deleteUserSessions(target.userId);
     }
     logBackofficeAudit(admin.userId, 'user_update', {
@@ -6479,7 +6553,7 @@ export function registerProductionExtraRoutes(
       role: target.role,
       plan: target.plan,
       status: target.status,
-      sessionsRevoked: demotedFromAdmin || body.status === 'SUSPENDED'
+      sessionsRevoked: shouldRevokeSessions || body.status === 'SUSPENDED'
     });
     return {
       data: {

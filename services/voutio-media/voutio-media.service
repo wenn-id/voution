@@ -27,7 +27,6 @@ ProtectSystem=strict
 ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
-ProtectControlGroups=true
 RestrictNamespaces=true
 RestrictSUIDSGID=true
 RestrictRealtime=true

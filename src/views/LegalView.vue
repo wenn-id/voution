@@ -5,7 +5,36 @@
     <main id="legal-main" class="bm-legal-main" tabindex="-1">
       <h1 v-if="isPrivacyOnly"><em>Privacy Policy</em></h1>
       <h1 v-else-if="isTermsOnly"><em>Terms of Service</em></h1>
+      <h1 v-else-if="isDataDeletion"><em>Data Deletion</em> Status</h1>
       <h1 v-else>Terms of Service and <em>Privacy Policy</em></h1>
+
+      <section v-if="isDataDeletion" class="bm-legal-document" style="margin-bottom: 24px">
+        <div class="bm-legal-section">
+          <h2>Meta Data Deletion Request</h2>
+          <p v-if="deletionLoading">Checking deletion request status...</p>
+          <template v-else-if="deletionRecord">
+            <p>
+              Confirmation code: <code>{{ deletionRecord.confirmationCode }}</code>
+            </p>
+            <p>
+              Status: <strong>{{ deletionRecord.status }}</strong> (requested
+              <span class="tabular-nums">{{ deletionRecord.requestedAt }}</span>)
+            </p>
+            <p>
+              Voution has recorded your Meta data deletion request. If you need assistance or faster
+              verification, email
+              <a href="mailto:support@voution.com" class="bm-legal-ext-link">support@voution.com</a>
+              with your confirmation code.
+            </p>
+          </template>
+          <p v-else-if="deletionError" role="alert">{{ deletionError }}</p>
+          <p v-else>
+            Supply a confirmation code via <code>?code=...</code> or contact
+            <a href="mailto:support@voution.com" class="bm-legal-ext-link">support@voution.com</a>
+            to request complete workspace or social connection data deletion.
+          </p>
+        </div>
+      </section>
 
       <div class="bm-legal-layout">
         <nav class="bm-legal-nav" aria-label="On this page">
@@ -160,13 +189,46 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import BrandHeaderPublic from '@/components/common/BrandHeaderPublic.vue';
+import { apiRequest } from '@/services/api';
 
 const route = useRoute();
 const isPrivacyOnly = computed(() => route.path === '/privacy');
 const isTermsOnly = computed(() => route.path === '/terms');
+const isDataDeletion = computed(() => route.path === '/legal/data-deletion');
+
+interface DataDeletionStatus {
+  confirmationCode: string;
+  status: 'PENDING' | 'COMPLETED';
+  requestedAt: string;
+  updatedAt: string;
+}
+
+const deletionLoading = ref(false);
+const deletionRecord = ref<DataDeletionStatus | null>(null);
+const deletionError = ref('');
+
+async function loadDeletionStatus() {
+  deletionRecord.value = null;
+  deletionError.value = '';
+  if (!isDataDeletion.value) return;
+  const code = typeof route.query.code === 'string' ? route.query.code.trim() : '';
+  if (!code) return;
+  deletionLoading.value = true;
+  try {
+    const res = await apiRequest<{ data: DataDeletionStatus }>(
+      `/api/v2/public/meta/data-deletion/${encodeURIComponent(code)}`
+    );
+    deletionRecord.value = res.data;
+  } catch (err) {
+    deletionError.value =
+      err instanceof Error ? err.message : 'Unable to look up that data deletion confirmation code.';
+  } finally {
+    deletionLoading.value = false;
+  }
+}
 
 function scrollToRouteSection() {
   if (route.path === '/terms') {
@@ -176,8 +238,17 @@ function scrollToRouteSection() {
   }
 }
 
-onMounted(scrollToRouteSection);
-watch(() => route.path, scrollToRouteSection);
+onMounted(() => {
+  scrollToRouteSection();
+  void loadDeletionStatus();
+});
+watch(
+  () => [route.path, route.query.code],
+  () => {
+    scrollToRouteSection();
+    void loadDeletionStatus();
+  }
+);
 </script>
 
 <style scoped>

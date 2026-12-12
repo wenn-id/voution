@@ -237,6 +237,7 @@ export async function createSubscriptionCheckout(params: {
   form.set('line_items[0][price_data][product_data][name]', `Voution ${spec.label} Plan`);
   form.set('line_items[0][quantity]', '1');
   form.set('metadata[order_id]', orderId);
+  form.set('payment_intent_data[metadata][order_id]', orderId);
 
   try {
     const res = await fetchWithTimeout('https://api.stripe.com/v1/checkout/sessions', {
@@ -299,20 +300,27 @@ export async function activatePaidPlan(
   amountUsd: number,
   couponCode: string | null,
   orderId?: string
-): Promise<void> {
+): Promise<'activated' | 'already_credited' | 'reversed' | 'user_not_found'> {
   const spec = PLAN_QUOTAS[plan];
   const nowMs = Date.now();
   const paidAtIso = new Date(nowMs).toISOString();
   const periodMs = 31 * 86400000;
 
   const updated = await runAtomicUserMutation(repo, userId, (user) => {
+    const reversedIds = Array.isArray(user.workspace.user.reversedOrderIds)
+      ? user.workspace.user.reversedOrderIds
+      : [];
+    if (orderId && reversedIds.includes(orderId)) {
+      return { save: false, value: { email: user.email, outcome: 'reversed' as const } };
+    }
+
     const creditedIds = Array.isArray(user.workspace.user.creditedOrderIds)
       ? user.workspace.user.creditedOrderIds
       : [];
     // Idempotency guard: if a webhook retries after saveUser succeeded before order completion,
     // never double-credit the same orderId.
     if (orderId && creditedIds.includes(orderId)) {
-      return { save: false, value: user.email };
+      return { save: false, value: { email: user.email, outcome: 'already_credited' as const } };
     }
 
     const isAdmin = user.role === 'ADMIN';
@@ -329,6 +337,12 @@ export async function activatePaidPlan(
     const baseMs = hasActivePaidTerm ? existingValidMs : nowMs;
     const validUntilIso = new Date(baseMs + periodMs).toISOString();
 
+    const existingFunding = Array.isArray(user.workspace.user.activeFundingOrderIds)
+      ? user.workspace.user.activeFundingOrderIds
+      : hasActivePaidTerm && creditedIds.length > 0
+        ? [creditedIds[creditedIds.length - 1]]
+        : [];
+
     user.plan = isAdmin ? 'ENTERPRISE_CUSTOM' : plan;
     user.workspace.user.plan = user.plan;
     user.workspace.user.trialActive = false;
@@ -338,11 +352,17 @@ export async function activatePaidPlan(
     user.workspace.user.validUntil = isAdmin ? '2099-12-31T23:59:59.000Z' : validUntilIso;
     if (orderId) {
       user.workspace.user.creditedOrderIds = [...creditedIds, orderId].slice(-200);
+      user.workspace.user.activeFundingOrderIds = hasActivePaidTerm
+        ? [...existingFunding.filter((id) => !reversedIds.includes(id)), orderId].slice(-50)
+        : [orderId];
+    } else if (!hasActivePaidTerm) {
+      user.workspace.user.activeFundingOrderIds = [];
     }
-    return { save: true, value: user.email };
+    return { save: true, value: { email: user.email, outcome: 'activated' as const } };
   });
 
-  if (!updated) return;
+  if (!updated) return 'user_not_found';
+  if (updated.value.outcome === 'reversed') return 'reversed';
 
   const invoiceId = orderId ? `INV-${orderId}` : randomToken('inv', 4).toUpperCase();
   await repo.recordInvoice({
@@ -350,7 +370,7 @@ export async function activatePaidPlan(
     orderId: orderId ?? null,
     userId,
     date: paidAtIso.slice(0, 10),
-    customerEmail: updated.value,
+    customerEmail: updated.value.email,
     plan,
     amountUsd,
     status: 'PAID',
@@ -360,6 +380,7 @@ export async function activatePaidPlan(
   if (couponCode) {
     await syncCouponRedemptionCount(repo, couponCode);
   }
+  return updated.value.outcome;
 }
 
 export async function fulfillPaidOrder(
@@ -389,7 +410,7 @@ export async function fulfillPaidOrder(
       });
       if (!hold.reserved) throw new Error('Coupon reservation was reassigned. Payment requires reconciliation.');
     }
-    await activatePaidPlan(
+    const activation = await activatePaidPlan(
       repo,
       order.userId,
       order.plan,
@@ -397,6 +418,12 @@ export async function fulfillPaidOrder(
       order.couponCode,
       order.orderId
     );
+    if (activation === 'reversed') {
+      await repo.releasePaymentOrderFulfillment(order.orderId, claimToken);
+      const releasedCoupon = await repo.failPendingPaymentOrder(order.orderId, 'FAILED');
+      await syncCouponRedemptionCount(repo, releasedCoupon ?? order.couponCode);
+      return { ok: false, error: 'Order was already reversed before fulfillment.' };
+    }
     const completed = await repo.completePaymentOrderFulfillment(
       order.orderId,
       new Date().toISOString(),
@@ -418,25 +445,67 @@ async function handleRefundOrDispute(
   order: PaymentOrderRow,
   reason: string
 ): Promise<void> {
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const periodMs = 31 * 86400000;
   await runAtomicUserMutation(repo, order.userId, (user) => {
+    const reversed = Array.isArray(user.workspace.user.reversedOrderIds)
+      ? user.workspace.user.reversedOrderIds
+      : [];
+    if (reversed.includes(order.orderId)) {
+      return { save: false, value: false };
+    }
+    const nextReversed = [...reversed, order.orderId].slice(-200);
+    user.workspace.user.reversedOrderIds = nextReversed;
+
     const credited = Array.isArray(user.workspace.user.creditedOrderIds)
       ? user.workspace.user.creditedOrderIds
       : [];
-    if (!credited.includes(order.orderId)) {
-      return { save: false, value: false };
+    const wasCredited = credited.includes(order.orderId);
+    const activeFunding = Array.isArray(user.workspace.user.activeFundingOrderIds)
+      ? user.workspace.user.activeFundingOrderIds
+      : credited.length > 0
+        ? [credited[credited.length - 1]]
+        : [];
+    const fundsCurrentTerm = wasCredited && activeFunding.includes(order.orderId);
+
+    let benefitSummary = 'Active subscription funded by another order remains unchanged.';
+    if (fundsCurrentTerm) {
+      const remainingFunding = activeFunding.filter(
+        (id) => id !== order.orderId && !nextReversed.includes(id)
+      );
+      user.workspace.user.activeFundingOrderIds = remainingFunding;
+
+      if (user.role !== 'ADMIN') {
+        const currentValidMs = user.workspace.user.validUntil
+          ? Date.parse(user.workspace.user.validUntil)
+          : Number.NaN;
+        if (
+          remainingFunding.length > 0 &&
+          Number.isFinite(currentValidMs) &&
+          currentValidMs - periodMs > nowMs
+        ) {
+          user.workspace.user.validUntil = new Date(currentValidMs - periodMs).toISOString();
+          benefitSummary =
+            'The 31-day extension from this order was removed while remaining paid time stays active.';
+        } else {
+          user.plan = 'FREE';
+          user.workspace.user.plan = 'FREE';
+          user.workspace.user.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
+          user.workspace.user.validUntil = nowIso;
+          user.workspace.user.activeFundingOrderIds = [];
+          benefitSummary = 'Paid plan benefits were paused pending billing review.';
+        }
+      }
+    } else if (!wasCredited) {
+      benefitSummary = 'Order was recorded as reversed so late settlement will not activate benefits.';
     }
-    if (user.role !== 'ADMIN') {
-      user.plan = 'FREE';
-      user.workspace.user.plan = 'FREE';
-      user.workspace.user.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
-      user.workspace.user.validUntil = nowIso;
-    }
+
     user.workspace.notifications.unshift({
-      id: `ntf-billing-${order.orderId}-${Date.now()}`,
+      id: `ntf-billing-${order.orderId}-${nowMs}`,
       blogId: user.workspace.brands[0]?.blogId ?? 0,
       title: 'Subscription payment reversed',
-      body: `Order ${order.orderId} was marked ${reason}. Paid plan benefits were paused pending billing review.`,
+      body: `Order ${order.orderId} was marked ${reason}. ${benefitSummary}`,
       category: 'unread',
       createdAt: nowIso,
       read: false
@@ -444,6 +513,130 @@ async function handleRefundOrDispute(
     user.workspace.notifications = user.workspace.notifications.slice(0, 50);
     return { save: true, value: true };
   });
+
+  // If the order had not yet settled when the reversal arrived, release any pending coupon hold.
+  const releasedCoupon = await repo.failPendingPaymentOrder(order.orderId, 'FAILED');
+  if (releasedCoupon) {
+    await syncCouponRedemptionCount(repo, releasedCoupon);
+  }
+}
+
+async function verifyMidtransTransactionStatus(
+  serverKey: string,
+  orderId: string,
+  isProduction: boolean
+): Promise<{ ok: boolean; transactionStatus?: string; grossAmount?: number; error?: string }> {
+  const statusEndpoint = isProduction
+    ? `https://api.midtrans.com/v2/${encodeURIComponent(orderId)}/status`
+    : `https://api.sandbox.midtrans.com/v2/${encodeURIComponent(orderId)}/status`;
+  const authHeader = btoa(`${serverKey}:`);
+  try {
+    const res = await fetchWithTimeout(statusEndpoint, {
+      method: 'GET',
+      headers: {
+        Authorization: `Basic ${authHeader}`,
+        Accept: 'application/json'
+      }
+    });
+    if (!res.ok) {
+      return { ok: false, error: `Midtrans status verification failed with HTTP ${res.status}.` };
+    }
+    const data = (await res.json().catch(() => null)) as {
+      order_id?: string;
+      transaction_status?: string;
+      gross_amount?: string | number;
+    } | null;
+    if (!data || data.order_id !== orderId) {
+      return { ok: false, error: 'Midtrans status response order_id mismatch.' };
+    }
+    const gross = Number(data.gross_amount);
+    return {
+      ok: true,
+      transactionStatus: String(data.transaction_status || ''),
+      grossAmount: Number.isFinite(gross) ? Math.round(gross) : undefined
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to verify Midtrans transaction status.'
+    };
+  }
+}
+
+async function recordStripePaymentIntentOrder(
+  repo: PlatformRepository,
+  paymentIntentId: string,
+  orderId: string
+): Promise<void> {
+  if (!paymentIntentId || !orderId) return;
+  await repo.updateGlobalMeta((meta) => {
+    const current = meta.stripePaymentIntentOrders ?? {};
+    if (current[paymentIntentId] === orderId) {
+      return { save: false, value: true };
+    }
+    const entries = Object.entries({ ...current, [paymentIntentId]: orderId });
+    meta.stripePaymentIntentOrders = Object.fromEntries(
+      entries.length > 2000 ? entries.slice(-2000) : entries
+    );
+    return { save: true, value: true };
+  });
+}
+
+async function resolveStripeOrderIdFromApi(
+  stripeSecretKey: string,
+  paymentIntentId: string,
+  chargeId: string
+): Promise<{ ok: boolean; orderId?: string; error?: string }> {
+  const headers = { Authorization: `Bearer ${stripeSecretKey}` };
+  let piId = paymentIntentId;
+  try {
+    if (!piId && chargeId) {
+      const chargeRes = await fetchWithTimeout(
+        `https://api.stripe.com/v1/charges/${encodeURIComponent(chargeId)}`,
+        { method: 'GET', headers }
+      );
+      if (!chargeRes.ok) {
+        return { ok: false, error: `Stripe charge lookup failed with HTTP ${chargeRes.status}.` };
+      }
+      const charge = (await chargeRes.json().catch(() => null)) as {
+        metadata?: { order_id?: string };
+        payment_intent?: string | { id?: string };
+      } | null;
+      if (charge?.metadata?.order_id) {
+        return { ok: true, orderId: charge.metadata.order_id };
+      }
+      piId =
+        typeof charge?.payment_intent === 'string'
+          ? charge.payment_intent
+          : typeof charge?.payment_intent?.id === 'string'
+            ? charge.payment_intent.id
+            : '';
+    }
+    if (!piId) {
+      return { ok: true };
+    }
+    const sessRes = await fetchWithTimeout(
+      `https://api.stripe.com/v1/checkout/sessions?payment_intent=${encodeURIComponent(piId)}&limit=1`,
+      { method: 'GET', headers }
+    );
+    if (!sessRes.ok) {
+      return {
+        ok: false,
+        error: `Stripe checkout session lookup failed with HTTP ${sessRes.status}.`
+      };
+    }
+    const sessData = (await sessRes.json().catch(() => null)) as {
+      data?: Array<{ client_reference_id?: string; metadata?: { order_id?: string } }>;
+    } | null;
+    const first = sessData?.data?.[0];
+    const resolved = first?.metadata?.order_id || first?.client_reference_id || undefined;
+    return { ok: true, orderId: resolved };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to query Stripe API for reversal lookup.'
+    };
+  }
 }
 
 export async function handleMidtransWebhook(params: {
@@ -466,6 +659,9 @@ export async function handleMidtransWebhook(params: {
 
   const order = await params.repo.getPaymentOrder(orderId);
   if (!order) return { ok: false, error: 'Order not found.' };
+  if (order.provider !== 'midtrans') {
+    return { ok: false, error: 'Order provider does not match Midtrans.' };
+  }
 
   const numericGross = Number(grossAmount);
   if (!Number.isFinite(numericGross) || Math.round(numericGross) !== order.amountIdr) {
@@ -479,7 +675,30 @@ export async function handleMidtransWebhook(params: {
     const res = await fulfillPaidOrder(params.repo, order);
     if (!res.ok) return { ok: false, error: res.error };
   } else if (txStatus === 'refund' || txStatus === 'partial_refund' || txStatus === 'chargeback') {
-    await handleRefundOrDispute(params.repo, order, `Midtrans ${txStatus}`);
+    // Midtrans signature_key does not cover transaction_status; confirm reversal with the authenticated status API.
+    const verified = await verifyMidtransTransactionStatus(
+      serverKey,
+      orderId,
+      params.env?.MIDTRANS_IS_PRODUCTION === 'true'
+    );
+    if (!verified.ok) {
+      return { ok: false, error: verified.error || 'Could not verify Midtrans reversal status.' };
+    }
+    const confirmedStatus = verified.transactionStatus || '';
+    const isConfirmedReversal =
+      confirmedStatus === 'refund' ||
+      confirmedStatus === 'partial_refund' ||
+      confirmedStatus === 'chargeback';
+    if (
+      !isConfirmedReversal ||
+      (verified.grossAmount !== undefined && verified.grossAmount !== order.amountIdr)
+    ) {
+      return {
+        ok: false,
+        error: 'Midtrans status API did not confirm a matching refund or chargeback.'
+      };
+    }
+    await handleRefundOrDispute(params.repo, order, `Midtrans ${confirmedStatus}`);
   } else if (txStatus === 'cancel' || txStatus === 'deny' || txStatus === 'expire') {
     const targetStatus = txStatus === 'expire' ? 'EXPIRED' : 'FAILED';
     const releasedCoupon = await params.repo.failPendingPaymentOrder(orderId, targetStatus);
@@ -540,9 +759,12 @@ export async function handleStripeWebhook(params: {
     type?: string;
     data?: {
       object?: {
+        id?: string;
         client_reference_id?: string;
         metadata?: { order_id?: string };
         payment_status?: string;
+        payment_intent?: string | { id?: string };
+        charge?: string | { id?: string; metadata?: { order_id?: string }; payment_intent?: string | { id?: string } };
         amount_total?: number;
         currency?: string;
       };
@@ -556,8 +778,19 @@ export async function handleStripeWebhook(params: {
 
   const obj = event.data?.object;
   const orderId = obj?.metadata?.order_id || obj?.client_reference_id || '';
+  const extractStripeId = (value: unknown): string => {
+    if (typeof value === 'string') return value.trim();
+    if (value && typeof value === 'object' && typeof (value as { id?: unknown }).id === 'string') {
+      return (value as { id: string }).id.trim();
+    }
+    return '';
+  };
+  const paymentIntentId = extractStripeId(obj?.payment_intent);
 
   const verifyOrderTotals = (order: PaymentOrderRow): string | null => {
+    if (order.provider !== 'stripe') {
+      return 'Order provider does not match Stripe.';
+    }
     if (typeof obj?.currency === 'string' && obj.currency.toLowerCase() !== 'usd') {
       return 'Stripe payment currency does not match expected USD order.';
     }
@@ -578,6 +811,9 @@ export async function handleStripeWebhook(params: {
     if (!order) return { ok: true };
     const mismatch = verifyOrderTotals(order);
     if (mismatch) return { ok: false, error: mismatch };
+    if (paymentIntentId) {
+      await recordStripePaymentIntentOrder(params.repo, paymentIntentId, order.orderId);
+    }
     const res = await fulfillPaidOrder(params.repo, order);
     if (!res.ok) return { ok: false, error: res.error };
   } else if (event.type === 'checkout.session.async_payment_succeeded') {
@@ -585,12 +821,40 @@ export async function handleStripeWebhook(params: {
     if (!order) return { ok: true };
     const mismatch = verifyOrderTotals(order);
     if (mismatch) return { ok: false, error: mismatch };
+    if (paymentIntentId) {
+      await recordStripePaymentIntentOrder(params.repo, paymentIntentId, order.orderId);
+    }
     const res = await fulfillPaidOrder(params.repo, order);
     if (!res.ok) return { ok: false, error: res.error };
   } else if (event.type === 'charge.refunded' || event.type === 'charge.dispute.created') {
-    if (orderId) {
-      const order = await params.repo.getPaymentOrder(orderId);
-      if (order) {
+    const nestedCharge =
+      obj?.charge && typeof obj.charge === 'object' ? obj.charge : null;
+    const chargeId =
+      event.type === 'charge.refunded'
+        ? extractStripeId(obj?.id)
+        : extractStripeId(obj?.charge);
+    const resolvedPiId = paymentIntentId || extractStripeId(nestedCharge?.payment_intent);
+    let resolvedOrderId =
+      orderId ||
+      (typeof nestedCharge?.metadata?.order_id === 'string' ? nestedCharge.metadata.order_id : '');
+    if (!resolvedOrderId && resolvedPiId) {
+      const globalMeta = await params.repo.getGlobalMeta();
+      resolvedOrderId = globalMeta.stripePaymentIntentOrders?.[resolvedPiId] || '';
+    }
+    if (!resolvedOrderId && params.env?.STRIPE_SECRET_KEY && (resolvedPiId || chargeId)) {
+      const lookup = await resolveStripeOrderIdFromApi(
+        params.env.STRIPE_SECRET_KEY,
+        resolvedPiId,
+        chargeId
+      );
+      if (!lookup.ok) {
+        return { ok: false, error: lookup.error || 'Unable to resolve Stripe order for reversal.' };
+      }
+      resolvedOrderId = lookup.orderId || '';
+    }
+    if (resolvedOrderId) {
+      const order = await params.repo.getPaymentOrder(resolvedOrderId);
+      if (order && order.provider === 'stripe') {
         await handleRefundOrDispute(params.repo, order, `Stripe ${event.type}`);
       }
     }

@@ -93,6 +93,11 @@ const router = createRouter({
     },
     { path: '/oauth/:action', component: LoginView, meta: { ...editorialPublic, title: 'Connect Account | Voution' } },
     { path: '/legal', component: LegalView, meta: { ...editorialPublic, title: 'Privacy & Terms | Voution' } },
+    {
+      path: '/legal/data-deletion',
+      component: LegalView,
+      meta: { ...editorialPublic, title: 'Data Deletion Status | Voution' }
+    },
     { path: '/privacy', component: LegalView, meta: { ...editorialPublic, title: 'Privacy Policy | Voution' } },
     { path: '/terms', component: LegalView, meta: { ...editorialPublic, title: 'Terms of Service | Voution' } },
     { path: '/bio/:slug', component: PublicBioView, meta: { public: true, title: 'SmartLink Bio | Voution' } },

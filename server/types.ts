@@ -319,6 +319,10 @@ export interface UserProfile {
   validUntil: string;
   brandLimit: number;
   creditedOrderIds?: string[];
+  /** Order IDs currently funding the active paid subscription term (reset on plan change, appended on same-plan extension). */
+  activeFundingOrderIds?: string[];
+  /** Order IDs marked refunded or disputed so late settlement cannot credit them and webhook retries stay idempotent. */
+  reversedOrderIds?: string[];
   apiToken: string;
   /** Masked display prefix for static API token (e.g. `bm_live_1001_a1b2...`); raw token is never stored in workspace_json. */
   apiTokenPrefix?: string | null;
@@ -1819,6 +1823,8 @@ export interface SaveUserOptions {
   requireActiveSessionHash?: string;
   /** Atomically consumes this password_resets token (used=0, unexpired) together with the user update. */
   consumePasswordResetTokenHash?: string;
+  /** Atomically revokes all password_resets rows for this user in the same guarded commit. */
+  deleteAllPasswordResetsForUser?: boolean;
   /** Atomically upserts this OAuth credential row in the same transaction as the user workspace commit. */
   upsertOAuthCredential?: OAuthCredentialRow;
 }
@@ -2002,6 +2008,19 @@ export interface PlatformGlobalMeta {
   apiCallsDate: string;
   oauthAppConfig?: Partial<Record<OAuthAppProviderKey, OAuthAppSecretPair>>;
   aiProviderConfig?: AiProviderAdminConfig;
+  /** Bounded map of Stripe payment_intent ID -> orderId for refund and dispute reconciliation. */
+  stripePaymentIntentOrders?: Record<string, string>;
+  /** Bounded map of Meta data-deletion confirmationCode -> durable deletion status record. */
+  metaDataDeletionRequests?: Record<
+    string,
+    {
+      confirmationCode: string;
+      providerUserId: string;
+      status: 'PENDING' | 'COMPLETED';
+      requestedAt: string;
+      updatedAt: string;
+    }
+  >;
 }
 
 export interface RateLimitResult {

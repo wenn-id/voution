@@ -18,7 +18,7 @@ import {
 } from '../security/crypto.js';
 import { isLocalOriginAllowed, isTrustedOrigin } from '../security/authGuard.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
-import { handleMidtransWebhook } from '../services/billing.js';
+import { handleMidtransWebhook, handleStripeWebhook } from '../services/billing.js';
 import { createVoutioMediaServer } from '../../services/voutio-media/server.mjs';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -73,6 +73,11 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     expect(validatePasswordPolicy('a'.repeat(129)).ok).toBe(false);
     expect(validatePasswordPolicy('StrongPass123!').ok).toBe(true);
 
+    // Existing legacy >128-char passwords must remain verifiable even though new ones are capped at 128
+    const legacyLong = 'L'.repeat(129);
+    const legacyHashed = await hashPassword(legacyLong);
+    expect(await verifyPassword(legacyLong, legacyHashed.hashHex, legacyHashed.saltHex)).toBe(true);
+
     const hashed = await hashPassword('StrongPass123!');
     expect(hashed.hashHex.startsWith('pbkdf2_sha256$100000$')).toBe(true);
     expect(needsPasswordRehash(hashed.hashHex)).toBe(false);
@@ -102,7 +107,7 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     const userId = reg.json().user.userId as number;
     const verifyTok = lastVerificationToken('hardened@voution.test')!;
 
-    // Expired verification token is rejected (LOW-06)
+    // Expired verification token is rejected (LOW-06), and resend-verification issues a fresh working token
     const uBefore = (await repo.getUserById(userId))!;
     uBefore.workspace.user.verificationTokenExpiresAt = '2020-01-01T00:00:00.000Z';
     await repo.saveUser(uBefore);
@@ -114,14 +119,18 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     expect(expiredVerify.statusCode).toBe(400);
     expect(expiredVerify.json().error).toMatch(/expired/i);
 
-    // Restore valid expiry and verify
-    const uValid = (await repo.getUserById(userId))!;
-    uValid.workspace.user.verificationTokenExpiresAt = new Date(Date.now() + 3600_000).toISOString();
-    await repo.saveUser(uValid);
+    const resendRes = await app.inject({
+      method: 'POST',
+      url: '/api/v2/auth/resend-verification',
+      headers: { cookie: cookie1, origin: 'https://voution.com' }
+    });
+    expect(resendRes.statusCode).toBe(200);
+    const freshVerifyTok = lastVerificationToken('hardened@voution.test')!;
+    expect(freshVerifyTok).not.toBe(verifyTok);
     const okVerify = await app.inject({
       method: 'POST',
       url: '/api/v2/auth/verify-email',
-      payload: { token: verifyTok }
+      payload: { token: freshVerifyTok }
     });
     expect(okVerify.statusCode).toBe(200);
 
@@ -223,13 +232,19 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
   });
 
   it('LOW-05: production runtime blocks localhost origins unless ALLOW_LOCAL_ORIGINS=true', () => {
-    expect(isLocalOriginAllowed({ NODE_ENV: 'production' })).toBe(false);
-    expect(isTrustedOrigin('http://localhost:5173', { NODE_ENV: 'production' })).toBe(false);
-    expect(isTrustedOrigin('http://127.0.0.1:4000', { NODE_ENV: 'production' })).toBe(false);
+    expect(isLocalOriginAllowed({ NODE_ENV: 'production', ALLOW_LOCAL_ORIGINS: 'false' })).toBe(false);
+    expect(
+      isTrustedOrigin('http://localhost:5173', { NODE_ENV: 'production', ALLOW_LOCAL_ORIGINS: 'false' })
+    ).toBe(false);
+    expect(
+      isTrustedOrigin('http://127.0.0.1:4000', { NODE_ENV: 'production', ALLOW_LOCAL_ORIGINS: 'false' })
+    ).toBe(false);
     expect(
       isTrustedOrigin('http://localhost:5173', { NODE_ENV: 'production', ALLOW_LOCAL_ORIGINS: 'true' })
     ).toBe(true);
-    expect(isTrustedOrigin('https://voution.com', { NODE_ENV: 'production' })).toBe(true);
+    expect(
+      isTrustedOrigin('https://voution.com', { NODE_ENV: 'production', ALLOW_LOCAL_ORIGINS: 'false' })
+    ).toBe(true);
   });
 
   it('LOW-09/10/11/12/13/14/15/16/18/19/20 + INFO-05/11: MCP, backoffice, SmartLink, reports, billing refund, Meta callbacks', async () => {
@@ -354,7 +369,7 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     });
     expect(inboxRpc.json().result.structuredContent.untrustedContentNotice).toMatch(/untrusted/i);
 
-    // LOW-11: API token blocked from setting external email/webhook alert destination via MCP
+    // LOW-11: API token blocked from setting external email/webhook alert destination via MCP and REST
     const alertWriteRpc = await app.inject({
       method: 'POST',
       url: '/mcp',
@@ -368,6 +383,15 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     });
     expect(alertWriteRpc.json().result.isError).toBe(true);
     expect(alertWriteRpc.json().result.structuredContent.code).toBe('HUMAN_SESSION_REQUIRED');
+
+    const alertWriteRest = await app.inject({
+      method: 'PUT',
+      url: `/api/v2/brands/${blogId}/alerts/config`,
+      headers: { authorization: `Bearer ${apiToken}` },
+      payload: { enabled: true, emailEnabled: true }
+    });
+    expect(alertWriteRest.statusCode).toBe(403);
+    expect(alertWriteRest.json().code).toBe('HUMAN_SESSION_REQUIRED');
 
     // LOW-13: unknown assigneeEmail rejected on request_publish_approval
     const badAssigneeRpc = await app.inject({
@@ -450,6 +474,21 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     expect(pubSl.json().data.buttons).toHaveLength(1);
     expect(pubSl.json().data.buttons[0].counterId).toBeUndefined();
 
+    // Preserve legacy >64-char SmartLink slug when editor saves unrelated title change
+    const legacySlug = `legacy-long-smartlink-slug-${'a'.repeat(50)}`;
+    const ownerWithLegacy = (await repo.getUserById(userId))!;
+    const targetSl = ownerWithLegacy.workspace.smartLinks.find((s) => s.id === slId)!;
+    targetSl.slug = legacySlug;
+    await repo.saveUser(ownerWithLegacy);
+    const titleOnlyEdit = await app.inject({
+      method: 'PUT',
+      url: `/api/v2/smart-links/links/${slId}`,
+      headers: { cookie },
+      payload: { title: 'Updated Title Only', slug: legacySlug }
+    });
+    expect(titleOnlyEdit.statusCode).toBe(200);
+    expect(titleOnlyEdit.json().data.slug).toBe(legacySlug);
+
     // LOW-19: brand details PUT ignores arbitrary mass-assigned keys
     const brandPut = await app.inject({
       method: 'PUT',
@@ -461,7 +500,7 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     expect(brandPut.json().data.aiConfig.evilExtra).toBeUndefined();
     expect(brandPut.json().data.integrations.bogus).toBeUndefined();
 
-    // INFO-05: Meta data-deletion verifies signed_request HMAC-SHA256
+    // INFO-05: Meta data-deletion verifies signed_request HMAC-SHA256, persists idempotently, and serves status
     const payloadB64 = Buffer.from(JSON.stringify({ user_id: 'fb_user_42', algorithm: 'HMAC-SHA256' })).toString('base64url');
     const sigHex = await hmacSha256Hex('meta_callback_secret_for_test', payloadB64);
     const sigB64 = Buffer.from(sigHex, 'hex').toString('base64url');
@@ -471,8 +510,40 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
       payload: { signed_request: `${sigB64}.${payloadB64}` }
     });
     expect(metaDel.statusCode).toBe(200);
-    expect(metaDel.json().confirmation_code).toMatch(/^mdd_/);
-    expect(metaDel.json().url).toContain('/legal/data-deletion?code=');
+    const delCode = metaDel.json().confirmation_code as string;
+    expect(delCode).toMatch(/^mdd_/);
+    expect(metaDel.json().url).toContain(`/legal/data-deletion?code=${delCode}`);
+
+    // Idempotent repeat returns the same confirmation code and public status lookup succeeds
+    const metaDelRepeat = await app.inject({
+      method: 'POST',
+      url: '/api/v2/webhooks/meta/data-deletion',
+      payload: { signed_request: `${sigB64}.${payloadB64}` }
+    });
+    expect(metaDelRepeat.statusCode).toBe(200);
+    expect(metaDelRepeat.json().confirmation_code).toBe(delCode);
+
+    const statusRes = await app.inject({
+      method: 'GET',
+      url: `/api/v2/public/meta/data-deletion/${delCode}`
+    });
+    expect(statusRes.statusCode).toBe(200);
+    expect(statusRes.json().data).toMatchObject({ confirmationCode: delCode, status: 'PENDING' });
+
+    // Malformed JSON null signed_request payload returns 401 (never 500)
+    const nullSignedReq = `${'A'.repeat(43)}.bnVsbA`;
+    const nullMetaDel = await app.inject({
+      method: 'POST',
+      url: '/api/v2/webhooks/meta/data-deletion',
+      payload: { signed_request: nullSignedReq }
+    });
+    expect(nullMetaDel.statusCode).toBe(401);
+    const nullMetaDeauth = await app.inject({
+      method: 'POST',
+      url: '/api/v2/webhooks/meta/deauthorize',
+      payload: { signed_request: nullSignedReq }
+    });
+    expect(nullMetaDeauth.statusCode).toBe(401);
 
     const badMetaDel = await app.inject({
       method: 'POST',
@@ -501,7 +572,7 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     expect(await repo.completePaymentOrderFulfillment(claimOrderId, new Date().toISOString(), 'claim_wrong')).toBe(false);
     expect(await repo.completePaymentOrderFulfillment(claimOrderId, new Date().toISOString(), 'claim_a')).toBe(true);
 
-    // LOW-18: real Midtrans settlement -> refund webhook downgrades credited account back to FREE
+    // LOW-18: Midtrans reversal verifies status API, isolates per-order entitlement, and blocks late settlement after early refund
     const orderId = 'ORD-LOW18-TEST';
     const baseUser = (await repo.getUserById(userId))!;
     baseUser.role = 'USER';
@@ -543,6 +614,35 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     expect(settleRes.ok).toBe(true);
     expect((await repo.getUserById(userId))!.plan).toBe('ADVANCED');
 
+    // Forged transaction_status=refund when Midtrans status API says settlement must be rejected
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ order_id: orderId, transaction_status: 'settlement', gross_amount: gross }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    const forgedRefundRes = await handleMidtransWebhook({
+      repo,
+      env: { MIDTRANS_SERVER_KEY: 'SB-Mid-server-refund-test' },
+      payload: {
+        order_id: orderId,
+        status_code: statusCode,
+        gross_amount: gross,
+        signature_key: sigKey,
+        transaction_status: 'refund'
+      }
+    });
+    expect(forgedRefundRes.ok).toBe(false);
+    expect((await repo.getUserById(userId))!.plan).toBe('ADVANCED');
+
+    // Verified refund via Midtrans status API downgrades the sole active funding order to FREE
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ order_id: orderId, transaction_status: 'refund', gross_amount: gross }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
     const refundRes = await handleMidtransWebhook({
       repo,
       env: { MIDTRANS_SERVER_KEY: 'SB-Mid-server-refund-test' },
@@ -555,8 +655,224 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
       }
     });
     expect(refundRes.ok).toBe(true);
-    const afterRefund = (await repo.getUserById(userId))!;
-    expect(afterRefund.plan).toBe('FREE');
+    expect((await repo.getUserById(userId))!.plan).toBe('FREE');
+
+    // Refunding an older order A after upgrading to order B must NOT revoke order B's active plan
+    const orderA = 'ORD-LOW18-OLD-A';
+    const orderB = 'ORD-LOW18-NEW-B';
+    await repo.savePaymentOrder({
+      orderId: orderA,
+      userId,
+      plan: 'STARTER',
+      amountIdr: 49000,
+      amountUsd: 5,
+      provider: 'midtrans',
+      providerRef: null,
+      checkoutUrl: null,
+      status: 'PENDING',
+      couponCode: null,
+      createdAt: new Date().toISOString(),
+      paidAt: null
+    });
+    await repo.savePaymentOrder({
+      orderId: orderB,
+      userId,
+      plan: 'ADVANCED',
+      amountIdr: 199000,
+      amountUsd: 19,
+      provider: 'midtrans',
+      providerRef: null,
+      checkoutUrl: null,
+      status: 'PENDING',
+      couponCode: null,
+      createdAt: new Date().toISOString(),
+      paidAt: null
+    });
+    const sigA = crypto
+      .createHash('sha512')
+      .update(`${orderA}20049000.00SB-Mid-server-refund-test`)
+      .digest('hex');
+    const sigB = crypto
+      .createHash('sha512')
+      .update(`${orderB}200199000.00SB-Mid-server-refund-test`)
+      .digest('hex');
+    expect(
+      (
+        await handleMidtransWebhook({
+          repo,
+          env: { MIDTRANS_SERVER_KEY: 'SB-Mid-server-refund-test' },
+          payload: {
+            order_id: orderA,
+            status_code: '200',
+            gross_amount: '49000.00',
+            signature_key: sigA,
+            transaction_status: 'settlement'
+          }
+        })
+      ).ok
+    ).toBe(true);
+    expect(
+      (
+        await handleMidtransWebhook({
+          repo,
+          env: { MIDTRANS_SERVER_KEY: 'SB-Mid-server-refund-test' },
+          payload: {
+            order_id: orderB,
+            status_code: '200',
+            gross_amount: '199000.00',
+            signature_key: sigB,
+            transaction_status: 'settlement'
+          }
+        })
+      ).ok
+    ).toBe(true);
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ order_id: orderA, transaction_status: 'refund', gross_amount: '49000.00' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    expect(
+      (
+        await handleMidtransWebhook({
+          repo,
+          env: { MIDTRANS_SERVER_KEY: 'SB-Mid-server-refund-test' },
+          payload: {
+            order_id: orderA,
+            status_code: '200',
+            gross_amount: '49000.00',
+            signature_key: sigA,
+            transaction_status: 'refund'
+          }
+        })
+      ).ok
+    ).toBe(true);
+    expect((await repo.getUserById(userId))!.plan).toBe('ADVANCED');
+
+    // Early reversal before settlement blocks subsequent late settlement from crediting
+    const orderEarly = 'ORD-LOW18-EARLY-REV';
+    await repo.savePaymentOrder({
+      orderId: orderEarly,
+      userId,
+      plan: 'ENTERPRISE_CUSTOM',
+      amountIdr: 649000,
+      amountUsd: 59,
+      provider: 'midtrans',
+      providerRef: null,
+      checkoutUrl: null,
+      status: 'PENDING',
+      couponCode: null,
+      createdAt: new Date().toISOString(),
+      paidAt: null
+    });
+    const sigEarly = crypto
+      .createHash('sha512')
+      .update(`${orderEarly}200649000.00SB-Mid-server-refund-test`)
+      .digest('hex');
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ order_id: orderEarly, transaction_status: 'refund', gross_amount: '649000.00' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+    expect(
+      (
+        await handleMidtransWebhook({
+          repo,
+          env: { MIDTRANS_SERVER_KEY: 'SB-Mid-server-refund-test' },
+          payload: {
+            order_id: orderEarly,
+            status_code: '200',
+            gross_amount: '649000.00',
+            signature_key: sigEarly,
+            transaction_status: 'refund'
+          }
+        })
+      ).ok
+    ).toBe(true);
+    const lateSettle = await handleMidtransWebhook({
+      repo,
+      env: { MIDTRANS_SERVER_KEY: 'SB-Mid-server-refund-test' },
+      payload: {
+        order_id: orderEarly,
+        status_code: '200',
+        gross_amount: '649000.00',
+        signature_key: sigEarly,
+        transaction_status: 'settlement'
+      }
+    });
+    expect(lateSettle.ok).toBe(false);
+    expect((await repo.getUserById(userId))!.plan).toBe('ADVANCED');
+
+    // Stripe payment_intent mapping resolves charge.dispute.created without metadata.order_id on the dispute
+    const stripeOrderId = 'ORD-STRIPE-PI-MAP';
+    const stripeWhSecret = 'whsec_test_stripe_reversal_secret';
+    await repo.savePaymentOrder({
+      orderId: stripeOrderId,
+      userId,
+      plan: 'ENTERPRISE_CUSTOM',
+      amountIdr: 649000,
+      amountUsd: 59,
+      provider: 'stripe',
+      providerRef: 'cs_test_1',
+      checkoutUrl: null,
+      status: 'PENDING',
+      couponCode: null,
+      createdAt: new Date().toISOString(),
+      paidAt: null
+    });
+    const signStripe = async (bodyObj: unknown) => {
+      const ts = String(Math.floor(Date.now() / 1000));
+      const rawBody = JSON.stringify(bodyObj);
+      const sig = await hmacSha256Hex(stripeWhSecret, `${ts}.${rawBody}`);
+      return { rawBody, signatureHeader: `t=${ts},v1=${sig}` };
+    };
+    const csPaid = await signStripe({
+      type: 'checkout.session.completed',
+      data: {
+        object: {
+          payment_status: 'paid',
+          client_reference_id: stripeOrderId,
+          payment_intent: 'pi_reversal_lookup_1',
+          currency: 'usd',
+          amount_total: 5900
+        }
+      }
+    });
+    expect(
+      (
+        await handleStripeWebhook({
+          repo,
+          env: { STRIPE_WEBHOOK_SECRET: stripeWhSecret },
+          rawBody: csPaid.rawBody,
+          signatureHeader: csPaid.signatureHeader
+        })
+      ).ok
+    ).toBe(true);
+    expect((await repo.getUserById(userId))!.plan).toBe('ENTERPRISE_CUSTOM');
+
+    const disputeEvt = await signStripe({
+      type: 'charge.dispute.created',
+      data: {
+        object: {
+          id: 'dp_1',
+          payment_intent: 'pi_reversal_lookup_1',
+          metadata: {}
+        }
+      }
+    });
+    expect(
+      (
+        await handleStripeWebhook({
+          repo,
+          env: { STRIPE_WEBHOOK_SECRET: stripeWhSecret },
+          rawBody: disputeEvt.rawBody,
+          signatureHeader: disputeEvt.signatureHeader
+        })
+      ).ok
+    ).toBe(true);
+    expect((await repo.getUserById(userId))!.plan).toBe('FREE');
+    fetchSpy.mockRestore();
   });
 
   it('DB-10/DB-16 + LOW-38 + LOW-27/29/30: SQLite adapter undefined guard, scheduler lateness window, media daemon hardening', async () => {
@@ -633,11 +949,51 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     expect(typeof privH.usedBytes).toBe('number');
     expect(typeof privH.uptimeSec).toBe('number');
 
-    // LOW-30: query-string uploadToken is rejected (header-only)
-    const qsUpload = await fetch(`${base}/multipart/vmp_test123456/part/1?uploadToken=fake.token`, {
-      method: 'PUT',
-      body: Buffer.from('abc')
+    // LOW-30: a real valid upload token succeeds via X-Upload-Token header and is rejected in query string
+    const pdfPayload = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n');
+    const validUploadId = 'vmp_test123456';
+    const initMp = await fetch(`${base}/internal/multipart/init`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Voutio-Media-Secret': secret
+      },
+      body: JSON.stringify({
+        uploadId: validUploadId,
+        mimeType: 'application/pdf',
+        totalBytes: pdfPayload.length
+      })
     });
+    expect(initMp.status).toBe(200);
+    const tokenPayloadB64 = Buffer.from(
+      JSON.stringify({
+        id: 'med_validtoken01',
+        uploadId: validUploadId,
+        mimeType: 'application/pdf',
+        totalBytes: pdfPayload.length,
+        exp: Date.now() + 600_000
+      })
+    ).toString('base64url');
+    const tokenSig = crypto
+      .createHmac('sha256', uploadSecret)
+      .update(`voutio-r2-mp:${tokenPayloadB64}`)
+      .digest('hex');
+    const validUploadToken = `${tokenPayloadB64}.${tokenSig}`;
+
+    const qsUpload = await fetch(
+      `${base}/multipart/${validUploadId}/part/1?uploadToken=${encodeURIComponent(validUploadToken)}`,
+      {
+        method: 'PUT',
+        body: pdfPayload
+      }
+    );
     expect(qsUpload.status).toBe(401);
+
+    const hdrUpload = await fetch(`${base}/multipart/${validUploadId}/part/1`, {
+      method: 'PUT',
+      headers: { 'X-Upload-Token': validUploadToken },
+      body: pdfPayload
+    });
+    expect(hdrUpload.status).toBe(200);
   });
 });

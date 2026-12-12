@@ -320,42 +320,95 @@ export async function runScheduledJobs(
 
     // LOW-38: Do not blast severely overdue posts all at once after prolonged downtime unless
     // the post already has an in-flight provider job/retry receipt.
-    const rawMaxLateHours = env?.MAX_SCHEDULE_LATENESS_HOURS;
-    const parsedMaxLateHours =
-      rawMaxLateHours !== undefined && rawMaxLateHours.trim() !== '' ? Number(rawMaxLateHours) : 24;
-    const maxLatenessMs =
-      Number.isFinite(parsedMaxLateHours) && parsedMaxLateHours > 0
-        ? parsedMaxLateHours * 3600 * 1000
-        : 0;
+    const rawMaxLateHours = env?.MAX_SCHEDULE_LATENESS_HOURS?.trim();
+    let effectiveMaxLateHours = 24;
+    if (rawMaxLateHours !== undefined && rawMaxLateHours !== '') {
+      const parsed = Number(rawMaxLateHours);
+      if (parsed === 0) {
+        effectiveMaxLateHours = 0;
+      } else if (Number.isFinite(parsed) && parsed > 0) {
+        effectiveMaxLateHours = parsed;
+      } else {
+        console.warn(
+          `[scheduler] ignoring invalid MAX_SCHEDULE_LATENESS_HOURS="${rawMaxLateHours}"; keeping default 24h limit.`
+        );
+      }
+    }
+    const maxLatenessMs = effectiveMaxLateHours > 0 ? effectiveMaxLateHours * 3600 * 1000 : 0;
     const hasActiveDeliveryState = (post.deliveryResults ?? []).some(
       (d) => d.status === 'PROCESSING' || d.status === 'RETRY' || d.status === 'PUBLISHED'
     );
     if (maxLatenessMs > 0 && nowMs - dueMs > maxLatenessMs && !hasActiveDeliveryState) {
-      await runAtomicUserMutation(
+      const missedOutcome = await runAtomicUserMutation(
         repo,
         due.userId,
         (fresh) => {
           const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
-          if (!targetPost || targetPost.status !== 'SCHEDULED') return { save: false, value: false };
+          if (!targetPost || targetPost.status !== 'SCHEDULED') {
+            return { save: false, value: { markedFailed: false } };
+          }
+          const liveBrand = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId && !b.deleted);
+          if (!liveBrand) {
+            return { save: false, value: { markedFailed: false } };
+          }
+          const liveDueIso = zonedLocalToUtcIso(targetPost.scheduledAt, liveBrand.timezone || 'UTC');
+          const liveDueMs = liveDueIso ? Date.parse(liveDueIso) : Number.NaN;
+          const liveActiveDelivery = (targetPost.deliveryResults ?? []).some(
+            (d) => d.status === 'PROCESSING' || d.status === 'RETRY' || d.status === 'PUBLISHED'
+          );
+          if (!Number.isFinite(liveDueMs) || nowMs - liveDueMs <= maxLatenessMs || liveActiveDelivery) {
+            return { save: false, value: { markedFailed: false } };
+          }
           targetPost.status = 'FAILED';
-          targetPost.notes = `Missed scheduled window (more than ${parsedMaxLateHours}h overdue); review and reschedule manually.`;
+          targetPost.notes = `Missed scheduled window (more than ${effectiveMaxLateHours}h overdue); review and reschedule manually.`;
           fresh.workspace.notifications.unshift({
             id: `ntf-missed-${targetPost.id}-${nowMs}`,
             blogId: targetPost.blogId,
             title: 'Scheduled post missed its window',
-            body: `"${targetPost.text.slice(0, 64)}" was more than ${parsedMaxLateHours}h overdue and was not published automatically. Review and reschedule it in Planner.`,
+            body: `"${targetPost.text.slice(0, 64)}" was more than ${effectiveMaxLateHours}h overdue and was not published automatically. Review and reschedule it in Planner.`,
             category: 'unread',
             createdAt: nowIso,
             read: false
           });
           fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
-          return { save: true, value: true };
+          return { save: true, value: { markedFailed: true } };
         },
         { hydration: { chunks: ['plannerPosts'] } }
       );
-      await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
-      estStmts += 14;
-      failedCount += 1;
+      estStmts += 13;
+      let latest = missedOutcome?.user ?? null;
+      let claimReleased = !latest;
+      for (let attempt = 0; latest && attempt < 3; attempt += 1) {
+        const livePost = latest.workspace.plannerPosts.find((p) => p.id === due.postId);
+        const liveBrand = latest.workspace.brands.find((b) => b.blogId === livePost?.blogId && !b.deleted);
+        const nextAt =
+          livePost?.status === 'SCHEDULED' && liveBrand
+            ? zonedLocalToUtcIso(livePost.scheduledAt, liveBrand.timezone || 'UTC')
+            : null;
+        const releaseStatus = nextAt ? 'SCHEDULED' : livePost?.status === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED';
+        const finalized = await repo.finalizeScheduledPost(
+          due.postId,
+          claimToken,
+          releaseStatus,
+          nextAt ?? undefined,
+          latest.version ?? 0
+        );
+        estStmts += 1;
+        if (finalized !== false) {
+          claimReleased = true;
+          break;
+        }
+        if (attempt === 2 || (isGlobalCron && estStmts + 4 + flowReserve > stmtBudget)) break;
+        latest = await repo.getUserById(due.userId, { chunks: ['plannerPosts'] });
+        estStmts += 2;
+      }
+      if (!claimReleased && missedOutcome?.user) {
+        await repo.releaseScheduledPostClaimFromCommittedPost(due.postId, claimToken);
+        estStmts += 1;
+      }
+      if (missedOutcome?.value?.markedFailed) {
+        failedCount += 1;
+      }
       continue;
     }
 
@@ -656,8 +709,27 @@ export async function runScheduledJobs(
         { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
       );
     } catch (persistErr) {
-      console.error('[scheduler] failed to persist scheduled post outcome; reconciling claim from committed post:', due.postId, persistErr);
-      await repo.releaseScheduledPostClaimFromCommittedPost(due.postId, claimToken).catch(() => undefined);
+      const hasUnrecordedOutboundSend = res.deliveryResults.some(
+        (d) => d.status === 'PUBLISHED' || d.status === 'PROCESSING'
+      );
+      if (hasUnrecordedOutboundSend) {
+        // An external provider accepted or started publishing, but the durable receipt write failed.
+        // Do NOT release back to SCHEDULED (that would duplicate the live post on the next tick);
+        // hold as FAILED in scheduled_posts for manual reconciliation while logging the failure.
+        console.error(
+          '[scheduler] failed to persist accepted provider delivery receipts; holding scheduled row to prevent duplicate publish:',
+          due.postId,
+          persistErr
+        );
+        await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED').catch(() => undefined);
+      } else {
+        console.error(
+          '[scheduler] failed to persist non-published outcome; reconciling claim from committed post:',
+          due.postId,
+          persistErr
+        );
+        await repo.releaseScheduledPostClaimFromCommittedPost(due.postId, claimToken).catch(() => undefined);
+      }
       estStmts += 1;
       failedCount += 1;
       continue;
