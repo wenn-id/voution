@@ -1,9 +1,11 @@
 import { createRouter, createWebHistory } from 'vue-router';
+import { setUnauthorizedHandler } from '@/services/api';
 import { trackAttributionEvent } from '@/services/attribution';
 import { useAppStore } from '@/stores/appStore';
 
 import { BRAND_NAME, resolveLiveOrigin } from '@/config/brand';
-import LandingView from '@/views/LandingView.vue';
+
+const LandingView = () => import('@/views/LandingView.vue');
 
 const PricingView = () => import('@/views/PricingView.vue');
 const DocsView = () => import('@/views/DocsView.vue');
@@ -269,6 +271,20 @@ router.afterEach((to, _from, failure) => {
   if (!SENSITIVE_TELEMETRY_PREFIXES.some((prefix) => to.path.startsWith(prefix))) {
     trackAttributionEvent('route_view', to.path);
   }
+});
+
+let unauthorizedRedirectInFlight = false;
+setUnauthorizedHandler((url) => {
+  if (url.startsWith('/api/v2/auth/') || url === '/api/admin/userstatus') return;
+  const currentRoute = router.currentRoute.value;
+  if (currentRoute.meta.public || unauthorizedRedirectInFlight) return;
+  unauthorizedRedirectInFlight = true;
+  useAppStore().clearLocalSession();
+  router
+    .push({ path: '/login', query: { next: currentRoute.fullPath } })
+    .finally(() => {
+      unauthorizedRedirectInFlight = false;
+    });
 });
 
 export default router;

@@ -481,8 +481,8 @@ export async function exchangeOAuthCallback(params: {
   let accessToken = '';
   let refreshToken: string | null = null;
   let expiresInSec: number | null = 3600;
-  let accountId = `${params.network}-${Date.now()}`;
-  let accountHandle = `@${params.network}_connected`;
+  let accountId = '';
+  let accountHandle = '';
   let initialFollowers: number | null = null;
   let googleAdsLoginCustomerId: string | null = null;
 
@@ -1051,6 +1051,16 @@ export async function exchangeOAuthCallback(params: {
     };
   }
 
+  if (!accountId.trim()) {
+    return {
+      error: `Could not verify the connected ${params.network} account identity. Reconnect and grant profile permissions.`,
+      popup: isPopup
+    };
+  }
+  if (!accountHandle.trim()) {
+    accountHandle = accountId;
+  }
+
   const nowIso = new Date().toISOString();
   const expiresAt =
     expiresInSec !== null && expiresInSec > 0 ? new Date(Date.now() + expiresInSec * 1000).toISOString() : null;
@@ -1154,6 +1164,7 @@ export async function verifyAndConnectRealChannel(params: {
   const rawToken = (params.accessToken || '').trim();
   const rawHandle = (params.handle || '').trim();
   const rawAccountId = (params.accountId || '').trim();
+
   const nowIso = new Date().toISOString();
 
   let verifiedAccountId = rawAccountId;
@@ -1322,7 +1333,7 @@ export async function verifyAndConnectRealChannel(params: {
         }
         verifiedAccountId = ch.id;
         verifiedHandle = ch.snippet?.customUrl || ch.snippet?.title || rawHandle;
-        storedToken = `apikey:${apiKey}`;
+        storedToken = rawToken.startsWith('AIza') ? `apikey:${apiKey}` : 'apikey:platform';
         authMode = 'api_key';
         initialFollowers = returnedNumber(ch.statistics?.subscriberCount) ?? null;
       } else if (rawToken) {

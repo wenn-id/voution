@@ -2,7 +2,7 @@
   "name": "voution",
   "private": true,
   "version": "1.0.0",
-  "description": "AI-ready multi-platform social analytics, 11-channel publishing, and 6-gate human-approved Remote MCP on Cloudflare Edge",
+  "description": "AI-ready multi-platform social analytics, 11-channel publishing, and 6-gate human-approved Remote MCP (Oracle VPS primary with Cloudflare Edge standby)",
   "homepage": "https://voution.com",
   "license": "UNLICENSED",
   "repository": {
@@ -17,7 +17,7 @@
     "build": "vue-tsc --noEmit && npm run check:vps && vite build",
     "check:vps": "tsc -p tsconfig.vps.json",
     "cf:deploy": "node scripts/cloudflare-deploy.mjs",
-    "cf:dev": "npm run build && npx wrangler dev",
+    "cf:dev": "npm run build && npx --yes wrangler@4.173.1 dev",
     "preview": "vite preview --port 4173",
     "test": "vitest run",
     "test:ui": "vitest run tests/ui --coverage"
@@ -25,6 +25,9 @@
   "dependencies": {
     "@fastify/cookie": "^11.0.2",
     "@fastify/cors": "^10.0.1",
+    "@fontsource/inter": "5.3.2",
+    "@fontsource/plus-jakarta-sans": "5.3.1",
+    "@fontsource/roboto-mono": "5.3.1",
     "fastify": "^5.2.1",
     "pinia": "^2.3.0",
     "three": "^0.187.0",
@@ -41,6 +44,7 @@
     "jsdom": "31.2.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
+    "vite": "6.4.6",
     "vitest": "^5.1.2",
     "vue-tsc": "^3.3.14"
   },

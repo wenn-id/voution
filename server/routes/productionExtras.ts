@@ -27,6 +27,7 @@ import {
   formatMaskedApiTokenPrefix,
   generateTotpSecret,
   hashStoredToken,
+  hmacSha256Hex,
   isNonAuthenticableApiToken,
   randomToken,
   sha256Hex,
@@ -137,6 +138,7 @@ import {
   type Brand,
   type CampaignDashboardItem,
   type CompetitorProfile,
+  type CouponItem,
   type InboxChannelSubtype,
   type InboxHandoffStatus,
   type KnowledgeBaseEntry,
@@ -700,8 +702,7 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { uploadId, partNumber: partStr } = req.params as { uploadId: string; partNumber: string };
-    const q = (req.query ?? {}) as { uploadToken?: string };
-    const token = req.headers?.['x-upload-token'] || q.uploadToken;
+    const token = typeof req.headers?.['x-upload-token'] === 'string' ? req.headers['x-upload-token'] : undefined;
     const claims = await verifyMultipartUploadToken(token, uploadId, req.env);
     if (!claims) {
       reply.code(401);
@@ -1152,6 +1153,102 @@ export function registerProductionExtraRoutes(
     return { __redirectUrl: res.redirectUrl } satisfies RedirectHttpPayload;
   });
 
+  const verifyMetaSignedRequest = async (
+    signedRequest: string,
+    secrets: string[]
+  ): Promise<{ user_id?: string; algorithm?: string; issued_at?: number } | null> => {
+    const parts = signedRequest.trim().split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const [encodedSig, encodedPayload] = parts;
+    const decodeBase64Url = (input: string): Uint8Array | null => {
+      try {
+        const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
+        const binary = atob(padded);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        return bytes;
+      } catch {
+        return null;
+      }
+    };
+    const sigBytes = decodeBase64Url(encodedSig);
+    const payloadBytes = decodeBase64Url(encodedPayload);
+    if (!sigBytes || sigBytes.length !== 32 || !payloadBytes) return null;
+    let sigHex = '';
+    for (let i = 0; i < sigBytes.length; i += 1) sigHex += sigBytes[i].toString(16).padStart(2, '0');
+    let parsed: { user_id?: string; algorithm?: string; issued_at?: number };
+    try {
+      parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as typeof parsed;
+    } catch {
+      return null;
+    }
+    if (parsed.algorithm && String(parsed.algorithm).toUpperCase() !== 'HMAC-SHA256') {
+      return null;
+    }
+    for (const secret of secrets) {
+      if (!secret) continue;
+      const expectedHex = (await hmacSha256Hex(secret, encodedPayload)).toLowerCase();
+      if (timingSafeEqualStr(sigHex, expectedHex)) {
+        return parsed;
+      }
+    }
+    return null;
+  };
+
+  // Meta App Review compliance callbacks (INFO-05): Deauthorize & Data Deletion
+  app.post('/api/v2/webhooks/meta/deauthorize', async (req, reply) => {
+    const meta = await repo.getGlobalMeta();
+    const secrets = [
+      req.env?.META_APP_SECRET || '',
+      resolveProviderCredentials('meta', req.env, meta).clientSecret || '',
+      resolveProviderCredentials('facebook_login', req.env, meta).clientSecret || '',
+      resolveProviderCredentials('instagram', req.env, meta).clientSecret || ''
+    ].filter(Boolean);
+    if (secrets.length === 0) {
+      reply.code(503);
+      return { error: 'Meta app secret is not configured.' };
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { signed_request?: unknown };
+    const signedReq = typeof body.signed_request === 'string' ? body.signed_request : '';
+    const parsed = signedReq ? await verifyMetaSignedRequest(signedReq, secrets) : null;
+    if (!parsed) {
+      reply.code(401);
+      return { error: 'Invalid Meta signed_request.' };
+    }
+    return {
+      ok: true,
+      deauthorized: true,
+      providerUserId: typeof parsed.user_id === 'string' ? parsed.user_id : null
+    };
+  });
+
+  app.post('/api/v2/webhooks/meta/data-deletion', async (req, reply) => {
+    const meta = await repo.getGlobalMeta();
+    const secrets = [
+      req.env?.META_APP_SECRET || '',
+      resolveProviderCredentials('meta', req.env, meta).clientSecret || '',
+      resolveProviderCredentials('facebook_login', req.env, meta).clientSecret || '',
+      resolveProviderCredentials('instagram', req.env, meta).clientSecret || ''
+    ].filter(Boolean);
+    if (secrets.length === 0) {
+      reply.code(503);
+      return { error: 'Meta app secret is not configured.' };
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { signed_request?: unknown };
+    const signedReq = typeof body.signed_request === 'string' ? body.signed_request : '';
+    const parsed = signedReq ? await verifyMetaSignedRequest(signedReq, secrets) : null;
+    if (!parsed) {
+      reply.code(401);
+      return { error: 'Invalid Meta signed_request.' };
+    }
+    const confirmationCode = randomToken('mdd', 10);
+    const origin = getRequestOrigin(req);
+    return {
+      url: `${origin}/legal/data-deletion?code=${encodeURIComponent(confirmationCode)}`,
+      confirmation_code: confirmationCode
+    };
+  });
+
   // Meta / Social Webhook Verification & Event Ingestion (Fail-Closed)
   app.get('/api/v2/webhooks/:network', async (req, reply) => {
     const q = (req.query ?? {}) as Record<string, string | undefined>;
@@ -1198,7 +1295,11 @@ export function registerProductionExtraRoutes(
           'META_APP_SECRET is not configured in Cloudflare secrets or Backoffice OAuth2 Providers. Webhook ingestion is disabled.'
       };
     }
-    const rawBody = req.rawBody || JSON.stringify(req.body ?? {});
+    if (typeof req.rawBody !== 'string' || !req.rawBody) {
+      reply.code(400);
+      return { error: 'Raw webhook payload is required for signature verification.' };
+    }
+    const rawBody = req.rawBody;
     const sigHeader = req.headers?.['x-hub-signature-256'];
     const valid = await verifyWebhookSignature(resolvedMetaSecret, rawBody, sigHeader);
     if (!valid) {
@@ -3105,6 +3206,15 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/inbox/threads/:id/draft-ai', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:ai:draft:${user.userId}`,
+      maxHits: 20,
+      windowSeconds: 60,
+      message: 'Too many AI draft requests. Please wait a minute before trying again.'
+    });
+    if (rl) return rl;
     const meta = await repo.getGlobalMeta();
     if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_AI_TEXT')) {
       reply.code(403);
@@ -3112,6 +3222,8 @@ export function registerProductionExtraRoutes(
     }
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { instruction?: string; autoFlagHandoff?: boolean };
+    const customInstruction =
+      typeof body.instruction === 'string' ? body.instruction.trim().slice(0, 500) : undefined;
     const found = await findWorkspaceOwnerForItem(repo, user, (owner) => {
       const hit = owner.workspace.inboxThreads.find((t) => t.id === id);
       return hit ? { item: hit, blogId: hit.blogId } : null;
@@ -3134,7 +3246,7 @@ export function registerProductionExtraRoutes(
       thread: found.item,
       knowledge,
       config,
-      customInstruction: body.instruction
+      customInstruction
     });
 
     if (draft.suggestHandoff && body.autoFlagHandoff === true) {
@@ -3690,12 +3802,12 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Valid task status is required.' };
     }
-    if ((body.status === 'APPROVED' || body.releaseUnfinishedReservation) && auth.authMethod === 'api_token') {
+    if (auth.authMethod === 'api_token') {
       reply.code(403);
       return {
         code: 'HUMAN_SESSION_REQUIRED',
         error:
-          'Approvals and reservation reconciliation require a signed-in human browser session. API tokens and AI agents cannot self-approve or release review tasks.'
+          'Review task decisions and reservation reconciliation require a signed-in human browser session. API tokens and AI agents cannot mutate review tasks.'
       };
     }
     const found = await findWorkspaceOwnerForItem(
@@ -4520,6 +4632,16 @@ export function registerProductionExtraRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
+    if (!canMutateBrandRole(access.role)) {
+      const {
+        trackingKey: _tk,
+        alertConfig: _ac,
+        alertLedger: _al,
+        metaAdsSyncCursor: _cursor,
+        ...safeBrand
+      } = access.brand;
+      return { data: safeBrand };
+    }
     return { data: access.brand };
   });
 
@@ -4547,17 +4669,58 @@ export function registerProductionExtraRoutes(
             value: { status: 403 as const, error: 'White Label report branding requires Enterprise Custom plan.' }
           };
         }
-        if (typeof body.name === 'string' && body.name.trim()) brand.name = body.name.trim();
-        if (typeof body.timezone === 'string') brand.timezone = body.timezone;
-        if (typeof body.currency === 'string') brand.currency = body.currency;
-        if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim();
+        if (typeof body.name === 'string' && body.name.trim()) brand.name = body.name.trim().slice(0, 120);
+        if (typeof body.timezone === 'string') brand.timezone = body.timezone.trim().slice(0, 80);
+        if (typeof body.currency === 'string') brand.currency = body.currency.trim().toUpperCase().slice(0, 8);
+        if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim().slice(0, 255);
         if (body.engagementRatioMode === 'REACH' || body.engagementRatioMode === 'FOLLOWERS') {
           brand.engagementRatioMode = body.engagementRatioMode;
         }
-        if (Array.isArray(body.tags)) brand.tags = body.tags;
-        if (body.whiteLabel) brand.whiteLabel = { ...brand.whiteLabel, ...body.whiteLabel };
-        if (body.aiConfig) brand.aiConfig = { ...brand.aiConfig, ...body.aiConfig };
-        if (body.integrations) brand.integrations = { ...brand.integrations, ...body.integrations };
+        if (Array.isArray(body.tags)) {
+          brand.tags = body.tags
+            .filter((t): t is string => typeof t === 'string')
+            .map((t) => t.trim().slice(0, 40))
+            .filter(Boolean)
+            .slice(0, 30);
+        }
+        if (body.whiteLabel && typeof body.whiteLabel === 'object' && !Array.isArray(body.whiteLabel)) {
+          const wl = body.whiteLabel as Partial<Brand['whiteLabel']>;
+          brand.whiteLabel = {
+            enabled: typeof wl.enabled === 'boolean' ? wl.enabled : brand.whiteLabel.enabled,
+            logoText: typeof wl.logoText === 'string' ? wl.logoText.trim().slice(0, 80) : brand.whiteLabel.logoText,
+            primaryColor:
+              typeof wl.primaryColor === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(wl.primaryColor.trim())
+                ? wl.primaryColor.trim()
+                : brand.whiteLabel.primaryColor,
+            footerNote:
+              typeof wl.footerNote === 'string' ? wl.footerNote.trim().slice(0, 240) : brand.whiteLabel.footerNote
+          };
+        }
+        if (body.aiConfig && typeof body.aiConfig === 'object' && !Array.isArray(body.aiConfig)) {
+          const ai = body.aiConfig as Partial<Brand['aiConfig']>;
+          brand.aiConfig = {
+            tone: typeof ai.tone === 'string' ? ai.tone.trim().slice(0, 120) : brand.aiConfig.tone,
+            targetAudience:
+              typeof ai.targetAudience === 'string'
+                ? ai.targetAudience.trim().slice(0, 300)
+                : brand.aiConfig.targetAudience,
+            brandVoice:
+              typeof ai.brandVoice === 'string' ? ai.brandVoice.trim().slice(0, 600) : brand.aiConfig.brandVoice,
+            bannedWords:
+              typeof ai.bannedWords === 'string' ? ai.bannedWords.trim().slice(0, 400) : brand.aiConfig.bannedWords
+          };
+        }
+        if (body.integrations && typeof body.integrations === 'object' && !Array.isArray(body.integrations)) {
+          const intg = body.integrations as Partial<Brand['integrations']>;
+          brand.integrations = {
+            canva: typeof intg.canva === 'boolean' ? intg.canva : brand.integrations.canva,
+            googleDrive: typeof intg.googleDrive === 'boolean' ? intg.googleDrive : brand.integrations.googleDrive,
+            slack: typeof intg.slack === 'boolean' ? intg.slack : brand.integrations.slack,
+            zapier: typeof intg.zapier === 'boolean' ? intg.zapier : brand.integrations.zapier,
+            adobeExpress: typeof intg.adobeExpress === 'boolean' ? intg.adobeExpress : brand.integrations.adobeExpress,
+            lookerStudio: typeof intg.lookerStudio === 'boolean' ? intg.lookerStudio : brand.integrations.lookerStudio
+          };
+        }
         return { save: true, value: { status: 200 as const, brand } };
       },
       { initialUser: access.owner }
@@ -5049,7 +5212,11 @@ export function registerProductionExtraRoutes(
       return { ok: true };
     }
     if (provider === 'stripe') {
-      const rawBody = req.rawBody || JSON.stringify(req.body ?? {});
+      if (typeof req.rawBody !== 'string' || !req.rawBody) {
+        reply.code(400);
+        return { error: 'Raw webhook payload is required for Stripe signature verification.' };
+      }
+      const rawBody = req.rawBody;
       const res = await handleStripeWebhook({
         repo,
         env: req.env,
@@ -5710,6 +5877,27 @@ export function registerProductionExtraRoutes(
     };
   });
 
+  const ALLOWED_FEATURE_FLAGS = new Set<string>([
+    'HIDE_HASHTAG_TRACKER',
+    'ENABLE_AI_TEXT',
+    'ENABLE_STUDIO',
+    'ENABLE_FLOWS',
+    'ENABLE_BACKOFFICE'
+  ]);
+
+  const logBackofficeAudit = (adminUserId: number, action: string, detail: Record<string, unknown>) => {
+    console.info(
+      JSON.stringify({
+        level: 'info',
+        event: 'backoffice_mutation',
+        adminUserId,
+        action,
+        at: new Date().toISOString(),
+        ...detail
+      })
+    );
+  };
+
   app.put('/api/v2/backoffice/oauth-apps', async (req, reply) => {
     const guard = await requireAdminSession(req, reply, repo);
     if (!guard.ok) return guard.response;
@@ -5725,32 +5913,37 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Invalid OAuth provider.' };
     }
-    const meta = await repo.getGlobalMeta();
-    if (!meta.oauthAppConfig) meta.oauthAppConfig = {};
-
-    if (body.clear) {
-      delete meta.oauthAppConfig[body.provider];
-    } else {
-      const prevPair = meta.oauthAppConfig[body.provider];
-      const hasConfigIdInput = body.provider === 'meta' && typeof body.configId === 'string';
+    const providerKey = body.provider;
+    const outcome = await repo.updateGlobalMeta<
+      { ok: true } | { ok: false; status: number; error: string }
+    >((meta) => {
+      if (!meta.oauthAppConfig) meta.oauthAppConfig = {};
+      if (body.clear) {
+        delete meta.oauthAppConfig[providerKey];
+        return { save: true, value: { ok: true as const } };
+      }
+      const prevPair = meta.oauthAppConfig[providerKey];
+      const hasConfigIdInput = providerKey === 'meta' && typeof body.configId === 'string';
       const trimmedConfigId = hasConfigIdInput ? body.configId!.trim() : undefined;
       if (trimmedConfigId && !/^[A-Za-z0-9_-]{4,64}$/.test(trimmedConfigId)) {
-        reply.code(400);
-        return { error: 'Invalid Meta Unified Login Config ID format.' };
+        return {
+          save: false,
+          value: { ok: false as const, status: 400, error: 'Invalid Meta Unified Login Config ID format.' }
+        };
       }
       const nextConfigId =
-        body.provider === 'meta'
+        providerKey === 'meta'
           ? hasConfigIdInput
             ? trimmedConfigId || undefined
             : prevPair?.configId
           : undefined;
 
       const envConfigured =
-        body.provider === 'meta' && resolveProviderCredentials('meta', req.env, null).source === 'env';
+        providerKey === 'meta' && resolveProviderCredentials('meta', req.env, null).source === 'env';
       const nextId = (body.clientId || '').trim() || (prevPair?.clientId || '').trim();
       const nextSecret = (body.clientSecret || '').trim() || (prevPair?.clientSecret || '').trim();
 
-      if (body.provider === 'meta' && envConfigured && (!nextId || !nextSecret)) {
+      if (providerKey === 'meta' && envConfigured && (!nextId || !nextSecret)) {
         if (nextConfigId) {
           meta.oauthAppConfig.meta = {
             clientId: '',
@@ -5762,19 +5955,25 @@ export function registerProductionExtraRoutes(
         }
       } else {
         if (!nextId || !nextSecret) {
-          reply.code(400);
-          return { error: 'Both Client ID and Client Secret are required.' };
+          return {
+            save: false,
+            value: { ok: false as const, status: 400, error: 'Both Client ID and Client Secret are required.' }
+          };
         }
-        meta.oauthAppConfig[body.provider] = {
+        meta.oauthAppConfig[providerKey] = {
           clientId: nextId,
           clientSecret: nextSecret,
           ...(nextConfigId ? { configId: nextConfigId } : {})
         };
       }
+      return { save: true, value: { ok: true as const } };
+    });
+    if (!outcome.value.ok) {
+      reply.code(outcome.value.status);
+      return { error: outcome.value.error };
     }
-
-    await repo.saveGlobalMeta(meta);
-    return { ok: true, provider: body.provider };
+    logBackofficeAudit(guard.user.userId, 'oauth_apps_update', { provider: providerKey, cleared: Boolean(body.clear) });
+    return { ok: true, provider: providerKey };
   });
 
   app.get('/api/v2/backoffice/ai-provider', async (req, reply) => {
@@ -5795,12 +5994,14 @@ export function registerProductionExtraRoutes(
       apiKey?: string;
       clear?: boolean;
     };
-    const meta = await repo.getGlobalMeta();
 
     if (body.clear) {
-      delete meta.aiProviderConfig;
-      await repo.saveGlobalMeta(meta);
-      return { ok: true, data: summarizeEffectiveAiConfig(req.env, meta) };
+      const cleared = await repo.updateGlobalMeta((meta) => {
+        delete meta.aiProviderConfig;
+        return { save: true, value: true };
+      });
+      logBackofficeAudit(guard.user.userId, 'ai_provider_clear', {});
+      return { ok: true, data: summarizeEffectiveAiConfig(req.env, cleared.meta) };
     }
 
     const provider = body.provider;
@@ -5837,37 +6038,56 @@ export function registerProductionExtraRoutes(
       }
     }
 
-    const prev = meta.aiProviderConfig;
-    const incomingKey = (body.apiKey || '').trim();
-    const preservedAdminKey = prev?.provider === provider ? (prev.apiKey || '').trim() : '';
-    if (provider === 'openai_compatible' && !incomingKey &&
-        !matchesAiBase(cleanBaseUrl, preservedAdminKey ? prev?.baseUrl : req.env?.OPENAI_BASE_URL)) {
-      reply.code(400);
-      return { error: 'Enter a new API key when changing the provider URL.' };
+    const outcome = await repo.updateGlobalMeta<
+      { ok: true } | { ok: false; status: number; error: string }
+    >((meta) => {
+      const prev = meta.aiProviderConfig;
+      const incomingKey = (body.apiKey || '').trim();
+      const preservedAdminKey = prev?.provider === provider ? (prev.apiKey || '').trim() : '';
+      if (
+        provider === 'openai_compatible' &&
+        !incomingKey &&
+        !matchesAiBase(cleanBaseUrl, preservedAdminKey ? prev?.baseUrl : req.env?.OPENAI_BASE_URL)
+      ) {
+        return {
+          save: false,
+          value: { ok: false as const, status: 400, error: 'Enter a new API key when changing the provider URL.' }
+        };
+      }
+      const nextAdminKey = incomingKey || preservedAdminKey;
+      const hasEnvKey =
+        provider === 'gemini'
+          ? Boolean(req.env?.GEMINI_API_KEY?.trim())
+          : Boolean(req.env?.OPENAI_API_KEY?.trim());
+
+      if (!nextAdminKey && !hasEnvKey) {
+        return {
+          save: false,
+          value: {
+            ok: false as const,
+            status: 400,
+            error: 'API key is required because no server environment key is configured for this provider.'
+          }
+        };
+      }
+
+      meta.aiProviderConfig = {
+        provider,
+        ...(provider === 'openai_compatible'
+          ? { baseUrl: cleanBaseUrl, reasoningEffort: cleanReasoning }
+          : {}),
+        model: cleanModel,
+        ...(nextAdminKey ? { apiKey: nextAdminKey } : {}),
+        updatedAt: new Date().toISOString()
+      };
+      return { save: true, value: { ok: true as const } };
+    });
+    if (!outcome.value.ok) {
+      reply.code(outcome.value.status);
+      return { error: outcome.value.error };
     }
-    const nextAdminKey = incomingKey || preservedAdminKey;
-    const hasEnvKey =
-      provider === 'gemini'
-        ? Boolean(req.env?.GEMINI_API_KEY?.trim())
-        : Boolean(req.env?.OPENAI_API_KEY?.trim());
-
-    if (!nextAdminKey && !hasEnvKey) {
-      reply.code(400);
-      return { error: 'API key is required because no server environment key is configured for this provider.' };
-    }
-
-    meta.aiProviderConfig = {
-      provider,
-      ...(provider === 'openai_compatible'
-        ? { baseUrl: cleanBaseUrl, reasoningEffort: cleanReasoning }
-        : {}),
-      model: cleanModel,
-      ...(nextAdminKey ? { apiKey: nextAdminKey } : {}),
-      updatedAt: new Date().toISOString()
-    };
-
-    await repo.saveGlobalMeta(meta);
-    return { ok: true, data: summarizeEffectiveAiConfig(req.env, meta) };
+    logBackofficeAudit(guard.user.userId, 'ai_provider_update', { provider, model: cleanModel });
+    return { ok: true, data: summarizeEffectiveAiConfig(req.env, outcome.meta) };
   });
 
   app.post('/api/v2/backoffice/ai-provider/models', async (req, reply) => {
@@ -5894,8 +6114,11 @@ export function registerProductionExtraRoutes(
     try {
       if (provider === 'gemini') {
         const res = await fetchWithTimeout(
-          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-          { method: 'GET' },
+          'https://generativelanguage.googleapis.com/v1beta/models',
+          {
+            method: 'GET',
+            headers: { 'x-goog-api-key': apiKey }
+          },
           12000
         );
         if (!res.ok) {
@@ -5991,10 +6214,13 @@ export function registerProductionExtraRoutes(
       if (provider === 'gemini') {
         const model = resolveGeminiModel((body.model || '').trim() || summary.model);
         const res = await fetchWithTimeout(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey
+            },
             body: JSON.stringify({
               contents: [{ role: 'user', parts: [{ text: 'Reply with exactly: OK' }] }]
             })
@@ -6131,34 +6357,49 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Invalid coupon planTarget. Use ALL, STARTER, ADVANCED, or CUSTOM.' };
     }
-    const meta = await repo.getGlobalMeta();
-    const coupon = {
-      id: randomToken('cpn', 4),
-      code: body.code.trim().toUpperCase(),
-      discountPct: Math.min(100, Math.max(5, Number(body.discountPct) || 20)),
-      planTarget: normalizedPlanTarget,
-      redemptions: 0,
-      maxRedemptions: 100,
-      active: true
-    };
-    meta.coupons.unshift(coupon);
-    await repo.saveGlobalMeta(meta);
-    return { data: coupon };
+    const normalizedCode = body.code.trim().toUpperCase().slice(0, 40);
+    const created = await repo.updateGlobalMeta<
+      { ok: true; coupon: CouponItem } | { ok: false; error: string }
+    >((meta) => {
+      if (meta.coupons.some((c) => c.code.trim().toUpperCase() === normalizedCode)) {
+        return { save: false, value: { ok: false as const, error: `Coupon code "${normalizedCode}" already exists.` } };
+      }
+      const coupon = {
+        id: randomToken('cpn', 4),
+        code: normalizedCode,
+        discountPct: Math.min(100, Math.max(5, Number(body.discountPct) || 20)),
+        planTarget: normalizedPlanTarget,
+        redemptions: 0,
+        maxRedemptions: 100,
+        active: true
+      };
+      meta.coupons.unshift(coupon);
+      return { save: true, value: { ok: true as const, coupon } };
+    });
+    if (!created.value.ok) {
+      reply.code(409);
+      return { error: created.value.error };
+    }
+    logBackofficeAudit(guard.user.userId, 'coupon_create', { code: normalizedCode, planTarget: normalizedPlanTarget });
+    return { data: created.value.coupon };
   });
 
   app.patch('/api/v2/backoffice/coupons/:id', async (req, reply) => {
     const guard = await requireAdminSession(req, reply, repo);
     if (!guard.ok) return guard.response;
     const { id } = req.params as { id: string };
-    const meta = await repo.getGlobalMeta();
-    const coupon = meta.coupons.find((c) => c.id === id);
-    if (!coupon) {
+    const toggled = await repo.updateGlobalMeta((meta) => {
+      const coupon = meta.coupons.find((c) => c.id === id);
+      if (!coupon) return { save: false, value: null };
+      coupon.active = !coupon.active;
+      return { save: true, value: { ...coupon } };
+    });
+    if (!toggled.value) {
       reply.code(404);
       return { error: 'Coupon not found.' };
     }
-    coupon.active = !coupon.active;
-    await repo.saveGlobalMeta(meta);
-    return { data: coupon };
+    logBackofficeAudit(guard.user.userId, 'coupon_toggle', { couponId: id, active: toggled.value.active });
+    return { data: toggled.value };
   });
 
   app.patch('/api/v2/backoffice/users/:userId', async (req, reply) => {
@@ -6187,6 +6428,7 @@ export function registerProductionExtraRoutes(
       return { error: 'You cannot remove your own ADMIN role.' };
     }
 
+    let demotedFromAdmin = false;
     if (body.role === 'ADMIN') {
       if (!target.emailVerified) {
         reply.code(400);
@@ -6196,6 +6438,7 @@ export function registerProductionExtraRoutes(
       }
       applyAdminEntitlements(target);
     } else if (body.role === 'USER') {
+      demotedFromAdmin = target.role === 'ADMIN';
       target.role = 'USER';
       target.workspace.user.role = 'USER';
       target.workspace.user.features.ENABLE_BACKOFFICE = false;
@@ -6228,6 +6471,16 @@ export function registerProductionExtraRoutes(
     }
 
     await repo.saveUser(target);
+    if (demotedFromAdmin) {
+      await repo.deleteUserSessions(target.userId);
+    }
+    logBackofficeAudit(admin.userId, 'user_update', {
+      targetUserId: target.userId,
+      role: target.role,
+      plan: target.plan,
+      status: target.status,
+      sessionsRevoked: demotedFromAdmin || body.status === 'SUSPENDED'
+    });
     return {
       data: {
         userId: target.userId,
@@ -6245,10 +6498,16 @@ export function registerProductionExtraRoutes(
     const guard = await requireAdminSession(req, reply, repo);
     if (!guard.ok) return guard.response;
     const { key } = req.params as { key: string };
-    const meta = await repo.getGlobalMeta();
-    meta.featureFlags[key] = !meta.featureFlags[key];
-    await repo.saveGlobalMeta(meta);
-    return { data: meta.featureFlags };
+    if (!ALLOWED_FEATURE_FLAGS.has(key)) {
+      reply.code(400);
+      return { error: `Unknown feature flag "${key}".` };
+    }
+    const updated = await repo.updateGlobalMeta((meta) => {
+      meta.featureFlags[key] = !meta.featureFlags[key];
+      return { save: true, value: { ...meta.featureFlags } };
+    });
+    logBackofficeAudit(guard.user.userId, 'feature_flag_toggle', { key, enabled: Boolean(updated.value[key]) });
+    return { data: updated.value };
   });
 
   app.post('/api/v2/backoffice/restore-brand/:blogId', async (req, reply) => {

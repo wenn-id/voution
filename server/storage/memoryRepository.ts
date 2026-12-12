@@ -314,8 +314,14 @@ export class MemoryPlatformRepository implements PlatformRepository {
       }
 
       const pos = this.data.users.findIndex((u) => u.userId === copy.userId);
-      if (pos < 0 && this.data.users.some((u) => u.email.trim().toLowerCase() === copy.email)) {
+      if (this.data.users.some((u) => u.userId !== copy.userId && u.email.trim().toLowerCase() === copy.email)) {
         throw new Error('Email already registered.');
+      }
+      if (
+        !isNonAuthenticableApiToken(copy.apiToken) &&
+        this.data.users.some((u) => u.userId !== copy.userId && u.apiToken === copy.apiToken)
+      ) {
+        throw new Error('API token already assigned to another account.');
       }
       if (pos >= 0) {
         const currentVersion =
@@ -382,8 +388,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
           domain: brand.websiteDomain || null,
           updatedAt: now
         };
-        if (existingIdx >= 0) this.data.brandsIndex[existingIdx] = idxRow;
-        else this.data.brandsIndex.push(idxRow);
+        if (existingIdx >= 0) {
+          if (this.data.brandsIndex[existingIdx].userId === copy.userId) {
+            this.data.brandsIndex[existingIdx] = idxRow;
+          }
+        } else {
+          this.data.brandsIndex.push(idxRow);
+        }
       }
 
       this.data.publicSmartlinks = this.data.publicSmartlinks.filter((s) => s.userId !== copy.userId);
@@ -611,6 +622,15 @@ export class MemoryPlatformRepository implements PlatformRepository {
     const hit = this.data.passwordResets.find((r) => r.tokenHash === tokenHash);
     if (hit) {
       hit.used = true;
+      await this.flush();
+    }
+  }
+
+  async deleteUserPasswordResets(userId: number): Promise<void> {
+    await this.ensureReady();
+    const prevLen = this.data.passwordResets.length;
+    this.data.passwordResets = this.data.passwordResets.filter((r) => r.userId !== userId);
+    if (this.data.passwordResets.length !== prevLen) {
       await this.flush();
     }
   }
@@ -1826,7 +1846,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async claimPaymentOrderFulfillment(
     orderId: string,
-    staleSeconds = 60
+    staleSeconds = 60,
+    explicitClaimToken?: string
   ): Promise<'claimed' | 'already_paid' | 'in_progress' | 'not_found'> {
     await this.ensureReady();
     const order = this.data.paymentOrders.find((p) => p.orderId === orderId);
@@ -1846,15 +1867,25 @@ export class MemoryPlatformRepository implements PlatformRepository {
     }
     this.data.billingFulfillmentLocks.push({
       orderId,
-      claimToken: randomToken('clm', 10),
+      claimToken: explicitClaimToken?.trim() || randomToken('clm', 10),
       claimedAt: nowIso
     });
     await this.flush();
     return 'claimed';
   }
 
-  async completePaymentOrderFulfillment(orderId: string, paidAt: string): Promise<void> {
+  async completePaymentOrderFulfillment(
+    orderId: string,
+    paidAt: string,
+    claimToken?: string
+  ): Promise<boolean> {
     await this.ensureReady();
+    if (claimToken) {
+      const lock = (this.data.billingFulfillmentLocks ?? []).find(
+        (l) => l.orderId === orderId && l.claimToken === claimToken
+      );
+      if (!lock) return false;
+    }
     const order = this.data.paymentOrders.find((p) => p.orderId === orderId);
     if (order) {
       order.status = 'PAID';
@@ -1865,11 +1896,12 @@ export class MemoryPlatformRepository implements PlatformRepository {
       }
     }
     if (this.data.billingFulfillmentLocks) {
-      this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter(
-        (l) => l.orderId !== orderId
+      this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter((l) =>
+        claimToken ? !(l.orderId === orderId && l.claimToken === claimToken) : l.orderId !== orderId
       );
     }
     await this.flush();
+    return true;
   }
 
   async failPendingPaymentOrder(orderId: string, status: 'FAILED' | 'EXPIRED'): Promise<string | null> {
@@ -1884,11 +1916,11 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return order.couponCode;
   }
 
-  async releasePaymentOrderFulfillment(orderId: string): Promise<void> {
+  async releasePaymentOrderFulfillment(orderId: string, claimToken?: string): Promise<void> {
     await this.ensureReady();
     if (this.data.billingFulfillmentLocks) {
-      this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter(
-        (l) => l.orderId !== orderId
+      this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter((l) =>
+        claimToken ? !(l.orderId === orderId && l.claimToken === claimToken) : l.orderId !== orderId
       );
       await this.flush();
     }
@@ -2261,6 +2293,24 @@ export class MemoryPlatformRepository implements PlatformRepository {
     next.invoices = [];
     this.data.globalMeta = next;
     await this.flush();
+  }
+
+  async updateGlobalMeta<T>(
+    mutator: (meta: PlatformGlobalMeta) => { save: boolean; value: T } | Promise<{ save: boolean; value: T }>
+  ): Promise<{ meta: PlatformGlobalMeta; value: T }> {
+    await this.ensureReady();
+    return this.withPersistLock(async () => {
+      const copy = JSON.parse(JSON.stringify(this.data.globalMeta)) as PlatformGlobalMeta;
+      copy.invoices = [];
+      const outcome = await mutator(copy);
+      if (!outcome.save) {
+        return { meta: copy, value: outcome.value };
+      }
+      copy.invoices = [];
+      this.data.globalMeta = copy;
+      await this.flushUnlocked();
+      return { meta: copy, value: outcome.value };
+    });
   }
 
   async incrementApiCallCounter(): Promise<number> {

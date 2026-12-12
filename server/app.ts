@@ -197,7 +197,13 @@ export async function buildApp(
   });
   await app.register(cookie);
 
-  app.setErrorHandler((err, _req, reply) => {
+  const redactLogMessage = (raw: string): string =>
+    raw
+      .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+      .replace(/((?:token|secret|password|api_?key|authorization|cookie)\s*[=:]\s*)[^\s&;,]+/gi, '$1[REDACTED]')
+      .slice(0, 400);
+
+  app.setErrorHandler((err, req, reply) => {
     if (err instanceof WorkspaceConflictError) {
       return reply.code(409).send({ error: err.message });
     }
@@ -205,6 +211,20 @@ export async function buildApp(
       return reply.code(503).send({ code: err.code, error: err.message });
     }
     const status = (err as { statusCode?: number }).statusCode || 500;
+    if (status >= 500) {
+      const pathOnly = (req.url || '/').split('?')[0];
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'http_unhandled_error',
+          method: req.method,
+          path: pathOnly,
+          status,
+          errorName: err instanceof Error ? err.name : 'Error',
+          message: redactLogMessage(err instanceof Error ? err.message : String(err))
+        })
+      );
+    }
     return reply.code(status).send({
       error: status >= 500 ? 'Internal server error.' : (err as Error).message
     });

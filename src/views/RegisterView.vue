@@ -92,6 +92,7 @@ import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
 import { apiRequest } from '@/services/api';
 import { trackAttributionEvent } from '@/services/attribution';
 import { useAppStore } from '@/stores/appStore';
+import { mapOAuthErrorMessage } from '@/utils/safeRedirect';
 
 const route = useRoute();
 const router = useRouter();
@@ -114,7 +115,7 @@ const referralCode = computed(() =>
 
 onMounted(() => {
   if (typeof route.query.oauthError === 'string' && route.query.oauthError.trim()) {
-    errorMsg.value = route.query.oauthError.trim();
+    errorMsg.value = mapOAuthErrorMessage(route.query.oauthError);
     const cleanedQuery = { ...route.query };
     delete cleanedQuery.oauthError;
     router.replace({ query: cleanedQuery }).catch(() => undefined);

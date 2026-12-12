@@ -313,6 +313,8 @@ export interface UserProfile {
   emailVerified?: boolean;
   /** True once this account has ever verified an email address (distinguishes email-change reverification from never-verified pre-squatted accounts). */
   emailEverVerified?: boolean;
+  /** Expiry timestamp (ISO 8601) for the current pending email verification token (LOW-06). */
+  verificationTokenExpiresAt?: string | null;
   role?: 'ADMIN' | 'USER';
   validUntil: string;
   brandLimit: number;
@@ -324,6 +326,8 @@ export interface UserProfile {
   apiTokenLastUsedAt?: string | null;
   apiTokenExpiresAt?: string | null;
   totpEnabled: boolean;
+  /** Last accepted 30-second TOTP counter step to prevent replay within the validity window (LOW-03). */
+  lastTotpStep?: number | null;
   approvedMcpScopes: string[];
   socialIdentities?: LinkedSocialIdentity[];
   notificationPrefs?: {
@@ -1792,6 +1796,11 @@ export interface EdgeEnv {
   TURNSTILE_SECRET_KEY?: string;
   TURNSTILE_HOSTNAMES?: string;
   APP_REVISION?: string;
+  NODE_ENV?: string;
+  ALLOW_LOCAL_ORIGINS?: string;
+  MEDIA_UPLOAD_TOKEN_SECRET?: string;
+  ENABLE_WORKER_CRON?: string;
+  MAX_SCHEDULE_LATENESS_HOURS?: string;
 }
 
 export class WorkspaceConflictError extends Error {
@@ -2140,6 +2149,7 @@ export interface PlatformRepository {
   createPasswordReset(reset: PasswordResetRow): Promise<void>;
   getPasswordReset(tokenHash: string): Promise<PasswordResetRow | null>;
   markPasswordResetUsed(tokenHash: string): Promise<void>;
+  deleteUserPasswordResets(userId: number): Promise<void>;
 
   createInvitation(inv: InvitationRow, memberId?: string): Promise<void>;
   getInvitation(token: string): Promise<InvitationRow | null>;
@@ -2367,11 +2377,16 @@ export interface PlatformRepository {
   listUserPaymentOrders(userId: number): Promise<PaymentOrderRow[]>;
   claimPaymentOrderFulfillment(
     orderId: string,
-    staleSeconds?: number
+    staleSeconds?: number,
+    claimToken?: string
   ): Promise<'claimed' | 'already_paid' | 'in_progress' | 'not_found'>;
-  completePaymentOrderFulfillment(orderId: string, paidAt: string): Promise<void>;
+  completePaymentOrderFulfillment(
+    orderId: string,
+    paidAt: string,
+    claimToken?: string
+  ): Promise<boolean>;
   failPendingPaymentOrder(orderId: string, status: 'FAILED' | 'EXPIRED'): Promise<string | null>;
-  releasePaymentOrderFulfillment(orderId: string): Promise<void>;
+  releasePaymentOrderFulfillment(orderId: string, claimToken?: string): Promise<void>;
   reserveCouponRedemption(params: {
     code: string;
     orderId: string;
@@ -2383,6 +2398,9 @@ export interface PlatformRepository {
 
   getGlobalMeta(): Promise<PlatformGlobalMeta>;
   saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void>;
+  updateGlobalMeta<T>(
+    mutator: (meta: PlatformGlobalMeta) => { save: boolean; value: T } | Promise<{ save: boolean; value: T }>
+  ): Promise<{ meta: PlatformGlobalMeta; value: T }>;
   incrementApiCallCounter(): Promise<number>;
   checkRateLimit(bucketKey: string, maxHits: number, windowSeconds: number): Promise<RateLimitResult>;
   /**

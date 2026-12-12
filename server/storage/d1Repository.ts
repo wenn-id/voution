@@ -550,7 +550,15 @@ const SCHEMA_STATEMENTS = [
     inbox_recorded INTEGER NOT NULL DEFAULT 0,
     sent_at TEXT NOT NULL
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_flow_delivery_receipts_unrecorded ON flow_delivery_receipts(inbox_recorded, sent_at)`
+  `CREATE INDEX IF NOT EXISTS idx_flow_delivery_receipts_unrecorded ON flow_delivery_receipts(inbox_recorded, sent_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_invitations_email ON invitations(email)`,
+  `CREATE INDEX IF NOT EXISTS idx_brands_user ON brands_index(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_media_blog ON media_assets(blog_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_payment_orders_user ON payment_orders(user_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_users_verification_token ON users(verification_token) WHERE verification_token IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_public_smartlinks_user ON public_smartlinks(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_public_studio_reports_user ON public_studio_reports(user_id)`
 ];
 
 function defaultGlobalMeta(): PlatformGlobalMeta {
@@ -3408,6 +3416,11 @@ export class D1PlatformRepository implements PlatformRepository {
     await this.db.prepare('UPDATE password_resets SET used = 1 WHERE token_hash = ?').bind(tokenHash).run();
   }
 
+  async deleteUserPasswordResets(userId: number): Promise<void> {
+    await this.ensureReady();
+    await this.db.prepare('DELETE FROM password_resets WHERE user_id = ?').bind(userId).run();
+  }
+
   async createInvitation(inv: InvitationRow, memberId?: string): Promise<void> {
     await this.ensureReady();
     const storedToken = await hashStoredToken(inv.token);
@@ -5424,13 +5437,14 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async claimPaymentOrderFulfillment(
     orderId: string,
-    staleSeconds = 60
+    staleSeconds = 60,
+    explicitClaimToken?: string
   ): Promise<'claimed' | 'already_paid' | 'in_progress' | 'not_found'> {
     await this.ensureReady();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
-    const claimToken = randomToken('clm', 10);
+    const claimToken = explicitClaimToken?.trim() || randomToken('clm', 10);
 
     const results = await this.db.batch([
       this.db
@@ -5459,8 +5473,36 @@ export class D1PlatformRepository implements PlatformRepository {
     return 'in_progress';
   }
 
-  async completePaymentOrderFulfillment(orderId: string, paidAt: string): Promise<void> {
+  async completePaymentOrderFulfillment(
+    orderId: string,
+    paidAt: string,
+    claimToken?: string
+  ): Promise<boolean> {
     await this.ensureReady();
+    if (claimToken) {
+      const guard = `EXISTS (SELECT 1 FROM billing_fulfillment_locks WHERE order_id = ? AND claim_token = ?)`;
+      const results = await this.db.batch([
+        this.db
+          .prepare(
+            `UPDATE payment_orders SET status = 'PAID', paid_at = ?
+             WHERE order_id = ? AND ${guard}
+             RETURNING order_id`
+          )
+          .bind(paidAt, orderId, orderId, claimToken),
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO coupon_redemptions (order_id, coupon_code, user_id, created_at)
+             SELECT order_id, coupon_code, user_id, ? FROM payment_orders
+             WHERE order_id = ? AND coupon_code IS NOT NULL AND ${guard}`
+          )
+          .bind(paidAt, orderId, orderId, claimToken),
+        this.db
+          .prepare('DELETE FROM billing_fulfillment_locks WHERE order_id = ? AND claim_token = ?')
+          .bind(orderId, claimToken)
+      ]);
+      const updated = (results[0] as { results?: unknown[] } | undefined)?.results?.length ?? 0;
+      return updated > 0;
+    }
     await this.db.batch([
       this.db
         .prepare("UPDATE payment_orders SET status = 'PAID', paid_at = ? WHERE order_id = ?")
@@ -5472,6 +5514,7 @@ export class D1PlatformRepository implements PlatformRepository {
       ).bind(paidAt, orderId),
       this.db.prepare('DELETE FROM billing_fulfillment_locks WHERE order_id = ?').bind(orderId)
     ]);
+    return true;
   }
 
   async failPendingPaymentOrder(orderId: string, status: 'FAILED' | 'EXPIRED'): Promise<string | null> {
@@ -5489,8 +5532,15 @@ export class D1PlatformRepository implements PlatformRepository {
     return (update as { results?: Array<{ coupon_code: string | null }> }).results?.[0]?.coupon_code ?? null;
   }
 
-  async releasePaymentOrderFulfillment(orderId: string): Promise<void> {
+  async releasePaymentOrderFulfillment(orderId: string, claimToken?: string): Promise<void> {
     await this.ensureReady();
+    if (claimToken) {
+      await this.db
+        .prepare('DELETE FROM billing_fulfillment_locks WHERE order_id = ? AND claim_token = ?')
+        .bind(orderId, claimToken)
+        .run();
+      return;
+    }
     await this.db.prepare('DELETE FROM billing_fulfillment_locks WHERE order_id = ?').bind(orderId).run();
   }
 
@@ -5678,8 +5728,7 @@ export class D1PlatformRepository implements PlatformRepository {
     return meta;
   }
 
-  async saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void> {
-    await this.ensureReady();
+  private async serializeGlobalMetaForStorage(meta: PlatformGlobalMeta): Promise<string> {
     const toStore: PlatformGlobalMeta = JSON.parse(JSON.stringify(meta));
     // Never re-insert historical invoices on unrelated settings saves (use repo.recordInvoice directly)
     toStore.invoices = [];
@@ -5700,10 +5749,48 @@ export class D1PlatformRepository implements PlatformRepository {
         { requireKey: this.requireEncryptionKey }
       );
     }
+    return JSON.stringify(toStore);
+  }
+
+  async saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void> {
+    await this.ensureReady();
+    const payload = await this.serializeGlobalMetaForStorage(meta);
     await this.db
       .prepare("INSERT OR REPLACE INTO platform_meta (key, value_json) VALUES ('global', ?)")
-      .bind(JSON.stringify(toStore))
+      .bind(payload)
       .run();
+  }
+
+  async updateGlobalMeta<T>(
+    mutator: (meta: PlatformGlobalMeta) => { save: boolean; value: T } | Promise<{ save: boolean; value: T }>
+  ): Promise<{ meta: PlatformGlobalMeta; value: T }> {
+    await this.ensureReady();
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const rawRow = await this.db
+        .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
+        .first<{ value_json: string }>();
+      const prevJson = rawRow?.value_json ?? null;
+      const meta = await this.getGlobalMeta();
+      const outcome = await mutator(meta);
+      if (!outcome.save) {
+        return { meta, value: outcome.value };
+      }
+      const nextJson = await this.serializeGlobalMetaForStorage(meta);
+      if (prevJson === null) {
+        const inserted = await this.db
+          .prepare("INSERT OR IGNORE INTO platform_meta (key, value_json) VALUES ('global', ?) RETURNING key")
+          .bind(nextJson)
+          .first<{ key: string }>();
+        if (inserted) return { meta, value: outcome.value };
+      } else {
+        const updated = await this.db
+          .prepare("UPDATE platform_meta SET value_json = ? WHERE key = 'global' AND value_json = ? RETURNING key")
+          .bind(nextJson, prevJson)
+          .first<{ key: string }>();
+        if (updated) return { meta, value: outcome.value };
+      }
+    }
+    throw new Error('Global settings were updated concurrently. Please retry.');
   }
 
   async incrementApiCallCounter(): Promise<number> {
@@ -5822,7 +5909,9 @@ export class D1PlatformRepository implements PlatformRepository {
     // event, and materialises their additive facts in the same atomic batch (see webEventFacts.ts).
     const fullCutoffIso = resolveRetentionWindow(nowMs, webEventRetentionDays, null).cutoffIso;
 
-    // Count all 5 retention targets in ONE single SQL statement (saving 4 D1 queries per prune)
+    const thirtyDaysAgoIso = new Date(nowMs - 30 * 86400 * 1000).toISOString();
+
+    // Count all retention targets in ONE single SQL statement so empty tables do not burn D1 statement budget
     const counts = await this.db
       .prepare(
         `SELECT
@@ -5831,10 +5920,23 @@ export class D1PlatformRepository implements PlatformRepository {
            (SELECT COUNT(*) FROM oauth_states WHERE created_at <= ?) AS oa,
            (SELECT COUNT(*) FROM web_events WHERE created_at < ?) AS we,
            (SELECT COUNT(*) FROM rate_limits WHERE reset_at <= ?) AS rl,
-           (SELECT MIN(created_at) FROM web_events) AS oldest`
+           (SELECT MIN(created_at) FROM web_events) AS oldest,
+           (SELECT COUNT(*) FROM invitations WHERE status != 'PENDING' OR created_at <= ?) AS inv,
+           (SELECT COUNT(*) FROM pending_flow_deliveries WHERE status IN ('SENT', 'FAILED') AND updated_at <= ?) AS pfd,
+           (SELECT COUNT(*) FROM flow_delivery_receipts WHERE inbox_recorded = 1 AND sent_at <= ?) AS fdr`
       )
-      .bind(nowIso, nowIso, oauthCutoffIso, fullCutoffIso, nowMs)
-      .first<{ s: number; pr: number; oa: number; we: number; rl: number; oldest: string | null }>();
+      .bind(nowIso, nowIso, oauthCutoffIso, fullCutoffIso, nowMs, thirtyDaysAgoIso, thirtyDaysAgoIso, thirtyDaysAgoIso)
+      .first<{
+        s: number;
+        pr: number;
+        oa: number;
+        we: number;
+        rl: number;
+        oldest: string | null;
+        inv: number;
+        pfd: number;
+        fdr: number;
+      }>();
     const retention = resolveRetentionWindow(nowMs, webEventRetentionDays, counts?.oldest ?? null);
     const webCutoffIso = retention.windowEndIso;
     let deletedWebEvents = Number(counts?.we ?? 0);
@@ -5848,9 +5950,8 @@ export class D1PlatformRepository implements PlatformRepository {
       deletedWebEvents = Number(batch?.we ?? 0);
     }
 
-    const thirtyDaysAgoIso = new Date(nowMs - 30 * 86400 * 1000).toISOString();
     const pruneStateJson = JSON.stringify({ lastPruneAt: nowIso, deferredTicks: 0 });
-    await this.withWebFactsTable(() => this.db.batch([
+    const pruneBatch = [
       this.db.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(nowIso),
       this.db.prepare('DELETE FROM password_resets WHERE used = 1 OR expires_at <= ?').bind(nowIso),
       this.db.prepare('DELETE FROM oauth_states WHERE created_at <= ?').bind(oauthCutoffIso),
@@ -5886,7 +5987,35 @@ export class D1PlatformRepository implements PlatformRepository {
         .prepare(
           "DELETE FROM scheduled_posts WHERE status IN ('PUBLISHED', 'FAILED') AND updated_at <= ?"
         )
-        .bind(thirtyDaysAgoIso),
+        .bind(thirtyDaysAgoIso)
+    ];
+    if (Number(counts?.inv ?? 0) > 0) {
+      pruneBatch.push(
+        this.db
+          .prepare(
+            "DELETE FROM invitation_links WHERE token IN (SELECT token FROM invitations WHERE status != 'PENDING' OR created_at <= ?)"
+          )
+          .bind(thirtyDaysAgoIso),
+        this.db
+          .prepare("DELETE FROM invitations WHERE status != 'PENDING' OR created_at <= ?")
+          .bind(thirtyDaysAgoIso)
+      );
+    }
+    if (Number(counts?.pfd ?? 0) > 0) {
+      pruneBatch.push(
+        this.db
+          .prepare("DELETE FROM pending_flow_deliveries WHERE status IN ('SENT', 'FAILED') AND updated_at <= ?")
+          .bind(thirtyDaysAgoIso)
+      );
+    }
+    if (Number(counts?.fdr ?? 0) > 0) {
+      pruneBatch.push(
+        this.db
+          .prepare('DELETE FROM flow_delivery_receipts WHERE inbox_recorded = 1 AND sent_at <= ?')
+          .bind(thirtyDaysAgoIso)
+      );
+    }
+    pruneBatch.push(
       // One statement: the prune state is replaced, the history watermark is written only once.
       this.db
         .prepare(
@@ -5895,7 +6024,8 @@ export class D1PlatformRepository implements PlatformRepository {
              CASE WHEN excluded.key = 'retention_prune_v1' THEN excluded.value_json ELSE platform_meta.value_json END`
         )
         .bind(pruneStateJson, JSON.stringify({ retainedFromIso: retention.retainedFromIso }))
-    ]));
+    );
+    await this.withWebFactsTable(() => this.db.batch(pruneBatch));
 
     return {
       deletedSessions: Number(counts?.s ?? 0),

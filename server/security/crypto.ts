@@ -68,14 +68,36 @@ export async function hmacSha256Hex(secret: string, payload: string): Promise<st
   return bytesToHex(new Uint8Array(sig));
 }
 
-export async function hashPassword(
+export const MIN_PASSWORD_LENGTH = 10;
+export const MAX_PASSWORD_LENGTH = 128;
+export const LEGACY_PBKDF2_ITERATIONS = 100_000;
+// Cloudflare Workers WebCrypto caps PBKDF2 at 100,000 iterations; versioned marker enables future bumps.
+export const DEFAULT_PBKDF2_ITERATIONS = 100_000;
+const PASSWORD_HASH_PREFIX = 'pbkdf2_sha256$';
+const DUMMY_SALT_HEX = '0123456789abcdef0123456789abcdef';
+
+export function validatePasswordPolicy(password: string): { ok: true } | { ok: false; error: string } {
+  if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH) {
+    return { ok: false, error: `Password must contain at least ${MIN_PASSWORD_LENGTH} characters.` };
+  }
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    return { ok: false, error: `Password must not exceed ${MAX_PASSWORD_LENGTH} characters.` };
+  }
+  return { ok: true };
+}
+
+export function needsPasswordRehash(storedHash: string): boolean {
+  if (!storedHash.startsWith(PASSWORD_HASH_PREFIX)) return true;
+  const parts = storedHash.split('$');
+  const iter = Number(parts[1]);
+  return !Number.isFinite(iter) || iter < DEFAULT_PBKDF2_ITERATIONS;
+}
+
+async function derivePbkdf2Hex(
   password: string,
-  existingSaltHex?: string
-): Promise<{ hashHex: string; saltHex: string }> {
-  const saltBytes = existingSaltHex
-    ? hexToBytes(existingSaltHex)
-    : globalThis.crypto.getRandomValues(new Uint8Array(16));
-  const saltHex = bytesToHex(saltBytes);
+  saltBytes: Uint8Array,
+  iterations: number
+): Promise<string> {
   const keyMaterial = await globalThis.crypto.subtle.importKey(
     'raw',
     new TextEncoder().encode(password),
@@ -87,14 +109,27 @@ export async function hashPassword(
     {
       name: 'PBKDF2',
       salt: saltBytes as BufferSource,
-      iterations: 100_000,
+      iterations,
       hash: 'SHA-256'
     },
     keyMaterial,
     256
   );
+  return bytesToHex(new Uint8Array(derived));
+}
+
+export async function hashPassword(
+  password: string,
+  existingSaltHex?: string,
+  iterations = DEFAULT_PBKDF2_ITERATIONS
+): Promise<{ hashHex: string; saltHex: string }> {
+  const saltBytes = existingSaltHex
+    ? hexToBytes(existingSaltHex)
+    : globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const saltHex = bytesToHex(saltBytes);
+  const digestHex = await derivePbkdf2Hex(password, saltBytes, iterations);
   return {
-    hashHex: bytesToHex(new Uint8Array(derived)),
+    hashHex: `${PASSWORD_HASH_PREFIX}${iterations}$${digestHex}`,
     saltHex
   };
 }
@@ -104,9 +139,27 @@ export async function verifyPassword(
   expectedHashHex: string,
   saltHex: string
 ): Promise<boolean> {
-  if (!expectedHashHex || !saltHex) return false;
-  const computed = await hashPassword(password, saltHex);
-  return timingSafeEqualStr(computed.hashHex, expectedHashHex);
+  if (!expectedHashHex || !saltHex || typeof password !== 'string' || password.length > MAX_PASSWORD_LENGTH) {
+    return false;
+  }
+  const saltBytes = hexToBytes(saltHex);
+  if (expectedHashHex.startsWith(PASSWORD_HASH_PREFIX)) {
+    const parts = expectedHashHex.split('$');
+    const iter = Number(parts[1]);
+    const digest = parts[2] || '';
+    if (!Number.isInteger(iter) || iter < 10_000 || iter > 2_000_000 || !digest) {
+      return false;
+    }
+    const computed = await derivePbkdf2Hex(password, saltBytes, iter);
+    return timingSafeEqualStr(computed, digest);
+  }
+  const computed = await derivePbkdf2Hex(password, saltBytes, LEGACY_PBKDF2_ITERATIONS);
+  return timingSafeEqualStr(computed, expectedHashHex);
+}
+
+export async function verifyDummyPassword(password: string): Promise<void> {
+  const bounded = typeof password === 'string' ? password.slice(0, MAX_PASSWORD_LENGTH) : '';
+  await derivePbkdf2Hex(bounded || 'dummy-password-check', hexToBytes(DUMMY_SALT_HEX), DEFAULT_PBKDF2_ITERATIONS);
 }
 
 export function generateTotpSecret(byteLength = 20): string {
@@ -179,23 +232,38 @@ export async function generateCurrentTotpCode(
   return computeHotp(decodeBase32(secretBase32), counter);
 }
 
+export async function verifyTotpCodeWithStep(
+  secretBase32: string,
+  code: string,
+  windowSteps = 1,
+  nowMs = Date.now(),
+  minStepExclusive?: number | null
+): Promise<{ ok: boolean; step: number | null }> {
+  const cleanCode = code.trim();
+  if (!/^\d{6}$/.test(cleanCode) || !secretBase32) return { ok: false, step: null };
+  const secretBytes = decodeBase32(secretBase32);
+  const currentCounter = Math.floor(nowMs / 1000 / 30);
+  for (let offset = -windowSteps; offset <= windowSteps; offset += 1) {
+    const step = currentCounter + offset;
+    if (typeof minStepExclusive === 'number' && Number.isFinite(minStepExclusive) && step <= minStepExclusive) {
+      continue;
+    }
+    const candidate = await computeHotp(secretBytes, step);
+    if (timingSafeEqualStr(candidate, cleanCode)) {
+      return { ok: true, step };
+    }
+  }
+  return { ok: false, step: null };
+}
+
 export async function verifyTotpCode(
   secretBase32: string,
   code: string,
   windowSteps = 1,
   nowMs = Date.now()
 ): Promise<boolean> {
-  const cleanCode = code.trim();
-  if (!/^\d{6}$/.test(cleanCode) || !secretBase32) return false;
-  const secretBytes = decodeBase32(secretBase32);
-  const currentCounter = Math.floor(nowMs / 1000 / 30);
-  for (let offset = -windowSteps; offset <= windowSteps; offset += 1) {
-    const candidate = await computeHotp(secretBytes, currentCounter + offset);
-    if (timingSafeEqualStr(candidate, cleanCode)) {
-      return true;
-    }
-  }
-  return false;
+  const res = await verifyTotpCodeWithStep(secretBase32, code, windowSteps, nowMs);
+  return res.ok;
 }
 
 export function buildTotpUri(email: string, secretBase32: string): string {

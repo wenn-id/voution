@@ -1,8 +1,12 @@
 # Contributing to Voution
 
-Thank you for your interest in Voution. Please review [LICENSE](./LICENSE) before submitting code or opening derivative work.
+Voution is proprietary software licensed under **All Rights Reserved** (see [LICENSE](./LICENSE)).
 
-## Development Workflow
+## External Contributions & Licensing Policy
+
+This repository is source-available for transparency and security auditing, not open-source licensed for general redistribution. **Unsolicited external pull requests are not accepted** unless you have prior written maintainer approval and execute a Contributor License Agreement (CLA) assigning rights to the copyright holder. Bug reports and security disclosures are welcome via GitHub Issues or [SECURITY.md](./SECURITY.md).
+
+## Maintainer Development Workflow
 
 1. Install dependencies (Node.js 22 recommended):
    ```bash
@@ -14,9 +18,9 @@ Thank you for your interest in Voution. Please review [LICENSE](./LICENSE) befor
    ```
 3. Run verification checks before opening any pull request:
    ```bash
-   npx vue-tsc --noEmit
-   npx vite build
+   npm run build
    npm test
+   npm run test:ui
    ```
 
 ## Engineering Standards
@@ -25,5 +29,5 @@ Thank you for your interest in Voution. Please review [LICENSE](./LICENSE) befor
 - **Zero hardcoded secrets:** Never commit API keys, OAuth client secrets, webhook secrets, or `bm_live_*` tokens.
 - **CSS & dark mode hygiene:** Use semantic `--bm-*` CSS variables; do not add `:global([data-theme='dark'])` overrides inside Vue views.
 - **Boundary validation:** Validate auth, RBAC, tenant isolation, file magic bytes, and external URLs at every endpoint.
-- **Backwards-compatible D1 writes:** Keep existing worker bindings (`DB`, `AI`, `ASSETS`, optional `MEDIA_BUCKET`) and workspace JSON shapes non-breaking for existing tenants.
-- **Small, focused PRs:** One feature or fix per PR with matching Vitest coverage under `server/__tests__/`.
+- **Backwards-compatible SQLite / D1 writes:** Keep existing bindings (`DB`, `AI`, `ASSETS`, optional `MEDIA_BUCKET`), `SQLITE_DB_PATH` parity, and workspace JSON shapes non-breaking for existing tenants.
+- **Small, focused PRs:** One feature or fix per PR with matching Vitest coverage under `server/__tests__/` or `tests/ui/`.

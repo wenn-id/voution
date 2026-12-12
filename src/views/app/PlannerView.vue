@@ -1009,7 +1009,12 @@
                       v-for="(item, idx) in postForm.media.slice(0, 2)"
                       :key="`fb2-${idx}`"
                       class="vm-fb-tile"
+                      role="button"
+                      tabindex="0"
+                      :aria-label="`Preview slide ${idx + 1}`"
                       @click="previewSlideIndex = idx"
+                      @keydown.enter.prevent="previewSlideIndex = idx"
+                      @keydown.space.prevent="previewSlideIndex = idx"
                     >
                       <img v-if="mediaThumbSrc(item)" :src="mediaThumbSrc(item)" :alt="`Slide ${idx + 1}`" />
                       <span v-else class="vm-media-placeholder">{{ item.type }}</span>
@@ -1017,7 +1022,15 @@
                   </div>
                   <!-- 3 photos: 1 large left + 2 stacked right -->
                   <div v-else-if="postForm.media.length === 3" class="vm-fb-collage vm-fb-collage--3">
-                    <div class="vm-fb-tile vm-fb-tile--lead" @click="previewSlideIndex = 0">
+                    <div
+                      class="vm-fb-tile vm-fb-tile--lead"
+                      role="button"
+                      tabindex="0"
+                      aria-label="Preview slide 1"
+                      @click="previewSlideIndex = 0"
+                      @keydown.enter.prevent="previewSlideIndex = 0"
+                      @keydown.space.prevent="previewSlideIndex = 0"
+                    >
                       <img v-if="mediaThumbSrc(postForm.media[0])" :src="mediaThumbSrc(postForm.media[0])" alt="Slide 1" />
                     </div>
                     <div class="vm-fb-tile-stack">
@@ -1025,7 +1038,12 @@
                         v-for="(item, idx) in postForm.media.slice(1, 3)"
                         :key="`fb3-${idx}`"
                         class="vm-fb-tile"
+                        role="button"
+                        tabindex="0"
+                        :aria-label="`Preview slide ${idx + 2}`"
                         @click="previewSlideIndex = idx + 1"
+                        @keydown.enter.prevent="previewSlideIndex = idx + 1"
+                        @keydown.space.prevent="previewSlideIndex = idx + 1"
                       >
                         <img v-if="mediaThumbSrc(item)" :src="mediaThumbSrc(item)" :alt="`Slide ${idx + 2}`" />
                       </div>
@@ -1033,7 +1051,15 @@
                   </div>
                   <!-- 4+ photos: 1 large left + 3 stacked right (Meta Business Suite classic collage!) -->
                   <div v-else class="vm-fb-collage vm-fb-collage--4">
-                    <div class="vm-fb-tile vm-fb-tile--lead" @click="previewSlideIndex = 0">
+                    <div
+                      class="vm-fb-tile vm-fb-tile--lead"
+                      role="button"
+                      tabindex="0"
+                      aria-label="Preview slide 1"
+                      @click="previewSlideIndex = 0"
+                      @keydown.enter.prevent="previewSlideIndex = 0"
+                      @keydown.space.prevent="previewSlideIndex = 0"
+                    >
                       <img v-if="mediaThumbSrc(postForm.media[0])" :src="mediaThumbSrc(postForm.media[0])" alt="Slide 1" />
                     </div>
                     <div class="vm-fb-tile-stack vm-fb-tile-stack--3">
@@ -1041,7 +1067,12 @@
                         v-for="(item, idx) in postForm.media.slice(1, 4)"
                         :key="`fb4-${idx}`"
                         class="vm-fb-tile"
+                        role="button"
+                        tabindex="0"
+                        :aria-label="`Preview slide ${idx + 2}`"
                         @click="previewSlideIndex = idx + 1"
+                        @keydown.enter.prevent="previewSlideIndex = idx + 1"
+                        @keydown.space.prevent="previewSlideIndex = idx + 1"
                       >
                         <img v-if="mediaThumbSrc(item)" :src="mediaThumbSrc(item)" :alt="`Slide ${idx + 2}`" />
                         <span v-if="idx === 2 && postForm.media.length > 4" class="vm-fb-more tabular-nums">

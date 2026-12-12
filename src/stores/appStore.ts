@@ -27,6 +27,7 @@ export const useAppStore = defineStore('app', () => {
   );
   const loading = ref(false);
   const bootstrapped = ref(false);
+  const bootstrapStatus = ref<'idle' | 'authenticated' | 'unauthenticated' | 'error'>('idle');
   const splashComplete = ref<boolean>(
     typeof document === 'undefined' ||
       document.documentElement.getAttribute('data-voution-splash') !== 'active'
@@ -88,6 +89,7 @@ export const useAppStore = defineStore('app', () => {
 
       await refreshConnections();
       bootstrapped.value = true;
+      bootstrapStatus.value = 'authenticated';
       return true;
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -96,10 +98,12 @@ export const useAppStore = defineStore('app', () => {
         connections.value = [];
         notifications.value = [];
         bootstrapped.value = true;
+        bootstrapStatus.value = 'unauthenticated';
         return false;
       }
       error.value = err instanceof Error ? err.message : 'Failed to load workspace data.';
-      bootstrapped.value = true;
+      bootstrapped.value = false;
+      bootstrapStatus.value = 'error';
       return false;
     } finally {
       loading.value = false;
@@ -107,20 +111,36 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function ensureBootstrapped(): Promise<boolean> {
-    if (bootstrapped.value) {
+    if (bootstrapped.value && bootstrapStatus.value !== 'error') {
       return isAuthenticated.value;
     }
     return bootstrap();
   }
 
-  async function logout(): Promise<void> {
-    await apiRequest('/api/v2/auth/logout', { method: 'POST' }).catch(() => undefined);
+  function clearLocalSession(): void {
     user.value = null;
     brands.value = [];
     connections.value = [];
     notifications.value = [];
     activeBlogId.value = 0;
+    bootstrapped.value = true;
+    bootstrapStatus.value = 'unauthenticated';
     window.localStorage.removeItem(ACTIVE_BRAND_KEY);
+  }
+
+  async function logout(): Promise<{ ok: boolean; error?: string }> {
+    let serverErr: string | undefined;
+    try {
+      await apiRequest('/api/v2/auth/logout', { method: 'POST' });
+    } catch (err) {
+      serverErr =
+        err instanceof Error
+          ? err.message
+          : 'Could not reach the server to invalidate the session; local state was cleared.';
+      error.value = serverErr;
+    }
+    clearLocalSession();
+    return serverErr ? { ok: false, error: serverErr } : { ok: true };
   }
 
   async function refreshConnections(): Promise<void> {
@@ -181,6 +201,7 @@ export const useAppStore = defineStore('app', () => {
     user,
     isAuthenticated,
     bootstrapped,
+    bootstrapStatus,
     brands,
     activeBlogId,
     activeBrand,
@@ -199,6 +220,7 @@ export const useAppStore = defineStore('app', () => {
     markSplashComplete,
     bootstrap,
     ensureBootstrapped,
+    clearLocalSession,
     logout,
     refreshConnections,
     setActiveBrand,

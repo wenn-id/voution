@@ -226,6 +226,7 @@ import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
 import { ApiError, apiRequest } from '@/services/api';
 import { trackAttributionEvent } from '@/services/attribution';
 import { useAppStore } from '@/stores/appStore';
+import { mapOAuthErrorMessage, sanitizeNextPath } from '@/utils/safeRedirect';
 
 const route = useRoute();
 const router = useRouter();
@@ -259,11 +260,7 @@ const mode = computed(() => {
   return 'login';
 });
 
-const nextRedirectPath = computed(() =>
-  typeof route.query.next === 'string' && route.query.next.startsWith('/') && !route.query.next.startsWith('//')
-    ? route.query.next
-    : ''
-);
+const nextRedirectPath = computed(() => sanitizeNextPath(route.query.next));
 
 const oauthTwoFactorProviderLabel = computed(() => {
   if (oauthTwoFactorProvider.value === 'google') return 'Google';
@@ -298,9 +295,10 @@ async function submitLogin(): Promise<void> {
       });
       await trackAttributionEvent('login_success', '/evolution/brandSummary');
       await store.bootstrap();
+      const safeNext = sanitizeNextPath(res.nextPath);
       const target =
-        res.nextPath && res.nextPath.startsWith('/') && !res.nextPath.startsWith('//')
-          ? res.nextPath
+        safeNext
+          ? safeNext
           : res.primaryBlogId || store.activeBlogId
             ? `/evolution/brandSummary?blogId=${res.primaryBlogId || store.activeBlogId}`
             : '/evolution/brandSummary';
@@ -354,8 +352,8 @@ async function submitLogin(): Promise<void> {
 
     await trackAttributionEvent('login_success', '/evolution/brandSummary');
     await store.bootstrap();
-    const nextPath = typeof route.query.next === 'string' ? route.query.next : '';
-    if (nextPath && nextPath.startsWith('/')) {
+    const nextPath = sanitizeNextPath(route.query.next);
+    if (nextPath) {
       await router.push(nextPath);
     } else {
       const targetBlog = res.primaryBlogId || store.activeBlogId;
@@ -454,7 +452,7 @@ async function submitAcceptInvite(): Promise<void> {
 
 onMounted(async () => {
   if (typeof route.query.oauthError === 'string' && route.query.oauthError.trim()) {
-    errorMsg.value = route.query.oauthError.trim();
+    errorMsg.value = mapOAuthErrorMessage(route.query.oauthError);
     const cleanedQuery = { ...route.query };
     delete cleanedQuery.oauthError;
     router.replace({ query: cleanedQuery }).catch(() => undefined);

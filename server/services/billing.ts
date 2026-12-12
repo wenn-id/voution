@@ -366,7 +366,8 @@ export async function fulfillPaidOrder(
   repo: PlatformRepository,
   order: PaymentOrderRow
 ): Promise<{ ok: boolean; alreadyPaid?: boolean; error?: string }> {
-  const claim = await repo.claimPaymentOrderFulfillment(order.orderId, 60);
+  const claimToken = randomToken('clm', 12);
+  const claim = await repo.claimPaymentOrderFulfillment(order.orderId, 60, claimToken);
   if (claim === 'not_found') {
     return { ok: false, error: 'Order not found.' };
   }
@@ -396,13 +397,53 @@ export async function fulfillPaidOrder(
       order.couponCode,
       order.orderId
     );
-    await repo.completePaymentOrderFulfillment(order.orderId, new Date().toISOString());
+    const completed = await repo.completePaymentOrderFulfillment(
+      order.orderId,
+      new Date().toISOString(),
+      claimToken
+    );
+    if (!completed) {
+      throw new Error('Payment fulfillment claim expired before completion. Reconcile order state.');
+    }
     await syncCouponRedemptionCount(repo, order.couponCode);
     return { ok: true };
   } catch (err) {
-    await repo.releasePaymentOrderFulfillment(order.orderId);
+    await repo.releasePaymentOrderFulfillment(order.orderId, claimToken);
     throw err;
   }
+}
+
+async function handleRefundOrDispute(
+  repo: PlatformRepository,
+  order: PaymentOrderRow,
+  reason: string
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  await runAtomicUserMutation(repo, order.userId, (user) => {
+    const credited = Array.isArray(user.workspace.user.creditedOrderIds)
+      ? user.workspace.user.creditedOrderIds
+      : [];
+    if (!credited.includes(order.orderId)) {
+      return { save: false, value: false };
+    }
+    if (user.role !== 'ADMIN') {
+      user.plan = 'FREE';
+      user.workspace.user.plan = 'FREE';
+      user.workspace.user.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
+      user.workspace.user.validUntil = nowIso;
+    }
+    user.workspace.notifications.unshift({
+      id: `ntf-billing-${order.orderId}-${Date.now()}`,
+      blogId: user.workspace.brands[0]?.blogId ?? 0,
+      title: 'Subscription payment reversed',
+      body: `Order ${order.orderId} was marked ${reason}. Paid plan benefits were paused pending billing review.`,
+      category: 'unread',
+      createdAt: nowIso,
+      read: false
+    });
+    user.workspace.notifications = user.workspace.notifications.slice(0, 50);
+    return { save: true, value: true };
+  });
 }
 
 export async function handleMidtransWebhook(params: {
@@ -437,6 +478,8 @@ export async function handleMidtransWebhook(params: {
   if ((txStatus === 'capture' && fraudStatus === 'accept') || txStatus === 'settlement') {
     const res = await fulfillPaidOrder(params.repo, order);
     if (!res.ok) return { ok: false, error: res.error };
+  } else if (txStatus === 'refund' || txStatus === 'partial_refund' || txStatus === 'chargeback') {
+    await handleRefundOrDispute(params.repo, order, `Midtrans ${txStatus}`);
   } else if (txStatus === 'cancel' || txStatus === 'deny' || txStatus === 'expire') {
     const targetStatus = txStatus === 'expire' ? 'EXPIRED' : 'FAILED';
     const releasedCoupon = await params.repo.failPendingPaymentOrder(orderId, targetStatus);
@@ -544,6 +587,13 @@ export async function handleStripeWebhook(params: {
     if (mismatch) return { ok: false, error: mismatch };
     const res = await fulfillPaidOrder(params.repo, order);
     if (!res.ok) return { ok: false, error: res.error };
+  } else if (event.type === 'charge.refunded' || event.type === 'charge.dispute.created') {
+    if (orderId) {
+      const order = await params.repo.getPaymentOrder(orderId);
+      if (order) {
+        await handleRefundOrDispute(params.repo, order, `Stripe ${event.type}`);
+      }
+    }
   } else if (
     event.type === 'checkout.session.async_payment_failed' ||
     event.type === 'checkout.session.expired'

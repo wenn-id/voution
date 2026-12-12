@@ -61,9 +61,19 @@ const DEFAULT_MIN_FREE_DISK_BYTES = 5 * 1024 * 1024 * 1024; // Keep at least 5 G
 const DEFAULT_MAX_PARTS = 10_000;
 const DEFAULT_TMP_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours for abandoned multipart uploads
 const YOUTUBE_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MiB (exact multiple of 256 KiB required by YouTube)
-const FFMPEG_TRANSCODE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+const FFMPEG_TRANSCODE_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes floor
+const FFMPEG_TRANSCODE_MAX_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes cap
+const DEFAULT_MAX_FFMPEG_QUEUE = 32;
 const FFPROBE_TIMEOUT_MS = 15_000;
 const GOOGLE_UPLOAD_HOSTS = new Set(['www.googleapis.com', 'googleapis.com']);
+
+function decodePathSegment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw Object.assign(new Error('Malformed URL percent-encoding.'), { statusCode: 400 });
+  }
+}
 
 export function matchesMagicBytes(mime, buf) {
   if (!buf || buf.length < 4) return false;
@@ -351,6 +361,9 @@ export function createVoutioMediaServer(options) {
   if (secret.length < 24) {
     throw new Error('MEDIA_SERVER_SECRET must be at least 24 characters.');
   }
+  const explicitUploadSecret = String(options.uploadTokenSecret || '').trim();
+  const uploadTokenSecret = explicitUploadSecret.length >= 24 ? explicitUploadSecret : secret;
+  const maxFfmpegQueue = Math.max(1, Number(options.maxFfmpegQueue) || DEFAULT_MAX_FFMPEG_QUEUE);
 
   const maxFileBytes = Number(options.maxFileBytes) || DEFAULT_MAX_FILE_BYTES;
   const maxPartBytes = Number(options.maxPartBytes) || DEFAULT_MAX_PART_BYTES;
@@ -446,6 +459,11 @@ export function createVoutioMediaServer(options) {
   }
 
   function runQueuedFfmpeg(taskFn) {
+    if (ffmpegQueue.length >= maxFfmpegQueue) {
+      return Promise.reject(
+        Object.assign(new Error('Video transcode queue is full. Please retry shortly.'), { statusCode: 503 })
+      );
+    }
     return new Promise((resolve, reject) => {
       ffmpegQueue.push({ taskFn, resolve, reject });
       drainFfmpegQueue();
@@ -603,6 +621,13 @@ export function createVoutioMediaServer(options) {
         );
         if (shouldTranscode) {
           const outTmp = path.join(tmpDir, `${id}-transcode-${Date.now()}.mp4`);
+          const scaledTimeoutMs = Math.min(
+            FFMPEG_TRANSCODE_MAX_TIMEOUT_MS,
+            Math.max(
+              FFMPEG_TRANSCODE_TIMEOUT_MS,
+              Math.ceil((Number(initialProbe.durationSec) || 60) * 3000)
+            )
+          );
           try {
             await codecRunner(
               ffmpegBin,
@@ -636,10 +661,13 @@ export function createVoutioMediaServer(options) {
                 '1024',
                 outTmp
               ],
-              { timeout: FFMPEG_TRANSCODE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }
+              { timeout: scaledTimeoutMs, maxBuffer: 4 * 1024 * 1024 }
             );
             const { sha256, size } = await hashFileSha256(outTmp);
             if (size > 0 && size <= maxFileBytes) {
+              // Probe transcoded output BEFORE replacing the original file so corrupt outputs never
+              // overwrite binPath (LOW-33).
+              const verifiedOutProbe = await probeVideo(outTmp, 'video/mp4');
               await fsp.rename(outTmp, binPath);
               current.mimeType = 'video/mp4';
               current.ext = 'mp4';
@@ -647,11 +675,10 @@ export function createVoutioMediaServer(options) {
               current.sha256 = sha256;
               current.etag = `"${sha256.slice(0, 32)}"`;
               current.transcoded = true;
+              current.probe = verifiedOutProbe;
               // Persist the new MP4 container metadata immediately after rename (while keeping
-              // processingStatus = 'processing') so crashes during post-probe or thumbnailing
-              // never leave stale WebM metadata paired with an MP4 file on disk.
-              await writeMetaAtomic(metaPath, current);
-              current.probe = await probeVideo(binPath, current.mimeType).catch(() => initialProbe);
+              // processingStatus = 'processing') so crashes during thumbnailing never leave stale
+              // WebM metadata paired with an MP4 file on disk.
               await writeMetaAtomic(metaPath, current);
               await scanUsage(true);
             } else {
@@ -941,11 +968,13 @@ export function createVoutioMediaServer(options) {
     let count = 0;
     const entries = await fsp.readdir(objectsDir).catch(() => []);
     for (const name of entries) {
-      if (!name.endsWith('.bin')) continue;
+      const isBin = name.endsWith('.bin');
+      const isObjTmp = name.includes('.tmp-') || name.includes('.assembling-');
+      if (!isBin && !isObjTmp) continue;
       const st = await fsp.stat(path.join(objectsDir, name)).catch(() => null);
       if (st && st.isFile()) {
         used += st.size;
-        count += 1;
+        if (isBin) count += 1;
       }
     }
     for (const entry of await fsp.readdir(tmpDir, { withFileTypes: true })) {
@@ -1007,10 +1036,25 @@ export function createVoutioMediaServer(options) {
       } else if (st.isFile() && name.startsWith('med_') && (name.includes('-transcode-') || name.includes('-thumb-'))) {
         await fsp.rm(entryPath, { force: true }).catch(() => {});
         removedTmpDirs += 1;
+      } else if (st.isFile() && (name.includes('.tmp-') || name.includes('.assembling-') || name.endsWith('.tmp'))) {
+        await fsp.rm(entryPath, { force: true }).catch(() => {});
+        removedTmpDirs += 1;
       } else if (st.isFile() && /^youtube-[a-f0-9]{64}\.json$/.test(name) &&
-          now - st.mtimeMs > 30 * 24 * 60 * 60 * 1000 &&
+          now - st.mtimeMs > 24 * 60 * 60 * 1000 &&
           !pendingYoutubeUploads.has(name.slice(8, -5))) {
         await fsp.rm(entryPath, { force: true }).catch(() => {});
+      }
+    }
+
+    // Also sweep any stray temp/assembling files left in objectsDir (LOW-28).
+    const objTmpEntries = await fsp.readdir(objectsDir).catch(() => []);
+    for (const name of objTmpEntries) {
+      if (!name.includes('.tmp-') && !name.includes('.assembling-')) continue;
+      const entryPath = path.join(objectsDir, name);
+      const st = await fsp.stat(entryPath).catch(() => null);
+      if (st && st.isFile() && now - st.mtimeMs > tmpTtlMs) {
+        await fsp.rm(entryPath, { force: true }).catch(() => {});
+        removedTmpDirs += 1;
       }
     }
 
@@ -1091,6 +1135,10 @@ export function createVoutioMediaServer(options) {
       }
 
       if (method === 'GET' && pathname === '/health') {
+        if (!isInternalAuthed(req)) {
+          sendJson(res, 200, { ok: true, service: 'voutio-media' }, origin);
+          return;
+        }
         await ffmpegReadyPromise;
         const { usedBytes, objectCount } = await scanUsage();
         const freeDiskBytes = await checkFreeDiskBytes();
@@ -1123,7 +1171,7 @@ export function createVoutioMediaServer(options) {
       const thumbMatch =
         pathname.match(/^\/m\/([^/]+)\/thumb\.jpg$/) || pathname.match(/^\/thumb\/([^/]+)\.jpg$/);
       if ((method === 'GET' || method === 'HEAD') && thumbMatch) {
-        const id = decodeURIComponent(thumbMatch[1]);
+        const id = decodePathSegment(thumbMatch[1]);
         if (!MEDIA_ID_RE.test(id)) {
           sendJson(res, 404, { error: 'Thumbnail not found.' }, origin);
           return;
@@ -1218,13 +1266,11 @@ export function createVoutioMediaServer(options) {
       // Direct browser OR Worker-proxied multipart chunk upload: PUT /multipart/:uploadId/part/:partNumber
       const partMatch = pathname.match(/^\/multipart\/([^/]+)\/part\/(\d+)$/);
       if (method === 'PUT' && partMatch) {
-        const uploadId = decodeURIComponent(partMatch[1]);
+        const uploadId = decodePathSegment(partMatch[1]);
         const partNumber = Number(partMatch[2]);
         const token =
-          (typeof req.headers['x-upload-token'] === 'string' && req.headers['x-upload-token']) ||
-          url.searchParams.get('uploadToken') ||
-          '';
-        const claims = verifyUploadToken(token, uploadId, secret);
+          typeof req.headers['x-upload-token'] === 'string' ? req.headers['x-upload-token'] : '';
+        const claims = verifyUploadToken(token, uploadId, uploadTokenSecret);
         if (!claims) {
           sendJson(res, 401, { error: 'Invalid or expired multipart upload token.' }, origin);
           return;
@@ -1298,16 +1344,14 @@ export function createVoutioMediaServer(options) {
       // Abort multipart upload (HMAC token OR internal secret)
       const abortMatch = pathname.match(/^\/(?:internal\/)?multipart\/([^/]+)$/);
       if (method === 'DELETE' && abortMatch) {
-        const uploadId = decodeURIComponent(abortMatch[1]);
+        const uploadId = decodePathSegment(abortMatch[1]);
         if (!UPLOAD_ID_RE.test(uploadId)) {
           sendJson(res, 400, { error: 'Invalid uploadId.' }, origin);
           return;
         }
         const token =
-          (typeof req.headers['x-upload-token'] === 'string' && req.headers['x-upload-token']) ||
-          url.searchParams.get('uploadToken') ||
-          '';
-        if (!isInternalAuthed(req) && !verifyUploadToken(token, uploadId, secret)) {
+          typeof req.headers['x-upload-token'] === 'string' ? req.headers['x-upload-token'] : '';
+        if (!isInternalAuthed(req) && !verifyUploadToken(token, uploadId, uploadTokenSecret)) {
           sendJson(res, 401, { error: 'Invalid or expired multipart upload token.' }, origin);
           return;
         }
@@ -1329,7 +1373,7 @@ export function createVoutioMediaServer(options) {
       // Object metadata: GET /internal/objects/:id/meta
       const metaMatch = pathname.match(/^\/internal\/objects\/([^/]+)\/meta$/);
       if (method === 'GET' && metaMatch) {
-        const id = decodeURIComponent(metaMatch[1]);
+        const id = decodePathSegment(metaMatch[1]);
         if (!MEDIA_ID_RE.test(id)) {
           sendJson(res, 400, { error: 'Invalid media id.' }, origin);
           return;
@@ -1346,7 +1390,7 @@ export function createVoutioMediaServer(options) {
       // Trigger video probe + thumbnail + H.264/AAC transcode: POST /internal/objects/:id/process
       const procMatch = pathname.match(/^\/internal\/objects\/([^/]+)\/process$/);
       if (method === 'POST' && procMatch) {
-        const id = decodeURIComponent(procMatch[1]);
+        const id = decodePathSegment(procMatch[1]);
         if (!MEDIA_ID_RE.test(id)) {
           sendJson(res, 400, { error: 'Invalid media id.' }, origin);
           return;
@@ -1381,7 +1425,7 @@ export function createVoutioMediaServer(options) {
       // Single-shot object upload: PUT /internal/objects/:id
       const objMatch = pathname.match(/^\/internal\/objects\/([^/]+)$/);
       if (method === 'PUT' && objMatch) {
-        const id = decodeURIComponent(objMatch[1]);
+        const id = decodePathSegment(objMatch[1]);
         if (!MEDIA_ID_RE.test(id)) {
           sendJson(res, 400, { error: 'Invalid media id.' }, origin);
           return;
@@ -1406,7 +1450,7 @@ export function createVoutioMediaServer(options) {
         }
         const binPath = path.join(objectsDir, `${id}.bin`);
         const metaPath = path.join(objectsDir, `${id}.json`);
-        const tmpFile = `${binPath}.tmp-${Date.now()}`;
+        const tmpFile = path.join(tmpDir, `${id}.bin.tmp-${Date.now()}`);
         const written = await readStreamToFile(req, tmpFile, maxSingleBytes);
         if (written.exceeded) {
           sendJson(res, 413, { error: 'Payload exceeds single-shot upload limit.' }, origin);
@@ -1455,7 +1499,7 @@ export function createVoutioMediaServer(options) {
       }
 
       if (method === 'DELETE' && objMatch) {
-        const id = decodeURIComponent(objMatch[1]);
+        const id = decodePathSegment(objMatch[1]);
         if (!MEDIA_ID_RE.test(id)) {
           sendJson(res, 400, { error: 'Invalid media id.' }, origin);
           return;
@@ -1499,7 +1543,7 @@ export function createVoutioMediaServer(options) {
       // Assemble multipart parts via streaming (zero full-file RAM buffering!)
       const completeMatch = pathname.match(/^\/internal\/multipart\/([^/]+)\/complete$/);
       if (method === 'POST' && completeMatch) {
-        const uploadId = decodeURIComponent(completeMatch[1]);
+        const uploadId = decodePathSegment(completeMatch[1]);
         if (!UPLOAD_ID_RE.test(uploadId)) {
           sendJson(res, 400, { error: 'Invalid uploadId.' }, origin);
           return;
@@ -1554,7 +1598,7 @@ export function createVoutioMediaServer(options) {
 
         const binPath = path.join(objectsDir, `${id}.bin`);
         const metaPath = path.join(objectsDir, `${id}.json`);
-        const outTmp = `${binPath}.assembling-${Date.now()}`;
+        const outTmp = path.join(tmpDir, `${id}.bin.assembling-${Date.now()}`);
         const fullHash = crypto.createHash('sha256');
         const headChunks = [];
         let headLen = 0;
@@ -1729,6 +1773,7 @@ if (isMain) {
   const instance = createVoutioMediaServer({
     mediaRoot: process.env.MEDIA_ROOT || '/mnt/voutio-media',
     secret: process.env.MEDIA_SERVER_SECRET,
+    uploadTokenSecret: process.env.MEDIA_UPLOAD_TOKEN_SECRET,
     maxStorageBytes: process.env.MEDIA_MAX_STORAGE_BYTES
       ? Number(process.env.MEDIA_MAX_STORAGE_BYTES)
       : DEFAULT_MAX_STORAGE_BYTES,

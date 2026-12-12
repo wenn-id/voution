@@ -560,11 +560,18 @@ describe('Oracle VPS Self-Hosted Voution Media Server (End-to-End HTTP + Worker 
     expect(pdfGet.headers.get('content-type')).toBe('application/pdf');
     expect(pdfGet.headers.get('content-security-policy')).toContain('sandbox');
 
-    // 5. Health endpoint exposes numeric telemetry without secrets
-    const health = await (await fetch(`${mediaSrv.baseUrl}/health`)).json() as Record<string, unknown>;
-    expect(health.ok).toBe(true);
-    expect(health.objectCount).toBe(2);
-    expect(JSON.stringify(health)).not.toContain(mediaSrv.secret);
+    // 5. Public /health returns minimal status; detailed telemetry requires the internal secret (LOW-29)
+    const publicHealth = (await (await fetch(`${mediaSrv.baseUrl}/health`)).json()) as Record<string, unknown>;
+    expect(publicHealth).toEqual({ ok: true, service: 'voutio-media' });
+
+    const authedHealth = (await (
+      await fetch(`${mediaSrv.baseUrl}/health`, {
+        headers: { 'X-Voutio-Media-Secret': mediaSrv.secret }
+      })
+    ).json()) as Record<string, unknown>;
+    expect(authedHealth.ok).toBe(true);
+    expect(authedHealth.objectCount).toBe(2);
+    expect(JSON.stringify(authedHealth)).not.toContain(mediaSrv.secret);
   });
 
   it('enforces 507 Insufficient Storage hard quota before filling the volume', async () => {
