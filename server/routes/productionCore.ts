@@ -4198,7 +4198,7 @@ export function registerProductionCoreRoutes(
         }
 
         const post: PlannerPost = {
-          id: randomToken('pln', 4),
+          id: randomToken('pln', 16),
           blogId: access.brand.blogId,
           scheduledAt: normalizedScheduledAt,
           text: (body.text ?? '').trim(),
@@ -5094,7 +5094,7 @@ export function registerProductionCoreRoutes(
         : computeNextAutoListRunIso(scheduleRule, access.brand.timezone || 'UTC');
 
     const item: AutoList = {
-      id: randomToken('al', 4),
+      id: randomToken('al', 16),
       blogId: access.brand.blogId,
       name: body.name.trim(),
       active,

@@ -1156,14 +1156,15 @@ export class MemoryPlatformRepository implements PlatformRepository {
       .map(({ claimToken: _ignored, updatedAt: _u, ...rest }) => ({ ...rest }));
   }
 
-  async claimScheduledPost(postId: string, staleSeconds = 120): Promise<string | null> {
+  async claimScheduledPost(postId: string, staleSeconds = 120, ownerId?: number): Promise<string | null> {
     await this.ensureReady();
     // Claims are taken, renewed and finalized under the same persist lock. A finalize whose flush
     // fails restores its own snapshot of the row; a claim changed outside the lock while that
     // flush was pending would be overwritten by the restore.
     return this.withPersistLock(async () => {
       if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
-      const row = this.data.scheduledPosts.find((p) => p.postId === postId);
+      const matches = this.data.scheduledPosts.filter(p => p.postId === postId && (ownerId === undefined || p.userId === ownerId));
+      const row = matches.length === 1 ? matches[0] : null;
       if (!row) return null;
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
@@ -1173,7 +1174,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
         (row.status === 'PUBLISHING' && Boolean(row.claimedAt) && row.claimedAt! <= staleIso);
       if (!claimable) return null;
       const prior = { ...row };
-      const claimToken = randomToken('pub', 10);
+      const claimToken = row.userId + ':' + randomToken('pub', 16);
       row.status = 'PUBLISHING';
       row.claimedAt = nowIso;
       row.claimToken = claimToken;
@@ -1223,7 +1224,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       const nowIso = new Date(nowMs).toISOString();
       const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
 
-      const existing = scheduledPosts.find((p) => p.postId === params.postId);
+      const existing = scheduledPosts.find((p) => p.postId === params.postId && p.userId === params.userId);
       if (existing?.status === 'PUBLISHED') return null;
       if (existing?.status === 'PUBLISHING' && existing.claimedAt && existing.claimedAt > staleIso) return null;
       const row = existing ?? {
@@ -1238,7 +1239,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       };
       const prior = existing ? { ...existing } : null;
       if (!existing) scheduledPosts.push(row);
-      const claimToken = randomToken('pub', 10);
+      const claimToken = row.userId + ':' + randomToken('pub', 16);
       row.status = 'PUBLISHING';
       row.claimedAt = nowIso;
       row.claimToken = claimToken;
@@ -1956,7 +1957,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       }
       for (const post of u.workspace.plannerPosts) {
         if (post.status !== 'SCHEDULED' || !activeBrands.has(post.blogId)) continue;
-        if (this.data.scheduledPosts.some((sp) => sp.postId === post.id)) continue;
+        if (this.data.scheduledPosts.some((sp) => sp.userId === u.userId && sp.postId === post.id)) continue;
         const normalizedIso =
           zonedLocalToUtcIso(post.scheduledAt, brandTz.get(post.blogId) || 'UTC') ||
           post.scheduledAt;
@@ -1974,7 +1975,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       }
       for (const al of u.workspace.autolists) {
         if (!al.active || (al.entries?.length ?? 0) === 0 || !al.nextRunAt || !activeBrands.has(al.blogId)) continue;
-        if (this.data.autolistSchedules.some((a) => a.autolistId === al.id)) continue;
+        if (this.data.autolistSchedules.some((a) => a.userId === u.userId && a.autolistId === al.id)) continue;
         this.data.autolistSchedules.push({
           autolistId: al.id,
           userId: u.userId,

@@ -428,14 +428,15 @@ const SCHEMA_STATEMENTS = [
     claimed_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS scheduled_posts (
-    post_id TEXT PRIMARY KEY,
+    post_id TEXT NOT NULL,
     user_id INTEGER NOT NULL,
     blog_id INTEGER NOT NULL,
     scheduled_at TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'SCHEDULED',
     claimed_at TEXT,
     claim_token TEXT,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, post_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_scheduled_posts_due ON scheduled_posts(status, scheduled_at)`,
   `CREATE INDEX IF NOT EXISTS idx_scheduled_posts_user ON scheduled_posts(user_id, status)`,
@@ -462,12 +463,13 @@ const SCHEMA_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_brand_memberships_owner ON brand_memberships(owner_user_id, user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_oauth_credentials_account ON oauth_credentials(network, account_id)`,
   `CREATE TABLE IF NOT EXISTS autolist_schedules (
-    autolist_id TEXT PRIMARY KEY,
+    autolist_id TEXT NOT NULL,
     user_id INTEGER NOT NULL,
     blog_id INTEGER NOT NULL,
     next_run_at TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, autolist_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_autolist_schedules_due ON autolist_schedules(active, next_run_at)`,
   `CREATE TABLE IF NOT EXISTS invoices (
@@ -1040,11 +1042,47 @@ export class D1PlatformRepository implements PlatformRepository {
       const tableListSql = REQUIRED_SCHEMA_TABLES.map((name) => `'${name}'`).join(', ');
       const schemaCheck = await this.db
         .prepare(
-          `SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name IN (${tableListSql})`
+          `SELECT COUNT(*) AS cnt,
+           (SELECT pk FROM pragma_table_info('scheduled_posts') WHERE name = 'user_id') AS scope_pk
+           FROM sqlite_master WHERE type = 'table' AND name IN (${tableListSql})`
         )
-        .first<{ cnt: number }>();
+        .first<{ cnt: number; scope_pk: number | null }>();
       if (Number(schemaCheck?.cnt ?? 0) < REQUIRED_SCHEMA_TABLES.length) {
         await this.db.batch(SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)));
+      }
+      // Existing local installations bootstrap from code rather than Wrangler.
+      if (schemaCheck?.scope_pk === 0) {
+        await this.db.batch([
+          `CREATE TABLE scheduled_posts_scoped (
+    post_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    blog_id INTEGER NOT NULL,
+    scheduled_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'SCHEDULED',
+    claimed_at TEXT,
+    claim_token TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, post_id)
+  )`,
+          `INSERT INTO scheduled_posts_scoped SELECT * FROM scheduled_posts`,
+          `DROP TABLE scheduled_posts`,
+          `ALTER TABLE scheduled_posts_scoped RENAME TO scheduled_posts`,
+          `CREATE INDEX IF NOT EXISTS idx_scheduled_posts_due ON scheduled_posts(status, scheduled_at)`,
+          `CREATE INDEX IF NOT EXISTS idx_scheduled_posts_user ON scheduled_posts(user_id, status)`,
+          `CREATE TABLE autolist_schedules_scoped (
+    autolist_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    blog_id INTEGER NOT NULL,
+    next_run_at TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, autolist_id)
+  )`,
+          `INSERT INTO autolist_schedules_scoped SELECT * FROM autolist_schedules`,
+          `DROP TABLE autolist_schedules`,
+          `ALTER TABLE autolist_schedules_scoped RENAME TO autolist_schedules`,
+          `CREATE INDEX IF NOT EXISTS idx_autolist_schedules_due ON autolist_schedules(active, next_run_at)`,
+        ].map(sql => this.db.prepare(sql)));
       }
       const cp = await this.loadBackfillCheckpoint();
       if (!cp.completed) {
@@ -1579,7 +1617,7 @@ export class D1PlatformRepository implements PlatformRepository {
       }
 
       const scheduledPostRows: Array<[string, number, number, string, string]> = [];
-      const deleteScheduledPostIds: string[] = [];
+      const deleteScheduledPostIds: Array<[number, string]> = [];
       const autolistRows: Array<[string, number, number, string, string]> = [];
       const planExpiryRows: Array<[number, string]> = [];
       const membershipRows: Array<[number, number, number, string, string]> = [];
@@ -1634,7 +1672,7 @@ export class D1PlatformRepository implements PlatformRepository {
         for (const post of effectivePlannerPosts) {
           if (post.status !== 'SCHEDULED') continue;
           if (!activeBrandIds.has(post.blogId)) {
-            deleteScheduledPostIds.push(post.id);
+            deleteScheduledPostIds.push([userId, post.id]);
             continue;
           }
           const normalizedIso =
@@ -1719,12 +1757,12 @@ export class D1PlatformRepository implements PlatformRepository {
 
       // Build compact multi-row SQL statements (each strictly <= 80 bound parameters)
       const stmts: ReturnType<D1DatabaseLike['prepare']>[] = [];
-      for (const delChunk of chunkArray(deleteScheduledPostIds, MAX_SQL_IN_PARAMS)) {
-        const ph = delChunk.map(() => '?').join(', ');
+      for (const delChunk of chunkArray(deleteScheduledPostIds, 40)) {
+        const ph = delChunk.map(() => '(?, ?)' ).join(', ');
         stmts.push(
           this.db
-            .prepare(`DELETE FROM scheduled_posts WHERE status != 'PUBLISHING' AND post_id IN (${ph})`)
-            .bind(...delChunk)
+            .prepare(`DELETE FROM scheduled_posts WHERE status != 'PUBLISHING' AND (user_id, post_id) IN (${ph})`)
+            .bind(...delChunk.flat())
         );
       }
       for (const spChunk of chunkArray(scheduledPostRows, 16)) {
@@ -2658,6 +2696,9 @@ export class D1PlatformRepository implements PlatformRepository {
       _chunkedCollections: true
     };
     const workspaceJson = JSON.stringify(workspaceForUserRow);
+    if (new TextEncoder().encode(workspaceJson).byteLength > 1_850_000) {
+      throw Object.assign(new Error('Workspace exceeds the inline storage limit. Archive unused records.'), { statusCode: 413 });
+    }
     const storedTotpSecret = user.totpSecret
       ? await encryptAtRest(user.totpSecret, this.encryptionKey, {
           requireKey: this.requireEncryptionKey
@@ -2792,22 +2833,36 @@ export class D1PlatformRepository implements PlatformRepository {
           user.userId,
           user.userId,
           writeToken
-        ),
-      this.db
-        .prepare(
-          `DELETE FROM public_smartlinks
-           WHERE user_id = ?
-             AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
         )
-        .bind(user.userId, user.userId, writeToken),
-      this.db
-        .prepare(
-          `DELETE FROM public_studio_reports
-           WHERE user_id = ?
-             AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
-        )
-        .bind(user.userId, user.userId, writeToken)
     );
+
+    // Compare each compact projection inside the same revision-guarded batch.
+    // Avoid a separate round trip or one statement per workspace item.
+    const syncIndex = (table: string, key: string, fields: string[], rows: unknown[][],
+      extra = '', conflict = key, protect = '') => {
+      const data = JSON.stringify(rows);
+      if (new TextEncoder().encode(data).length > 1_850_000) {
+        throw Object.assign(new Error('Workspace index exceeds storage limit.'), { statusCode: 413 });
+      }
+      const guard = 'EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)';
+      const columns = [key, ...fields];
+      const changed = fields.map(field => table + '.' + field + ' IS NOT excluded.' + field).join(' OR ');
+      const assignments = fields.map(field => field + ' = excluded.' + field).join(', ');
+      const projection = columns.map((_, index) => "json_extract(value, '$[" + index + "]')").join(', ');
+      stmts.push(
+        this.db.prepare(`DELETE FROM ${table} WHERE user_id = ? ${extra}
+          AND ${key} NOT IN (SELECT json_extract(value, '$[0]') FROM json_each(?)) AND ${guard}`)
+          .bind(user.userId, data, user.userId, writeToken)
+      );
+      if (!rows.length) return;
+      stmts.push(
+        this.db.prepare(`INSERT INTO ${table} (${columns.join(', ')}, user_id, updated_at)
+          SELECT ${projection}, ?, ? FROM json_each(?) WHERE ${guard}
+          ON CONFLICT(${conflict}) DO UPDATE SET ${assignments}, updated_at = excluded.updated_at
+          WHERE ${table}.user_id = excluded.user_id ${protect} AND (${changed})`)
+          .bind(user.userId, now, data, user.userId, writeToken)
+      );
+    };
 
     for (const brand of user.workspace.brands) {
       stmts.push(
@@ -2834,41 +2889,11 @@ export class D1PlatformRepository implements PlatformRepository {
       );
     }
 
-    for (const link of user.workspace.smartLinks) {
-      const normalizedSlug = link.slug.trim().toLowerCase();
-      stmts.push(
-        this.db
-          .prepare(
-            `INSERT INTO public_smartlinks (slug, user_id, blog_id, link_id, updated_at)
-             SELECT ?, ?, ?, ?, ?
-             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
-             ON CONFLICT(slug) DO UPDATE SET
-               blog_id = excluded.blog_id,
-               link_id = excluded.link_id,
-               updated_at = excluded.updated_at
-             WHERE public_smartlinks.user_id = excluded.user_id`
-          )
-          .bind(normalizedSlug, user.userId, link.blogId, link.id, now, user.userId, writeToken)
-      );
-    }
-
-    for (const rep of user.workspace.studioReports) {
-      if (rep.publicEnabled) {
-        stmts.push(
-          this.db
-            .prepare(
-              `INSERT INTO public_studio_reports (report_id, user_id, blog_id, updated_at)
-               SELECT ?, ?, ?, ?
-               WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
-               ON CONFLICT(report_id) DO UPDATE SET
-                 blog_id = excluded.blog_id,
-                 updated_at = excluded.updated_at
-               WHERE public_studio_reports.user_id = excluded.user_id`
-            )
-            .bind(rep.id, user.userId, rep.blogId, now, user.userId, writeToken)
-        );
-      }
-    }
+    syncIndex('public_smartlinks', 'slug', ['blog_id', 'link_id'],
+      user.workspace.smartLinks.map(link => [link.slug.trim().toLowerCase(), link.blogId, link.id]));
+    syncIndex('public_studio_reports', 'report_id', ['blog_id'],
+      user.workspace.studioReports.filter(rep => rep.publicEnabled)
+        .map(rep => [('shareToken' in rep && rep.shareToken) || rep.id, rep.blogId]));
 
     // Sync ONLY changed chunks of hydrated collections atomically under the same write_token guard.
     // Profile or brand edits that do not modify inbox/planner history emit zero chunk deletes/inserts.
@@ -3030,71 +3055,15 @@ export class D1PlatformRepository implements PlatformRepository {
       if (!brand.deleted) activeBrandIds.add(brand.blogId);
     }
 
-    // Sync lightweight autolist_schedules index ONLY for active (non-deleted) brands
-    stmts.push(
-      this.db
-        .prepare(
-          `DELETE FROM autolist_schedules
-           WHERE user_id = ?
-             AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
-        )
-        .bind(user.userId, user.userId, writeToken)
-    );
-    for (const al of user.workspace.autolists) {
-      const entryCount = al.entries?.length ?? 0;
-      if (!al.active || entryCount === 0 || !al.nextRunAt || !activeBrandIds.has(al.blogId)) continue;
-      stmts.push(
-        this.db
-          .prepare(
-            `INSERT OR REPLACE INTO autolist_schedules (
-               autolist_id, user_id, blog_id, next_run_at, active, updated_at
-             )
-             SELECT ?, ?, ?, ?, 1, ?
-             WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
-          )
-          .bind(al.id, user.userId, al.blogId, al.nextRunAt, now, user.userId, writeToken)
-      );
-    }
-
-    // Sync lightweight scheduled_posts index ONLY when plannerPosts were hydrated on this object
+    syncIndex('autolist_schedules', 'autolist_id', ['blog_id', 'next_run_at', 'active'],
+      user.workspace.autolists.filter(al => al.active && al.entries?.length && al.nextRunAt && activeBrandIds.has(al.blogId))
+        .map(al => [al.id, al.blogId, al.nextRunAt, 1]), '', 'user_id, autolist_id');
     if (managePlannerPosts) {
-      stmts.push(
-        this.db
-          .prepare(
-            `DELETE FROM scheduled_posts
-             WHERE user_id = ? AND status != 'PUBLISHING'
-               AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
-          )
-          .bind(user.userId, user.userId, writeToken)
-      );
-
-      for (const post of user.workspace.plannerPosts) {
-        if (post.status !== 'SCHEDULED' || !activeBrandIds.has(post.blogId)) continue;
-        const normalizedIso =
-          zonedLocalToUtcIso(post.scheduledAt, brandTzMap.get(post.blogId) || 'UTC') ||
-          post.scheduledAt;
-        stmts.push(
-          this.db
-            .prepare(
-              `INSERT OR REPLACE INTO scheduled_posts (
-                 post_id, user_id, blog_id, scheduled_at, status, claimed_at, claim_token, updated_at
-               )
-               SELECT ?, ?, ?, ?, 'SCHEDULED', NULL, NULL, ?
-               WHERE EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)
-                 AND NOT EXISTS (SELECT 1 FROM scheduled_posts WHERE post_id = ? AND status = 'PUBLISHING')`
-            )
-            .bind(
-              post.id,
-              user.userId,
-              post.blogId,
-              normalizedIso,
-              now,
-              user.userId,
-              writeToken,
-              post.id
-            )
-        );
-      }
+      syncIndex('scheduled_posts', 'post_id', ['blog_id', 'scheduled_at', 'status'],
+        user.workspace.plannerPosts.filter(post => post.status === 'SCHEDULED' && activeBrandIds.has(post.blogId))
+          .map(post => [post.id, post.blogId, zonedLocalToUtcIso(post.scheduledAt, brandTzMap.get(post.blogId) || 'UTC')
+            || post.scheduledAt, 'SCHEDULED']),
+        "AND status != 'PUBLISHING'", 'user_id, post_id', "AND scheduled_posts.status != 'PUBLISHING'");
     }
 
     // Sync user_plan_expiries index so cron only loads accounts with due expirations
@@ -4362,25 +4331,31 @@ export class D1PlatformRepository implements PlatformRepository {
     }));
   }
 
-  async claimScheduledPost(postId: string, staleSeconds = 120): Promise<string | null> {
+  async claimScheduledPost(postId: string, staleSeconds = 120, ownerId?: number): Promise<string | null> {
     await this.ensureReady();
+    if (ownerId === undefined) {
+      const match = await this.db.prepare('SELECT min(user_id) AS id FROM scheduled_posts WHERE post_id = ? HAVING count(*) = 1')
+        .bind(postId).first<{ id: number }>();
+      if (!match) return null;
+      ownerId = match.id;
+    }
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
-    const claimToken = randomToken('pub', 10);
+    const claimToken = ownerId + ':' + randomToken('pub', 16);
 
     const results = await this.db.batch([
       this.db
         .prepare(
           `UPDATE scheduled_posts
            SET status = 'PUBLISHING', claimed_at = ?, claim_token = ?, updated_at = ?
-           WHERE post_id = ?
+           WHERE post_id = ? AND user_id = ?
              AND (status = 'SCHEDULED' OR (status = 'PUBLISHING' AND claimed_at <= ?))`
         )
-        .bind(nowIso, claimToken, nowIso, postId, staleIso),
+        .bind(nowIso, claimToken, nowIso, postId, ownerId, staleIso),
       this.db
-        .prepare('SELECT claim_token FROM scheduled_posts WHERE post_id = ?')
-        .bind(postId)
+        .prepare('SELECT claim_token FROM scheduled_posts WHERE post_id = ? AND user_id = ?')
+        .bind(postId, ownerId)
     ]);
 
     const checkRes = results[1] as { results?: Array<{ claim_token?: string }> } | undefined;
@@ -4392,8 +4367,8 @@ export class D1PlatformRepository implements PlatformRepository {
     const nowIso = new Date().toISOString();
     const updated = await this.db.prepare(
       `UPDATE scheduled_posts SET claimed_at = ?, updated_at = ?
-       WHERE post_id = ? AND claim_token = ? AND status = 'PUBLISHING' RETURNING post_id`
-    ).bind(nowIso, nowIso, postId, claimToken).first();
+       WHERE post_id = ? AND claim_token = ? AND user_id = ? AND status = 'PUBLISHING' RETURNING post_id`
+    ).bind(nowIso, nowIso, postId, claimToken, Number(claimToken.split(':')[0]) || -1).first();
     return Boolean(updated);
   }
 
@@ -4409,7 +4384,7 @@ export class D1PlatformRepository implements PlatformRepository {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
-    const claimToken = randomToken('pub', 10);
+    const claimToken = params.userId + ':' + randomToken('pub', 16);
 
     const results = await this.db.batch([
       this.db
@@ -4423,14 +4398,14 @@ export class D1PlatformRepository implements PlatformRepository {
         .prepare(
           `UPDATE scheduled_posts
            SET status = 'PUBLISHING', claimed_at = ?, claim_token = ?, updated_at = ?
-           WHERE post_id = ?
+           WHERE post_id = ? AND user_id = ?
              AND status != 'PUBLISHED'
              AND (status != 'PUBLISHING' OR claimed_at <= ?)`
         )
-        .bind(nowIso, claimToken, nowIso, params.postId, staleIso),
+        .bind(nowIso, claimToken, nowIso, params.postId, params.userId, staleIso),
       this.db
-        .prepare('SELECT claim_token FROM scheduled_posts WHERE post_id = ?')
-        .bind(params.postId)
+        .prepare('SELECT claim_token FROM scheduled_posts WHERE post_id = ? AND user_id = ?')
+        .bind(params.postId, params.userId)
     ]);
 
     const checkRes = results[2] as { results?: Array<{ claim_token?: string }> } | undefined;
@@ -4451,10 +4426,10 @@ export class D1PlatformRepository implements PlatformRepository {
         `UPDATE scheduled_posts
          SET status = ?, scheduled_at = COALESCE(?, scheduled_at),
              claimed_at = NULL, claim_token = NULL, updated_at = ?
-         WHERE post_id = ? AND claim_token = ?
+         WHERE post_id = ? AND claim_token = ? AND user_id = ?
            AND COALESCE((SELECT version FROM user_revisions WHERE user_id = scheduled_posts.user_id), 0) = ?
          RETURNING post_id`
-      ).bind(finalStatus, rescheduleAtIso ?? null, nowIso, postId, claimToken, expectedWorkspaceVersion).first();
+      ).bind(finalStatus, rescheduleAtIso ?? null, nowIso, postId, claimToken, Number(claimToken.split(':')[0]) || -1, expectedWorkspaceVersion).first();
       return committed !== null;
     }
     if (finalStatus === 'SCHEDULED' && rescheduleAtIso) {
@@ -4462,9 +4437,9 @@ export class D1PlatformRepository implements PlatformRepository {
         .prepare(
           `UPDATE scheduled_posts
            SET status = 'SCHEDULED', scheduled_at = ?, claimed_at = NULL, claim_token = NULL, updated_at = ?
-           WHERE post_id = ? AND claim_token = ?`
+           WHERE post_id = ? AND claim_token = ? AND user_id = ?`
         )
-        .bind(rescheduleAtIso, nowIso, postId, claimToken)
+        .bind(rescheduleAtIso, nowIso, postId, claimToken, Number(claimToken.split(':')[0]) || -1)
         .run();
       return;
     }
@@ -4472,9 +4447,9 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare(
         `UPDATE scheduled_posts
          SET status = ?, claim_token = NULL, updated_at = ?
-         WHERE post_id = ? AND claim_token = ?`
+         WHERE post_id = ? AND claim_token = ? AND user_id = ?`
       )
-      .bind(finalStatus, nowIso, postId, claimToken)
+      .bind(finalStatus, nowIso, postId, claimToken, Number(claimToken.split(':')[0]) || -1)
       .run();
   }
 
@@ -4507,10 +4482,10 @@ export class D1PlatformRepository implements PlatformRepository {
                WHEN 'PUBLISHED' THEN 'PUBLISHED'
                ELSE 'FAILED' END,
              claimed_at = NULL, claim_token = NULL, updated_at = ?
-         WHERE post_id = ? AND claim_token = ?
+         WHERE post_id = ? AND claim_token = ? AND user_id = ?
          RETURNING status`
       )
-      .bind(new Date().toISOString(), postId, claimToken)
+      .bind(new Date().toISOString(), postId, claimToken, Number(claimToken.split(':')[0]) || -1)
       .first<{ status?: string }>();
     const status = released?.status;
     return status === 'SCHEDULED' || status === 'PUBLISHED' || status === 'FAILED' ? status : null;

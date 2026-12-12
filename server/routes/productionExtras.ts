@@ -1958,7 +1958,7 @@ export function registerProductionExtraRoutes(
             };
           }
           const post: PlannerPost = {
-            id: randomToken('pln', 4),
+            id: randomToken('pln', 16),
             blogId: access.brand.blogId,
             scheduledAt: item.scheduledAt,
             text: item.text,
@@ -2189,7 +2189,7 @@ export function registerProductionExtraRoutes(
         if (!idea) return { save: false, value: null };
         const text = idea.notes ? `${idea.title}\n\n${idea.notes}` : idea.title;
         const post: PlannerPost = {
-          id: randomToken('pln', 4),
+          id: randomToken('pln', 16),
           blogId: idea.blogId,
           scheduledAt: scheduledAtIso,
           text,

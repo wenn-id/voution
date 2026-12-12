@@ -214,7 +214,7 @@ export async function runScheduledJobs(
           al.nextRunAt = computeNextAutoListRunIso(al.scheduleRule, brand.timezone || 'UTC', nowMs, nextMs);
 
           fresh.workspace.plannerPosts.push({
-            id: randomToken('alpost', 5),
+            id: randomToken('alpost', 16),
             blogId: al.blogId,
             scheduledAt: nowIso,
             text: entry.text,
@@ -260,7 +260,7 @@ export async function runScheduledJobs(
       stoppedWithDuePosts = true;
       break;
     }
-    const claimToken = await repo.claimScheduledPost(due.postId, 120);
+    const claimToken = await repo.claimScheduledPost(due.postId, 120, due.userId);
     estStmts += 2;
     if (!claimToken) continue;
 

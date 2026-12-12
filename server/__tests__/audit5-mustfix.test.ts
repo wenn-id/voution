@@ -23,7 +23,9 @@ async function applyAllMigrations(sqlite: ReturnType<typeof createSqliteD1Adapte
     '0006_invoices_and_hardening.sql',
     '0007_audit3_hardening.sql',
     '0008_audit4_hardening.sql',
-    '0009_web_event_facts.sql'
+    '0009_web_event_facts.sql',
+    '0010_post_inventory.sql',
+    '0012_scope_schedules.sql'
   ]) {
     sqlite.exec(await fs.readFile(path.join(MIGRATIONS_DIR, file), 'utf8'));
   }
