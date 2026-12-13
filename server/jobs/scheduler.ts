@@ -692,12 +692,13 @@ export async function runScheduledJobs(
                   const freshBrand = fresh.workspace.brands.find((b) => b.blogId === candidate.blogId && !b.deleted);
                   let emitted: GeneratedAlert[] = [];
                   if (freshBrand) {
+                    const evaluatedAt = Date.now();
                     emitted = evaluateBrandAlerts({
                       workspace: fresh.workspace,
                       brand: freshBrand,
-                      nowMs
+                      nowMs: evaluatedAt
                     });
-                    recordAlertsInWorkspace(fresh.workspace, freshBrand, emitted, nowIso);
+                    recordAlertsInWorkspace(fresh.workspace, freshBrand, emitted, new Date(evaluatedAt).toISOString());
                   }
                   return { save: true, value: { emitted, config: resolveBrandAlertConfig(freshBrand) } };
                 },

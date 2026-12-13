@@ -138,13 +138,9 @@ describe('UMKM Command Center (Paket A): Monthly Goals API, Pace Tracker, Weekly
     expect(byKey.followersDelta.actual).toBe(50);
     expect(byKey.followersDelta.status).toBe('on_track');
 
-    // Winner action references the real Reel (not the 9,999-reach Story!) with a Planner CTA.
-    const winnerAction = cc.actionBrief.find((a: { category: string }) => a.category === 'winner');
-    expect(winnerAction).toBeTruthy();
-    expect(winnerAction.cta?.kind).toBe('planner');
-    expect(winnerAction.cta?.sourcePostId).toBe('ext-ig-cc-2');
-    expect(winnerAction.cta?.network).toBe('instagram');
-    expect(winnerAction.cta?.suggestedLocalTime).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:00$/);
+    // Two posts of different formats do not establish a winner or a scheduling baseline.
+    expect(cc.actionBrief.some((a: { category: string }) => ['winner', 'timing'].includes(a.category))).toBe(false);
+    expect(cc.nextBestSlot?.localDateTime).toBeNull();
 
     // Pace action nudges weekly posts needed.
     const paceAction = cc.actionBrief.find((a: { category: string }) => a.category === 'pace');

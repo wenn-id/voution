@@ -1,3 +1,4 @@
+import { chooseUnit, score, exposureBucket, interactionBasis, peerEvidence } from './postEvidence.js';
 import type {
   Brand,
   BrandContentIntelligence,
@@ -284,7 +285,10 @@ function toMirrorEntry(row: EvolutionPostRow, brand: Brand): MirrorChannelEntry 
     publishedAt: row.publishedAt.slice(0, 10),
     permalink: row.permalink ?? null,
     reach: typeof row.reach === 'number' ? row.reach : null,
-    views: typeof row.impressions === 'number' ? row.impressions : null,
+    impressions: score(row, 'impressions'),
+    views: score(row, 'views'),
+    exposure: exposureBucket(row),
+    interactionBasis: interactionBasis(row),
     interactions: typeof row.interactions === 'number' ? row.interactions : null,
     engagementRate: typeof row.engagementRate === 'number' ? row.engagementRate : null
   };
@@ -292,20 +296,25 @@ function toMirrorEntry(row: EvolutionPostRow, brand: Brand): MirrorChannelEntry 
 
 function evaluateMirrorWinner(channels: MirrorChannelEntry[]): {
   winnerNetwork: NetworkKey | null;
-  winnerMetric: 'reach' | 'views' | 'interactions' | null;
+  winnerMetric: 'reach' | 'views' | 'impressions' | 'interactions' | null;
   winnerRatio: number | null;
 } {
-  const candidates: Array<{ metric: 'reach' | 'views' | 'interactions'; read: (c: MirrorChannelEntry) => number | null }> = [
+  const candidates: Array<{ metric: 'reach' | 'views' | 'impressions' | 'interactions'; read: (c: MirrorChannelEntry) => number | null }> = [
     { metric: 'reach', read: (c) => c.reach },
+    { metric: 'impressions', read: (c) => c.impressions },
     { metric: 'views', read: (c) => c.views },
     { metric: 'interactions', read: (c) => c.interactions }
   ];
+  const comparableAge = channels[0]?.exposure && channels.every(c => c.exposure === channels[0].exposure);
+  if (!comparableAge) return { winnerNetwork: null, winnerMetric: null, winnerRatio: null };
   for (const cand of candidates) {
+    if (cand.metric === 'interactions' && (!channels[0].interactionBasis ||
+        !channels.every(c => c.interactionBasis === channels[0].interactionBasis))) continue;
     const measured = channels
       .map((c) => ({ network: c.network, value: cand.read(c) }))
       .filter((x): x is { network: NetworkKey; value: number } => x.value !== null && x.value >= 0)
       .sort((a, b) => b.value - a.value);
-    if (measured.length < 2) continue;
+    if (measured.length < 2 || measured.length !== channels.length) continue;
     if (measured[0].value === 0 || measured[0].value === measured[1].value) {
       return { winnerNetwork: null, winnerMetric: cand.metric, winnerRatio: null };
     }
@@ -330,20 +339,9 @@ export function buildBrandContentIntelligence(params: {
   // Exclude 24h Stories so lifetime post/reel topics and cross-channel mirrors stay apples-to-apples.
   const rows = params.rows.filter((row) => inferContentKind(row) !== 'story');
 
-  const reachCount = rows.filter((r) => typeof r.reach === 'number' && r.reach > 0).length;
-  const viewsCount = rows.filter((r) => typeof r.impressions === 'number' && r.impressions > 0).length;
-  const scoreUnit: 'reach' | 'views' | 'interactions' =
-    reachCount >= Math.max(1, Math.floor(viewsCount / 2)) && reachCount > 0
-      ? 'reach'
-      : viewsCount > 0
-        ? 'views'
-        : 'interactions';
-  const scoreOf = (row: EvolutionPostRow): number | null => {
-    if (scoreUnit === 'reach') return typeof row.reach === 'number' ? row.reach : null;
-    if (scoreUnit === 'views') return typeof row.impressions === 'number' ? row.impressions : null;
-    return typeof row.interactions === 'number' ? row.interactions : null;
-  };
-
+  const scoreUnit = chooseUnit(rows);
+  const scoreOf = (row: EvolutionPostRow) => score(row, scoreUnit);
+  const evidence = peerEvidence(rows, scoreUnit);
   const allScores = rows.map(scoreOf).filter((v): v is number => v !== null && v >= 0);
   const medianScore = medianOf(allScores);
 
@@ -370,11 +368,7 @@ export function buildBrandContentIntelligence(params: {
   for (const [id, bucket] of byPillar.entries()) {
     if (bucket.rows.length === 0 && id === 'uncategorized') continue;
     const scores = bucket.rows.map(scoreOf).filter((v): v is number => v !== null && v >= 0);
-    const avgScore = avgNullable(scores);
-    const liftVsMedianPct =
-      avgScore !== null && medianScore !== null && medianScore > 0
-        ? Number((((avgScore - medianScore) / medianScore) * 100).toFixed(1))
-        : null;
+    const liftVsMedianPct = evidence.lift(bucket.rows);
     pillars.push({
       id,
       label: bucket.label,
@@ -383,7 +377,7 @@ export function buildBrandContentIntelligence(params: {
       sharePct: totalClassifiedPosts > 0 ? Number(((bucket.rows.length / totalClassifiedPosts) * 100).toFixed(1)) : 0,
       measuredCount: scores.length,
       avgReach: avgNullable(bucket.rows.map((r) => r.reach)),
-      avgViews: avgNullable(bucket.rows.map((r) => r.impressions)),
+      avgViews: avgNullable(bucket.rows.map(r => score(r, 'views'))),
       avgEngagementRate: avgNullable(bucket.rows.map((r) => r.engagementRate), 2),
       liftVsMedianPct,
       smallSample: scores.length < 3
@@ -399,9 +393,7 @@ export function buildBrandContentIntelligence(params: {
     return b.postsCount - a.postsCount || a.label.localeCompare(b.label);
   });
 
-  const topCandidate = pillars.find((p) => p.id !== 'uncategorized' && p.postsCount > 0 && p.measuredCount > 0)
-    ?? pillars.find((p) => p.id !== 'uncategorized' && p.postsCount > 0)
-    ?? null;
+  const topCandidate = pillars.find(p => p.id !== 'uncategorized' && (p.liftVsMedianPct ?? 0) > 0);
   const topPillar = topCandidate
     ? { id: topCandidate.id, label: topCandidate.label, postsCount: topCandidate.postsCount, liftVsMedianPct: topCandidate.liftVsMedianPct }
     : null;
@@ -499,6 +491,7 @@ export function buildBrandContentIntelligence(params: {
   // Platform mirror scoreboard across all paired mirrors
   const boardMap = new Map<NetworkKey, { label: string; appearances: number; wins: number; reaches: Array<number | null>; views: Array<number | null> }>();
   for (const g of mirrors) {
+    if (!g.winnerMetric) continue;
     for (const ch of g.channels) {
       const cur = boardMap.get(ch.network) ?? {
         label: ch.networkLabel,

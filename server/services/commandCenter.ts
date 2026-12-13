@@ -10,9 +10,10 @@ import type {
   NetworkKey,
   PlatformRepository
 } from '../types.js';
-import { computeCanonicalBrandMetrics } from './analyticsMetrics.js';
-import { inferContentKind, resolveLocalDayAndHour } from './contentInsights.js';
-import { selectPostsPublishedInWindow } from './postInventory.js';
+import { computeCanonicalBrandMetrics, measuredTotal } from './analyticsMetrics.js';
+import { peerEvidence } from './postEvidence.js';
+import { inferContentKind, postingSlots, resolveLocalDayAndHour } from './contentInsights.js';
+import { readPostWindow, selectPostsPublishedInWindow } from './postInventory.js';
 import { presentPostRows } from './postMetrics.js';
 import { localDateOf, shiftIsoDate } from './reportingDay.js';
 
@@ -25,7 +26,6 @@ const COMPOSER_NETWORKS = new Set<NetworkKey>([
   'facebook'
 ]);
 
-const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December'
@@ -110,12 +110,6 @@ export function computeMonthBounds(timeZone: string, nowMs: number): {
   return { monthKey, monthLabel, monthStart, today, dayOfMonth, daysInMonth, daysRemaining };
 }
 
-function formatHourRange(hourBlock: number): string {
-  const start = String(hourBlock * 4).padStart(2, '0');
-  const end = String((hourBlock + 1) * 4).padStart(2, '0');
-  return `${start}:00-${end}:00`;
-}
-
 /**
  * Computes the next upcoming `YYYY-MM-DDTHH:mm` in `timeZone` matching `(dayOfWeek 0..6, hourBlock 0..5)`.
  */
@@ -138,13 +132,6 @@ export function computeNextUpcomingLocalSlot(
   const targetDate = shiftIsoDate(todayLocal, daysAhead);
   const hh = String(targetHour).padStart(2, '0');
   return `${targetDate}T${hh}:00`;
-}
-
-function medianOf(values: number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
 export function evaluateGoalPace(params: {
@@ -239,11 +226,14 @@ export async function buildBrandCommandCenter(params: {
   postInventory?: EvolutionPostRow[];
   nowMs?: number;
 }): Promise<BrandCommandCenter> {
-  const { repo, workspace, brand, postInventory } = params;
+  const { repo, workspace, brand } = params;
   const nowMs = params.nowMs ?? Date.now();
   const timeZone = brand.timezone || 'UTC';
   const bounds = computeMonthBounds(timeZone, nowMs);
   const goals = normalizeMonthlyGoals(brand.monthlyGoals);
+  const lookbackStart = shiftIsoDate(bounds.today, -29);
+  const earliest = bounds.monthStart < lookbackStart ? bounds.monthStart : lookbackStart;
+  const postInventory = params.postInventory ?? await readPostWindow(repo, brand, earliest, bounds.today);
 
   // Month-to-date canonical metrics for honest reach / follower delta / clicks actuals.
   const mtd = await computeCanonicalBrandMetrics({
@@ -268,13 +258,12 @@ export async function buildBrandCommandCenter(params: {
     postInventory
   ).filter((row) => inferContentKind(row) !== 'story');
 
-  const hasMeasuredReach = mtd.series.some((pt) => pt.measured && pt.reach > 0) || mtd.reach > 0;
-  const mtdReachActual = mtd.series.some((pt) => pt.measured) || hasMeasuredReach ? mtd.reach : null;
+  const mtdReachActual = measuredTotal(mtd, 'reach');
   const mtdFollowersDeltaActual = mtd.followersDeltaAvailable ? mtd.followersDelta : null;
 
   const hasSmartLinks = workspace.smartLinks.some((s) => s.blogId === brand.blogId);
   const hasClickTracking = Boolean(brand.connections.web?.connected || hasSmartLinks);
-  const mtdClicksActual = hasClickTracking && mtd.series.some((pt) => pt.measured) ? mtd.clicks : null;
+  const mtdClicksActual = mtd.webCoverage?.trackedClicks ?? null;
 
   const pace: GoalPaceItem[] = [
     evaluateGoalPace({
@@ -315,7 +304,7 @@ export async function buildBrandCommandCenter(params: {
     })
   ];
 
-  if (hasClickTracking || goals.clicksTarget !== null) {
+  if (hasClickTracking || mtdClicksActual !== null || goals.clicksTarget !== null) {
     pace.push(
       evaluateGoalPace({
         key: 'clicks',
@@ -333,7 +322,6 @@ export async function buildBrandCommandCenter(params: {
   }
 
   // Last 30 days non-story posts across connected channels for Weekly Action Brief & nextBestSlot.
-  const lookbackStart = shiftIsoDate(bounds.today, -29);
   const recentRows = presentPostRows(
     selectPostsPublishedInWindow(workspace, brand, null, lookbackStart, bounds.today, postInventory).filter(
       (row) => inferContentKind(row) !== 'story'
@@ -341,60 +329,22 @@ export async function buildBrandCommandCenter(params: {
     brand.engagementRatioMode
   );
 
-  // Best upcoming slot across measured recent posts (prefers reach, falls back to views, then interactions).
-  const reachRows = recentRows.filter((r) => typeof r.reach === 'number' && r.reach > 0);
-  const viewRows = recentRows.filter((r) => typeof r.impressions === 'number' && r.impressions > 0);
-  const scoreUnit: 'reach' | 'views' | 'interactions' =
-    reachRows.length >= Math.max(1, Math.floor(viewRows.length / 2)) && reachRows.length > 0
-      ? 'reach'
-      : viewRows.length > 0
-        ? 'views'
-        : 'interactions';
-  const scoreOf = (row: EvolutionPostRow): number | null => {
-    if (scoreUnit === 'reach') return typeof row.reach === 'number' ? row.reach : null;
-    if (scoreUnit === 'views') return typeof row.impressions === 'number' ? row.impressions : null;
-    return typeof row.interactions === 'number' ? row.interactions : null;
-  };
-
-  const slotMap = new Map<string, { dayOfWeek: number; hourBlock: number; sum: number; count: number; netCounts: Map<NetworkKey, number> }>();
-  for (const row of recentRows) {
-    const score = scoreOf(row);
-    if (score === null || score <= 0) continue;
-    const lh = resolveLocalDayAndHour(row.publishedTime, timeZone);
-    if (!lh) continue;
-    const hourBlock = Math.floor(lh.hour / 4);
-    const key = `${lh.dayOfWeek}|${hourBlock}`;
-    const entry = slotMap.get(key) ?? { dayOfWeek: lh.dayOfWeek, hourBlock, sum: 0, count: 0, netCounts: new Map() };
-    entry.sum += score;
-    entry.count += 1;
-    entry.netCounts.set(row.network, (entry.netCounts.get(row.network) ?? 0) + 1);
-    slotMap.set(key, entry);
-  }
-
+  const { bestSlot, bestCell, scoredItems, scoreUnit } = postingSlots(recentRows, timeZone);
   let nextBestSlot: BrandCommandCenter['nextBestSlot'] = null;
-  let bestSlotAvg = -1;
-  for (const entry of slotMap.values()) {
-    const avg = Math.round(entry.sum / entry.count);
-    if (avg > bestSlotAvg || (avg === bestSlotAvg && entry.count > (nextBestSlot?.sampleCount ?? 0))) {
-      bestSlotAvg = avg;
-      let topNet = preferredComposerNetwork(brand);
-      let topNetCount = -1;
-      for (const [net, c] of entry.netCounts.entries()) {
-        if (COMPOSER_NETWORKS.has(net) && c > topNetCount) {
-          topNet = net;
-          topNetCount = c;
-        }
-      }
-      nextBestSlot = {
-        network: topNet,
-        dayLabel: DAY_NAMES[entry.dayOfWeek],
-        hourRange: formatHourRange(entry.hourBlock),
-        localDateTime: computeNextUpcomingLocalSlot(entry.dayOfWeek, entry.hourBlock, timeZone, nowMs),
-        sampleCount: entry.count,
-        avgScore: avg,
-        scoreUnit
-      };
+  if (bestSlot && bestCell) {
+    const { dayOfWeek: day, hourBlock: block } = bestCell;
+    const counts = new Map<NetworkKey, number>();
+    for (const { row } of scoredItems) {
+      const local = resolveLocalDayAndHour(row.publishedTime, timeZone);
+      if (!local || local.dayOfWeek !== day || Math.floor(local.hour / 4) !== block || !COMPOSER_NETWORKS.has(row.network)) continue;
+      counts.set(row.network, (counts.get(row.network) ?? 0) + 1);
     }
+    const [network, n] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0] ?? [preferredComposerNetwork(brand), 0];
+    nextBestSlot = {
+      network, dayLabel: bestSlot.dayLabel, hourRange: bestSlot.hourRange, sampleCount: bestSlot.count,
+      avgScore: bestSlot.avgScore, scoreUnit,
+      localDateTime: n >= 3 && bestSlot.avgScore > 0 ? computeNextUpcomingLocalSlot(day, block, timeZone, nowMs) : null
+    };
   }
 
   // Deterministic Weekly Action Brief (up to 4 grounded actions, zero hallucinated metrics).
@@ -417,28 +367,29 @@ export async function buildBrandCommandCenter(params: {
   }
 
   // 2. Top breakout / winning post to remix
-  const scoredRecent = recentRows
-    .map((row) => ({ row, score: scoreOf(row) }))
-    .filter((x): x is { row: EvolutionPostRow; score: number } => x.score !== null && x.score > 0);
-  const medianScore = medianOf(scoredRecent.map((x) => x.score));
-  const bestItem = scoredRecent.sort((a, b) => b.score - a.score)[0];
-  if (bestItem && medianScore !== null && medianScore > 0) {
-    const multiplier = Number((bestItem.score / medianScore).toFixed(1));
+  const { peers } = peerEvidence(recentRows, scoreUnit);
+  const bestItem = scoredItems.flatMap(item => {
+    const base = peers.get(item.row);
+    return base && base.median > 0 && item.score >= 1.5 * base.median
+      ? [{ ...item, multiplier: item.score / base.median, count: base.count }] : [];
+  }).sort((a,b) => b.multiplier - a.multiplier)[0];
+  if (bestItem) {
+    const multiplier = Number(bestItem.multiplier.toFixed(1));
     const composerNet = COMPOSER_NETWORKS.has(bestItem.row.network) ? bestItem.row.network : defaultNet;
     const formatName = bestItem.row.format || 'post';
     const hook = compactHook(bestItem.row.title);
     actionBrief.push({
       id: `remix-${bestItem.row.id}`,
-      priority: multiplier >= 1.5 ? 'positive' : 'medium',
+      priority: 'positive',
       category: 'winner',
-      title: multiplier >= 1.5 ? `Repeat your ${multiplier}x winning ${formatName.toLowerCase()} angle` : `Build a follow-up to your top ${formatName.toLowerCase()}`,
+      title: `Repeat your ${multiplier}x winning ${formatName.toLowerCase()} angle`,
       detail: `"${hook}" reached ${bestItem.score.toLocaleString('en-US')} ${scoreUnit} on ${brand.connections[bestItem.row.network]?.label ?? bestItem.row.network}. Turn this topic into a fresh sequel.`,
-      evidence: `${multiplier}x median · n=${scoredRecent.length} posts`,
+      evidence: `${multiplier}x median of ${bestItem.count} comparable posts`,
       cta: {
         kind: 'planner',
         label: 'Remix in Planner',
         network: composerNet,
-        suggestedLocalTime: nextBestSlot?.localDateTime,
+        suggestedLocalTime: nextBestSlot?.localDateTime ?? undefined,
         aiPrompt: `Create a fresh ${formatName} follow-up for ${composerNet} inspired by our top performing post: "${hook}". Keep a strong opening hook and clear call to action.`,
         sourcePostId: bestItem.row.id
       }
@@ -462,14 +413,14 @@ export async function buildBrandCommandCenter(params: {
         kind: 'planner',
         label: 'Schedule next post',
         network: nextBestSlot?.network ?? defaultNet,
-        suggestedLocalTime: nextBestSlot?.localDateTime,
+        suggestedLocalTime: nextBestSlot?.localDateTime ?? undefined,
         aiPrompt: `Write a high-engagement ${nextBestSlot?.network ?? defaultNet} post for ${brand.name} to keep our ${bounds.monthLabel} publishing cadence on track.`
       }
     });
   }
 
   // 4. Best posting slot opportunity
-  if (nextBestSlot && actionBrief.length < 4) {
+  if (nextBestSlot?.localDateTime && actionBrief.length < 4) {
     actionBrief.push({
       id: `timing-${nextBestSlot.dayLabel}-${nextBestSlot.hourRange}`,
       priority: 'medium',
@@ -502,7 +453,7 @@ export async function buildBrandCommandCenter(params: {
         kind: 'planner',
         label: 'Create post now',
         network: defaultNet,
-        suggestedLocalTime: nextBestSlot?.localDateTime,
+        suggestedLocalTime: nextBestSlot?.localDateTime ?? undefined,
         aiPrompt: `Create a quick, engaging ${defaultNet} update for ${brand.name} to re-engage followers this week.`
       }
     });

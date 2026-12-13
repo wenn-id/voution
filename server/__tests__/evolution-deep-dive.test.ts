@@ -269,12 +269,12 @@ describe('Evolution Deep-Dive (Track A backend: IG/FB/TikTok sync, D1 Story arch
       views: 17050
     });
 
-    // Explore Insights: Reel is breakout winner vs median, bestSlot and takeaways populated
+    // Sparse results support a descriptive ranking but no peer comparison.
     expect(data.exploreInsights.scoreUnit).toBe('reach');
     expect(data.exploreInsights.formatWinners[0].format).toBe('Reel');
-    expect(data.exploreInsights.outliers.top[0].id).toBe('ext-ig-m-reel-1');
+    expect(data.exploreInsights.outliers.top).toEqual([]);
     expect(data.exploreInsights.bestSlot).not.toBeNull();
-    expect(data.exploreInsights.takeaways.length).toBeGreaterThanOrEqual(2);
+    expect(data.exploreInsights.takeaways.join(' ')).not.toContain('Breakout');
     expect(data.compare).not.toBeNull();
     await h.app.close();
   });

@@ -285,3 +285,11 @@ export function relabelPeriodEndRows(
   }
   snap.providerDay = { timeZone: providerTimeZone, label: 'period_covered', relabelledAt: nowIso, rowsMoved };
 }
+
+export function instagramCoverageNotice(snapshot?: NetworkMetricSnapshot): string {
+  const progress = snapshot?.instagramDaily;
+  const pending = progress
+    ? `${progress.pendingDays} days pending (${progress.pendingViews.length} missing views, ${progress.pendingInteractions.length} missing interactions).`
+    : 'Daily coverage has not been checked yet.';
+  return `Instagram checks up to 6 completed days per sync for views and interactions in the last 28 days. ${pending} Reach history can extend to 84 days and post history to 90 days.`;
+}

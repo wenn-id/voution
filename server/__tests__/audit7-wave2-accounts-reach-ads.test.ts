@@ -56,14 +56,16 @@ describe('#125 provider period-unique reach is shown only for the window it cove
     // 28 days x 10 daily reach: the daily sum is 280, the provider's own unique count is 120.
     await h.seedDaily('instagram', dates('2026-11-06', 28).map((date) => ({ date, impressions: 50, reach: 10 })));
     await h.mutate((ws, brand) => {
+      brand.connections.instagram.accountId = 'ig-test';
       const snap = getNetworkSnapshot(ws, brand.blogId, 'instagram');
       recordMetricTotal(snap, 'period_reach_28d', {
         metric: 'insights.reach (period=days_28)',
         value: 120,
         unit: 'unique accounts',
         kind: 'range_total',
-        intervalStart: '2026-11-06T00:00:00.000Z',
-        intervalEnd: '2026-12-03T10:00:00.000Z',
+        accountId: 'ig-test', calendar: 'America/Los_Angeles', since: '2026-11-06', until: '2026-12-03',
+        intervalStart: '2026-11-06T08:00:00.000Z',
+        intervalEnd: '2026-12-04T08:00:00.000Z',
         observedAt: TODAY
       });
     });

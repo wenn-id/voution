@@ -1,3 +1,4 @@
+import * as proactiveAlerts from '../services/proactiveAlerts.js';
 import * as socialSync from '../services/socialSync.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,12 +39,14 @@ describe('Audit #8 Must-Fix (#1-#6): cron auto-sync, subrequest cap, atomic /syn
     await h.repo.touchOAuthCredentialSync(h.blogId, 'instagram', old);
     await markConnected(h, 'instagram');
     await markConnected(h, 'facebook');
+    const evaluate = vi.spyOn(proactiveAlerts, 'evaluateBrandAlerts');
     const sync = vi.spyOn(socialSync, 'syncBrandChannelMetrics').mockImplementation(async ({ onlyNetwork }) => {
       if (slow) vi.setSystemTime(Date.parse(TODAY) + 45_000);
       return { syncedNetworks: [onlyNetwork!], skippedNetworks: [], partialNetworks: [], details: {} };
     });
     const tick = await runScheduledJobs(h.repo, undefined, { onlyUserId: h.userId, autoSyncStaleChannels: true });
     expect(tick.syncedChannelsCount).toBe(slow ? 1 : 2);
+    expect(evaluate).toHaveBeenCalledWith(expect.objectContaining({ nowMs: Date.now() }));
     expect(new Set(sync.mock.calls.map(([args]) => args.onlyNetwork)).size).toBe(slow ? 1 : 2);
     await h.app.close();
   });

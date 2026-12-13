@@ -144,10 +144,10 @@ export interface BrandCommandCenter {
     network: NetworkKey;
     dayLabel: string;
     hourRange: string;
-    localDateTime: string;
+    localDateTime: string | null;
     sampleCount: number;
     avgScore: number;
-    scoreUnit: 'reach' | 'views' | 'interactions';
+    scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   } | null;
 }
 
@@ -180,6 +180,9 @@ export interface MirrorChannelEntry {
   publishedAt: string;
   permalink: string | null;
   reach: number | null;
+  impressions: number | null;
+  exposure: string | null;
+  interactionBasis: string | null;
   views: number | null;
   interactions: number | null;
   engagementRate: number | null;
@@ -194,7 +197,7 @@ export interface CrossChannelMirrorGroup {
   similarityPct: number;
   publishedDate: string;
   winnerNetwork: NetworkKey | null;
-  winnerMetric: 'reach' | 'views' | 'interactions' | null;
+  winnerMetric: 'reach' | 'views' | 'impressions' | 'interactions' | null;
   winnerRatio: number | null;
   channels: MirrorChannelEntry[];
 }
@@ -213,7 +216,7 @@ export interface BrandContentIntelligence {
   isDefaultPillars: boolean;
   totalClassifiedPosts: number;
   medianScore: number | null;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   pillars: ContentPillarSummary[];
   topPillar: { id: string; label: string; postsCount: number; liftVsMedianPct: number | null } | null;
   postPillars: Record<string, { pillarId: string; pillarLabel: string; source: 'manual' | 'auto' | 'uncategorized' }>;
@@ -425,6 +428,11 @@ export interface ObjectCounterSnapshot {
 
 /** A provider total that is NOT a daily measurement, stored with its exact interval and units. */
 export interface MetricTotalSnapshot {
+  /** Inclusive date labels attested by the provider, separate from the observation timestamp. */
+  accountId?: string;
+  calendar?: string;
+  since?: string;
+  until?: string;
   metric: string;
   value: number;
   unit: string;
@@ -451,6 +459,7 @@ export interface NetworkMetricSnapshot {
   objects: Record<string, ObjectCounterSnapshot>;
   totals: Record<string, MetricTotalSnapshot>;
   coverage?: MetricCoverageNote;
+  instagramDaily?: { attempts?: Record<string, string>; pendingViews: string[]; pendingInteractions: string[]; pendingDays: number };
   /** Set once the pre-audit daily rows of this network were flagged invalid. */
   legacyInvalidatedAt?: string;
   /** Set once follower counts a pre-audit sync copied onto historical dates were flagged unobserved. */
@@ -726,7 +735,7 @@ export interface EvolutionInsightHeatmapCell {
   hourBlock: number;
   count: number;
   avgScore: number | null;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
 }
 
 export interface EvolutionInsightOutlier {
@@ -746,7 +755,7 @@ export interface EvolutionInsightOutlier {
 
 export interface EvolutionExploreInsights {
   sampleSize: number;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   medianScore: number | null;
   bestTimeHeatmap: EvolutionInsightHeatmapCell[];
   bestSlot: { dayLabel: string; hourRange: string; avgScore: number; count: number } | null;
@@ -777,6 +786,7 @@ export interface EvolutionExploreInsights {
 }
 
 export interface EvolutionDeepDiveData {
+  coverageNotice?: string | null;
   connected: boolean;
   network: NetworkKey;
   networkLabel: string;
@@ -2134,7 +2144,16 @@ export interface UserHydrationOptions {
   chunks?: 'all' | 'none' | ChunkedCollectionKey[];
 }
 
+export interface PostInventoryDepth {
+  network: NetworkKey;
+  accountId: string | null;
+  oldest: string;
+  count: number;
+}
+
 export interface PlatformRepository {
+  postInventoryDepth(blogId: number, network?: NetworkKey): Promise<PostInventoryDepth[]>;
+  earliestStoryDay(blogId: number, network: NetworkKey, timezone: string, accountId?: string): Promise<string | null>;
   readonly driver: 'd1' | 'local-file' | 'memory';
   ensureReady(): Promise<void>;
   countUsers(): Promise<number>;
@@ -2226,7 +2245,7 @@ export interface PlatformRepository {
    */
   listPostInventory(
     blogId: number,
-    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number }
+    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number; allPages?: boolean }
   ): Promise<EvolutionPostRow[]>;
   listRecentBrandEvents(blogIds: number[], limit?: number): Promise<WebEventRow[]>;
   countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number>;

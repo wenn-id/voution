@@ -4400,7 +4400,7 @@ export function registerProductionExtraRoutes(
     }
     // Figures are recomputed on every read against the tracker's dates (#148): exact tag tokens,
     // successful publications only, measured post values joined by stable id.
-    const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+    const postInventory = await repo.listPostInventory(access.brand.blogId, { allPages: true });
     const tagIndex = indexTaggedPublications(access.owner.workspace, access.brand, postInventory);
     return {
       data: access.owner.workspace.campaignsDashboard
@@ -4460,7 +4460,7 @@ export function registerProductionExtraRoutes(
     };
     access.owner.workspace.campaignsDashboard.unshift(item);
     await repo.saveUser(access.owner);
-    const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+    const postInventory = await repo.listPostInventory(access.brand.blogId, { allPages: true });
     return { data: presentCampaignTracker(item, indexTaggedPublications(access.owner.workspace, access.brand, postInventory)) };
   });
 
@@ -4485,7 +4485,7 @@ export function registerProductionExtraRoutes(
     await repo.saveUser(found.owner);
     const trackerBrand = found.owner.workspace.brands.find((b) => b.blogId === found.item.blogId);
     const postInventory = trackerBrand
-      ? await repo.listPostInventory(trackerBrand.blogId, { limit: 1000 })
+      ? await repo.listPostInventory(trackerBrand.blogId, { allPages: true })
       : [];
     return {
       data: trackerBrand

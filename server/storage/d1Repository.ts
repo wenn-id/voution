@@ -1,7 +1,9 @@
 import { referrerHostSql } from '../services/referrerHost.js';
 import {
+  markInventoryIncomplete,
   mergePostRowPair,
   postInstant,
+  postLocalDate,
   postInventoryKeyOf,
   providerPostIdOf
 } from '../services/postInventory.js';
@@ -65,6 +67,7 @@ import {
   type PendingFlowDeliveryRow,
   type PlatformGlobalMeta,
   type PlatformRepository,
+  type PostInventoryDepth,
   type PruneSummary,
   type RateLimitResult,
   type RealtimeAggregation,
@@ -4097,9 +4100,43 @@ export class D1PlatformRepository implements PlatformRepository {
     }
   }
 
+  async postInventoryDepth(blogId: number, network?: NetworkKey) {
+    await this.ensureReady();
+    const result = await this.withPostInventoryTable(() =>
+      this.db.prepare(`SELECT network, account_id AS accountId, MIN(published_time) AS oldest, COUNT(*) AS count
+        FROM post_inventory WHERE blog_id = ? ${network ? 'AND network = ?' : ''}
+        GROUP BY network, account_id`)
+        .bind(...(network ? [blogId, network] : [blogId])).all<PostInventoryDepth>()
+    );
+    return result.results;
+  }
+
+  async earliestStoryDay(blogId: number, network: NetworkKey, timezone: string, accountId?: string) {
+    await this.ensureReady();
+    // Date-only legacy posts keep their calendar day. Compare the two minima in brand time.
+    const result = await this.withPostInventoryTable(() =>
+      this.db.prepare(`SELECT MIN(published_time) AS oldest, json_extract(post, '$.publishedTime') IS NOT NULL AS timed
+        FROM (
+          SELECT published_time, CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END AS post
+          FROM post_inventory WHERE blog_id = ? AND network = ?
+            AND (? IS NULL OR account_id IS NULL OR account_id = '' OR account_id = ?)
+        ) WHERE json_extract(post, '$.id') IS NOT NULL AND (
+          json_extract(post, '$.contentKind') = 'story' OR (
+            COALESCE(json_extract(post, '$.contentKind'), '') = ''
+            AND COALESCE(json_extract(post, '$.collaboratorHandle'), '') = ''
+            AND (json_extract(post, '$.format') LIKE '%story%' OR json_extract(post, '$.format') LIKE '%stories%')
+          )
+        ) GROUP BY timed`)
+        .bind(blogId, network, accountId || null, accountId || null).all<{ oldest: string; timed: number }>()
+    );
+    return result.results.map(({ oldest, timed }) =>
+      postLocalDate({ publishedAt: oldest, publishedTime: timed ? oldest : undefined }, timezone)
+    ).sort()[0] ?? null;
+  }
+
   async listPostInventory(
     blogId: number,
-    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number }
+    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number; allPages?: boolean }
   ): Promise<EvolutionPostRow[]> {
     await this.ensureReady();
     const limit = Math.max(1, Math.min(2000, Math.floor(options?.limit ?? 1000)));
@@ -4117,27 +4154,35 @@ export class D1PlatformRepository implements PlatformRepository {
       clauses.push('published_time <= ?');
       binds.push(options.untilIso);
     }
-    binds.push(limit);
-
-    const res = await this.withPostInventoryTable(() =>
-      this.db
-        .prepare(
-          `SELECT payload_json FROM post_inventory
-           WHERE ${clauses.join(' AND ')}
-           ORDER BY published_time DESC
-           LIMIT ?`
-        )
-        .bind(...binds)
-        .all<{ payload_json: string }>()
-    );
-
     const out: EvolutionPostRow[] = [];
-    for (const r of res.results) {
-      try {
-        out.push(JSON.parse(String(r.payload_json)) as EvolutionPostRow);
-      } catch {
-        // Skip corrupt row
+    type Row = { published_time: string; network: NetworkKey; post_key: string; payload_json: string };
+    let cursor: Row | undefined;
+    // Include the entire primary key in the cursor. Hundreds of posts can share one timestamp.
+    for (;;) {
+      const where = [...clauses];
+      const args = [...binds];
+      if (cursor) {
+        where.push('(published_time, network, post_key) < (?, ?, ?)');
+        args.push(cursor.published_time, cursor.network, cursor.post_key);
       }
+      const res = await this.withPostInventoryTable(() =>
+        this.db.prepare(`SELECT published_time, network, post_key, payload_json FROM post_inventory
+          WHERE ${where.join(' AND ')}
+          ORDER BY published_time DESC, network DESC, post_key DESC LIMIT ?`)
+          .bind(...args, limit).all<Row>()
+      );
+      for (const r of res.results) {
+        try {
+          const row = JSON.parse(r.payload_json) as EvolutionPostRow;
+          if (!row?.id || row.blogId !== blogId || row.network !== r.network || !row.publishedAt) {
+            markInventoryIncomplete(out, r.network);
+          } else out.push(row);
+        } catch {
+          markInventoryIncomplete(out, r.network);
+        }
+      }
+      if (!options?.allPages || res.results.length < limit) break;
+      cursor = res.results[res.results.length - 1];
     }
     return out;
   }
