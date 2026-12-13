@@ -132,13 +132,13 @@ it('A5 | pair only the days behind the change and surface full totals', async ()
   });
 });
 
-it('A6 | former activity cannot inflate growth or follower engagement', async () => {
+it.each([10, 0])('A6 | former activity cannot inflate growth or follower engagement with %i interactions', async (interactions) => {
   const f = await setup();
   f.brand.engagementRatioMode = 'FOLLOWERS';
   f.put('2026-12-07', { impressions: 50 });
   f.put('2026-12-08', { impressions: 50 });
   f.put(yesterday, { impressions: 50 });
-  f.put(today, { impressions: 50, followers: 100, interactions: 10 });
+  f.put(today, { impressions: 50, followers: 100, interactions });
   f.workspace.metricsSeries[String(f.h.blogId)].instagram!.push({
     accountId: 'old',
     date: yesterday,
@@ -152,9 +152,10 @@ it('A6 | former activity cannot inflate growth or follower engagement', async ()
   const m = await f.metrics(yesterday, today);
   const p = await f.metrics('2026-12-07', '2026-12-08');
   expect(m.engagement.organicSocial).toMatchObject({
-    numerator: 10,
+    numerator: interactions,
     denominator: 100,
-    rate: 10,
+    rate: interactions,
+    reason: expect.stringContaining('left out'),
     uncoveredInteractions: 90
   });
   expect(comparePeriodsLikeForLike(m, p, 2).changePct).toBe(0);
@@ -227,6 +228,24 @@ it('A16 | filter KPIs and post rankings by the same historical account', async (
   expect(rows.rows.map((r) => r[3])).toEqual(['900']);
 });
 
+it('A6 | unfiltered deep dives compare historical measurements across both periods', async () => {
+  const f = await setup();
+  const old = { accountId: 'old', reach: 10, interactions: 2, followers: 20, clicks: 1 };
+  f.put(today, { impressions: 250 });
+  f.workspace.metricsSeries[String(f.h.blogId)].instagram!.push(
+    { ...old, date: yesterday, impressions: 25 },
+    { ...old, date: today, impressions: 50 }
+  );
+  await f.save();
+  expect((await f.deep()).compare.metrics.impressions).toMatchObject({
+    observedCurrent: 300,
+    previous: 25,
+    current: 50,
+    deltaPct: 100,
+    comparedAccountDays: 1
+  });
+});
+
 it('A5/A6 | no relative change across accounts or over an explicit zero baseline', async () => {
   const f = await setup();
   f.put(today, { impressions: 250, reach: 100, interactions: 20 });
@@ -241,8 +260,8 @@ it('A5/A6 | no relative change across accounts or over an explicit zero baseline
   });
   await f.save();
   const compare = (await f.deep()).compare.metrics;
-  for (const key of ['impressions', 'reach', 'interactions']) {
-    expect(compare[key]).toMatchObject({ previous: null, comparedAccountDays: 0, deltaPct: null });
+  for (const [key, previous] of Object.entries({ impressions: 25, reach: 10, interactions: 2 })) {
+    expect(compare[key]).toMatchObject({ previous, comparedAccountDays: 0, deltaPct: null });
   }
   expect(comparePeriodsLikeForLike(await f.metrics(), await f.metrics(yesterday, yesterday), 1)).toMatchObject({
     basis: 'unavailable',

@@ -401,9 +401,8 @@ export interface EngagementSet {
 }
 
 function finishEngagement(set: EngagementSet, missingReason: string): EngagementSet {
-  // Every recorded interaction lacks a denominator: the covered subset says nothing about them.
-  const nothingCovered = set.numerator === 0 && set.uncoveredInteractions > 0;
-  if (set.denominator !== null && set.denominator > 0 && !nothingCovered) {
+  // A denominator is added only for measured interactions, including explicit zero.
+  if (set.denominator !== null && set.denominator > 0) {
     set.rate = (set.numerator / set.denominator) * 100;
     set.reason = set.missingInteractionDays > 0
       ? 'Only account-days with measured reach and interactions are included'

@@ -118,11 +118,12 @@
                 <td><BmBadge tone="neutral">{{ rep.format === 'PPTX' ? 'PDF' : rep.format }}</BmBadge></td>
                 <td class="tabular-nums">{{ rep.dateFrom }} to {{ rep.dateTo }}</td>
                 <td class="tabular-nums">
-                  <template v-if="rep.summaryMetrics.deliveryTotals">
+                  <template v-if="rep.summaryMetrics.deliveryTotals && Object.values(rep.summaryMetrics.deliveryTotals).some(total => total !== null)">
                     <div v-for="(total, unit) in rep.summaryMetrics.deliveryTotals" :key="unit">
                       <span v-if="total !== null">{{ total.toLocaleString() }} {{ unit }}</span>
                     </div>
                   </template>
+                  <template v-else-if="rep.summaryMetrics.deliveryTotals">—</template>
                   <template v-else>{{ rep.summaryMetrics.impressions?.toLocaleString() ?? '—' }} impressions</template>
                 </td>
                 <td class="tabular-nums">{{ rep.summaryMetrics.reach?.toLocaleString() ?? '—' }}</td>

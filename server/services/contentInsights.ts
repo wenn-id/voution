@@ -607,7 +607,7 @@ export async function buildEvolutionDeepDive(params: {
     dateFrom,
     dateTo,
     fillMissingDates: true,
-    accountId: activeAccountId,
+    accountId: params.accountId,
     postInventory,
     skipPublicationCounts: true
   });
@@ -795,7 +795,7 @@ export async function buildEvolutionDeepDive(params: {
       dateFrom: compareRange.dateFrom,
       dateTo: compareRange.dateTo,
       fillMissingDates: true,
-      accountId: activeAccountId,
+      accountId: params.accountId,
       postInventory,
       skipPublicationCounts: true
     });
