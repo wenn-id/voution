@@ -1,5 +1,5 @@
 import type { AdCampaignDailyPoint } from '../../types.js';
-import { fetchWithTimeout } from '../../security/authGuard.js';
+import { fetchJsonWithTimeout } from '../../security/authGuard.js';
 import { returnedNumber } from '../socialTransport.js';
 import {
   type CampaignInfo,
@@ -35,11 +35,10 @@ async function pages<T>(path: string, token: string, query: Record<string, strin
       url.searchParams.set('page_size', String(size));
       url.searchParams.set('page', String(page));
     }
-    const response = await fetchWithTimeout(url.toString(), {
+    const { response, body } = await fetchJsonWithTimeout<Page<T>>(url.toString(), {
       headers: { 'Access-Token': token }
     });
     requireImport(response.ok, 'TikTok HTTP ' + response.status);
-    const body = (await response.json()) as Page<T>;
     requireImport(
       body?.code === 0 && Array.isArray(body.data?.list),
       'TikTok rejected the request or returned an incomplete page'
@@ -47,14 +46,13 @@ async function pages<T>(path: string, token: string, query: Record<string, strin
     const { list, page_info: info } = body.data;
     rows.push(...list);
     if (!size) return rows;
-    if (!info) {
-      requireImport(page === 1 && list.length < size, 'Missing pagination details');
-      return rows;
-    }
-    const reported = Number(info.total_page);
+    const reported = info?.total_page;
     requireImport(
-      Number.isSafeInteger(reported) &&
-        reported >= 0 &&
+      info && typeof reported === 'number' && Number.isSafeInteger(reported),
+      'Missing pagination details'
+    );
+    requireImport(
+      reported >= 0 &&
         reported <= 200 &&
         (reported > 0 || list.length === 0) &&
         (info.page == null || Number(info.page) === page),

@@ -1,4 +1,4 @@
-import { campaignWarnings, readCampaign, revenueBasis } from '../services/adCampaignMetrics.js';
+import { campaignWarnings, readCampaign, RevenueBasis } from '../services/adCampaignMetrics.js';
 import { validDailyBudget } from '../security/brandAccess.js';
 import { summarizeEffectiveAiConfig } from '../services/aiAssistant.js';
 import {
@@ -2552,7 +2552,7 @@ export function registerProductionCoreRoutes(
         repo,
         access.owner.userId,
         (fresh) => {
-          mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks, access.owner.workspace.adCampaigns);
+          mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks, access.owner.workspace.adCampaigns, access.brand.connections);
           const freshBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
           let emitted: GeneratedAlert[] = [];
           if (freshBrand) {
@@ -5692,7 +5692,7 @@ export function registerProductionCoreRoutes(
         spend: number;
         clicks: number;
         revenue: number;
-        bases: Set<string>;
+        basis: RevenueBasis;
         revenueSpend: number;
         revenueCampaigns: number;
         campaigns: number;
@@ -5718,7 +5718,7 @@ export function registerProductionCoreRoutes(
         spend: 0,
         clicks: 0,
         revenue: 0,
-        bases: new Set<string>(),
+        basis: new RevenueBasis(),
         revenueSpend: 0,
         revenueCampaigns: 0,
         campaigns: 0
@@ -5729,7 +5729,7 @@ export function registerProductionCoreRoutes(
       bucket.campaigns += 1;
       // ROAS only over campaigns whose purchase value was reported; the others are not zero revenue.
       if (c.revenue !== null) {
-        bucket.bases.add(revenueBasis(c));
+        bucket.basis.add(c);
         bucket.revenue += c.revenue;
         bucket.revenueSpend += c.spend;
         bucket.revenueCampaigns += 1;
@@ -5745,7 +5745,7 @@ export function registerProductionCoreRoutes(
       revenue: b.revenueCampaigns > 0 ? b.revenue : null,
       revenueCampaigns: b.revenueCampaigns,
       revenueSpend: b.revenueSpend,
-      roas: b.bases.size === 1 && b.currency && b.revenueSpend > 0 ? b.revenue / b.revenueSpend : null,
+      roas: b.basis.compatible && b.currency && b.revenueSpend > 0 ? b.revenue / b.revenueSpend : null,
       campaigns: b.campaigns
     }));
     const distinctWindows = new Set([...windowKeys.values()].map((w) => `${w.since}|${w.until}`));
@@ -5759,7 +5759,7 @@ export function registerProductionCoreRoutes(
       blendedRoasNote = 'Not shown: campaign figures cover different date windows.';
     } else if (spendByCurrency.length === 1) {
       blendedRoas = spendByCurrency[0].roas;
-      if ([...byCurrency.values()].some(b => b.bases.size > 1)) blendedRoasNote = 'Purchase definitions or attribution windows differ.';
+      if ([...byCurrency.values()].some(b => b.revenueCampaigns > 0 && !b.basis.compatible)) blendedRoasNote = 'Purchase definitions or attribution windows differ.';
       else if (blendedRoas === null) blendedRoasNote = 'No purchase value was reported for positive spend.';
       else if (spendByCurrency[0].revenueCampaigns < spendByCurrency[0].campaigns)
         blendedRoasNote = `Only ${spendByCurrency[0].revenueCampaigns} of ${spendByCurrency[0].campaigns} campaigns reported purchase value.`;

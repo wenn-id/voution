@@ -1397,6 +1397,8 @@ export interface SmartLink {
 }
 
 export interface AdCampaignDailyPoint {
+  /** Purchase attribution at the time this delivery was measured. */
+  attributionWindow?: string;
   /** All conversion value, including leads. Never used as purchase revenue. */
   conversionValue?: number | null;
   date: string;

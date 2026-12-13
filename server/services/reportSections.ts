@@ -1,4 +1,4 @@
-import { campaignWarnings, readCampaign, revenueBasis } from './adCampaignMetrics.js';
+import { campaignWarnings, readCampaign, RevenueBasis } from './adCampaignMetrics.js';
 import { isImportedAdCampaign } from './socialSync.js';
 import type { AdCampaign, BeeloftDatabase, Brand, ReportSectionSnapshot, ReportTemplate } from '../types.js';
 
@@ -120,7 +120,7 @@ export function resolveCampaignSpendSection(params: {
       conversions: number;
       conversionCampaigns: number;
       revenue: number;
-      bases: Set<string>;
+      basis: RevenueBasis;
       revenueSpend: number;
       revenueCampaigns: number;
       campaigns: number;
@@ -136,7 +136,7 @@ export function resolveCampaignSpendSection(params: {
       conversions: 0,
       conversionCampaigns: 0,
       revenue: 0,
-      bases: new Set<string>(),
+      basis: new RevenueBasis(),
       revenueSpend: 0,
       revenueCampaigns: 0,
       campaigns: 0
@@ -152,7 +152,7 @@ export function resolveCampaignSpendSection(params: {
       bucket.conversionCampaigns += 1;
     }
     if (conversionsMeasured && c.revenue !== null) {
-      bucket.bases.add(revenueBasis(c));
+      bucket.basis.add(c);
       bucket.revenue += c.revenue;
       bucket.revenueSpend += c.spend;
       bucket.revenueCampaigns += 1;
@@ -169,7 +169,7 @@ export function resolveCampaignSpendSection(params: {
       clicks: b.clicks,
       conversions: b.conversionCampaigns > 0 ? b.conversions : null,
       revenue: b.revenueCampaigns > 0 ? b.revenue : null,
-      roas: b.bases.size === 1 && b.currency && b.revenueSpend > 0 ? b.revenue / b.revenueSpend : null,
+      roas: b.basis.compatible && b.currency && b.revenueSpend > 0 ? b.revenue / b.revenueSpend : null,
       campaigns: b.campaigns,
       revenueCampaigns: b.revenueCampaigns
     }));

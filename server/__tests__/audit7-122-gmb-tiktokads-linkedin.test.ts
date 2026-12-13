@@ -137,6 +137,7 @@ describe('audit #122: live importers for Google Business Profile, TikTok Ads (Ma
           JSON.stringify({
             code: 0,
             data: {
+              page_info: { page: 1, total_page: 1 },
               list: [
                 {
                   dimensions: { stat_time_day: '2026-11-20 00:00:00' },
@@ -157,6 +158,7 @@ describe('audit #122: live importers for Google Business Profile, TikTok Ads (Ma
           JSON.stringify({
             code: 0,
             data: {
+              page_info: { page: 1, total_page: 1 },
               list: [
                 {
                   campaign_id: '9011',
@@ -176,6 +178,7 @@ describe('audit #122: live importers for Google Business Profile, TikTok Ads (Ma
           JSON.stringify({
             code: 0,
             data: {
+              page_info: { page: 1, total_page: 1 },
               list: [
                 {
                   dimensions: { campaign_id: '9011', stat_time_day: '2026-11-20 00:00:00' },

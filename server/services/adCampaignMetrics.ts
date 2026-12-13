@@ -42,14 +42,28 @@ export function campaignWarnings(workspace: BeeloftDatabase, brand: Brand, platf
     });
 }
 
-export function revenueBasis(c: AdCampaign) {
-  return [
-    c.conversionDefinition ?? c.platform,
-    c.revenueDefinition ?? c.platform,
-    c.attributionWindow ?? c.platform,
-    c.metricsWindow?.since,
-    c.metricsWindow?.until
-  ].join('|');
+export class RevenueBasis {
+  private readonly windows = new Set<string>();
+  private readonly definitions = new Set<string>();
+
+  add(c: AdCampaign) {
+    const definition = c.conversionDefinition ?? c.platform;
+    // A measured zero has no action type. It contributes spend without choosing
+    // between purchase actions, which must still agree across nonzero campaigns.
+    const zero = c.platform === 'metaAds' && c.revenue === 0 &&
+      definition === 'purchases (none reported, last 30 days)';
+    const metaPurchase = c.platform === 'metaAds' && (zero ||
+      /^(omni_purchase|purchase|offsite_conversion\.fb_pixel_purchase) \(provider default attribution window, last 30 days\)$/.test(definition));
+    this.windows.add(JSON.stringify([
+      c.platform, metaPurchase, c.revenueDefinition, c.attributionWindow,
+      c.metricsWindow?.since, c.metricsWindow?.until
+    ]));
+    if (!zero) this.definitions.add(definition);
+  }
+
+  get compatible() {
+    return this.windows.size === 1 && this.definitions.size <= 1;
+  }
 }
 
 function selectRange(c: AdCampaign, since: string, until: string, preset: string): AdCampaign | null {
@@ -65,9 +79,17 @@ function selectRange(c: AdCampaign, since: string, until: string, preset: string
     const days = 1 + (Date.parse(until) - Date.parse(since)) / 86400000;
     if (rows.length !== days || new Set(rows.map((row) => row.date)).size !== days) return null;
   }
+  const totals = sumDelivery(rows);
+  let attributionWindow = c.attributionWindow;
+  if (c.platform === 'googleAds' && totals.revenue !== null) {
+    const windows = new Set(rows.map((day) => day.attributionWindow ?? c.attributionWindow));
+    attributionWindow = windows.size === 1 ? [...windows][0] : 'unknown';
+    if (!attributionWindow || attributionWindow.includes('unknown')) totals.revenue = null;
+  }
   return {
     ...c,
-    ...sumDelivery(rows),
+    ...totals,
+    attributionWindow,
     metricsWindow: { since, until, preset }
   };
 }

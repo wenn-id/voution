@@ -77,7 +77,7 @@ function retainedHistory(
     old.currency === currency &&
     old.conversionDefinition === info.conversionDefinition &&
     old.revenueDefinition === info.revenueDefinition &&
-    old.attributionWindow === info.attributionWindow;
+    (old.platform === 'googleAds' || old.attributionWindow === info.attributionWindow);
   const coverage = [];
   let since = ctx.since;
   if (compatible) {
@@ -93,6 +93,15 @@ function retainedHistory(
   const prior = compatible
     ? (old.dailyMetrics?.filter((day) => day.date >= floor && day.date < ctx.since) ?? [])
     : [];
+  if (compatible && old.platform === 'googleAds') {
+    // Preserve the original basis on older rows before replacing campaign metadata.
+    for (let i = 0; i < prior.length; i++) {
+      if (!prior[i].attributionWindow)
+        prior[i] = { ...prior[i], attributionWindow: old.attributionWindow ?? 'unknown' };
+    }
+    if (info.attributionWindow === 'unknown' && old.attributionWindow)
+      info.attributionWindow = old.attributionWindow;
+  }
   return { coverage, prior };
 }
 
@@ -191,7 +200,8 @@ export function publishCampaigns(
   const current = currentAccountKey(workspace, brand.blogId, platform);
   const series = (workspace.metricsSeries[key] ??= {});
   series[platform] = (series[platform] ?? []).filter(
-    (pt) => pt.date < since || pt.date > until || (pt.accountId ?? current) !== current
+    (pt) => pt.date < since || pt.date > until || (pt.accountId ?? current) !== current ||
+      (platform === 'tiktokAds' && account.has(pt.date))
   );
   for (const day of accounts) {
     upsertDailyPoint(workspace, brand.blogId, platform, day.date, {

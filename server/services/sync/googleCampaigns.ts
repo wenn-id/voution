@@ -200,8 +200,9 @@ export async function importGoogleCampaigns(ctx: GoogleContext) {
       for (const day of daily.get(id) ?? []) day.revenue = null;
     }
   }
+  const rawName = customers[0]?.customer?.descriptiveName;
+  const name = typeof rawName === 'string' ? rawName.trim() : '';
   const detail = publishCampaigns(ctx, 'googleAds', currency, accounts, metadata, daily);
-  const name = customers[0]?.customer?.descriptiveName?.trim();
   if (name) ctx.brand.connections.googleAds.accountHandle = name;
   return detail;
 }

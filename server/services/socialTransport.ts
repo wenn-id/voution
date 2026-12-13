@@ -1,5 +1,5 @@
 import { mergePostRows, storeObservedPosts } from './postInventory.js';
-import { fetchWithTimeout } from '../security/authGuard.js';
+import { fetchJsonWithTimeout, fetchWithTimeout } from '../security/authGuard.js';
 import { currentAccountKey } from './metricAccounts.js';
 import type {
   BeeloftDatabase,
@@ -169,7 +169,8 @@ export async function runGoogleAdsSearchStream<T>(params: {
 }): Promise<{ ok: true; rows: T[] } | { ok: false; status: number; message: string }> {
   const cid = normalizeGoogleAdsCustomerId(params.customerId);
   if (!cid) return { ok: false, status: 400, message: 'Invalid Google Ads customer ID' };
-  const res = await fetchWithTimeout(
+  type Chunk = { results?: T[]; error?: { message?: string }; fieldMask?: unknown; requestId?: unknown };
+  const result = await fetchJsonWithTimeout<Chunk[] | Chunk | null>(
     googleAdsApiUrl(`customers/${cid}/googleAds:searchStream`, params.env),
     {
       method: 'POST',
@@ -180,16 +181,9 @@ export async function runGoogleAdsSearchStream<T>(params: {
       }),
       body: JSON.stringify({ query: params.query })
     }
-  ).catch((err) => {
-    return new Response(JSON.stringify({ error: { message: err instanceof Error ? err.message : 'Network error' } }), {
-      status: 503
-    });
-  });
-
-  const payload = (await res.json().catch(() => null)) as
-    | Array<{ results?: T[]; error?: { message?: string } }>
-    | { results?: T[]; error?: { message?: string } }
-    | null;
+  ).catch(() => null);
+  if (!result) return { ok: false, status: 503, message: 'Google Ads request or response failed' };
+  const { response: res, body: payload } = result;
 
   if (!res.ok) {
     const firstErr = Array.isArray(payload) ? payload[0]?.error?.message : payload?.error?.message;
@@ -205,9 +199,12 @@ export async function runGoogleAdsSearchStream<T>(params: {
   if (!chunks.length) return { ok: false, status: 502, message: 'Empty Google Ads stream' };
   for (const chunk of chunks) {
     // A failed chunk can follow successful results inside HTTP 200. Discard the entire stream.
+    const metadataOnly = chunk?.results === undefined &&
+      typeof chunk?.fieldMask === 'string' && chunk.fieldMask.trim() &&
+      typeof chunk.requestId === 'string' && chunk.requestId.trim();
     if (!chunk || typeof chunk !== 'object' || chunk.error || 'partialFailureError' in chunk ||
         'partial_failure_error' in chunk || 'nextPageToken' in chunk ||
-        (!Array.isArray(chunk.results) && !(chunk.results === undefined && 'fieldMask' in chunk && 'requestId' in chunk))) {
+        (!Array.isArray(chunk.results) && !metadataOnly)) {
       return { ok: false, status: 502, message: 'Incomplete Google Ads stream' };
     }
     for (const row of chunk.results ?? []) rows.push(row);

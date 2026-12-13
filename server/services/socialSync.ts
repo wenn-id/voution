@@ -116,11 +116,6 @@ export async function syncSingleChannel(params: {
 }): Promise<string | null> {
   const { workspace, brand, network } = params;
   const currentAccountId = connectedAccountKey(brand, network);
-  const cred = await ensureFreshOAuthCredential({
-    repo: params.repo,
-    env: params.env,
-    cred: params.cred
-  });
   // The sync day (follower observations, counter deltas) is a calendar day in the brand's timezone.
   const today = localDateOf(Date.now(), brand.timezone);
   const nowIso = new Date().toISOString();
@@ -132,10 +127,17 @@ export async function syncSingleChannel(params: {
   const persistObservedPosts = async (rows: EvolutionPostRow[]): Promise<void> => {
     if (rows.length === 0) return;
     upsertTopPosts(workspace, rows);
-    await params.repo.upsertPostInventory(cred.userId, normalizeObservedPostRows(brand, network, rows));
+    await params.repo.upsertPostInventory(params.cred.userId, normalizeObservedPostRows(brand, network, rows));
   };
 
+  let credentialReady = false;
   try {
+    const cred = await ensureFreshOAuthCredential({
+      repo: params.repo,
+      env: params.env,
+      cred: params.cred
+    });
+    credentialReady = true;
     if (network === 'instagram' && (cred.accessToken.startsWith('igdirect:') || cred.accountId)) {
       const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
 
@@ -3085,6 +3087,8 @@ export async function syncSingleChannel(params: {
       const reason = err instanceof IncompleteImport ? err.message : 'Invalid response or network failure';
       return reason + partialNote(missing);
     }
+    // Other channels propagate authorization errors to their existing callers.
+    if (!credentialReady) throw err;
     return null;
   }
 

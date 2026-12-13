@@ -1,7 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createBrandHarness, REPOS } from './audit7Batch7Harness.js';
-import { mergeSyncedBrandState, syncSingleChannel } from '../services/socialSync.js';
+import { mergeSyncedBrandState, syncBrandChannelMetrics, syncSingleChannel } from '../services/socialSync.js';
 import { resolveCampaignSpendSection } from '../services/reportSections.js';
+import { fetchJsonWithTimeout } from '../security/authGuard.js';
+import { runGoogleAdsSearchStream } from '../services/socialTransport.js';
 import type { BeeloftDatabase } from '../types.js';
 
 const now = '2026-12-10T12:00:00Z';
@@ -23,7 +25,7 @@ async function setup(network: 'tiktokAds' | 'googleAds', backend = 0, loginAt = 
   await h.mutate((_, brand) => Object.assign(brand.connections[network], { connected: true, accountId }));
   const commit = async (ws: BeeloftDatabase) =>
     h.mutate((target) => mergeSyncedBrandState(target, ws, h.blogId, [network]));
-  const refresh = async (save = true) => {
+  const refresh = async (save = true, expired = false) => {
     const workspace = await h.workspace();
     const detail = await syncSingleChannel({
       repo: h.repo,
@@ -38,7 +40,7 @@ async function setup(network: 'tiktokAds' | 'googleAds', backend = 0, loginAt = 
         userId: h.userId,
         accessToken: 'fixture',
         refreshToken: null,
-        expiresAt: null,
+        expiresAt: expired ? date : null,
         accountHandle: 'fixture',
         updatedAt: now
       }
@@ -86,6 +88,7 @@ function tiktok() {
         {
           dimensions: { stat_time_day: date },
           metrics: {
+            reach: state.mode === 'reach' ? 500 : state.mode === 'zeroReach' ? 0 : undefined,
             spend: 50 * pages,
             clicks: 50 * pages,
             impressions: 5000 * pages
@@ -96,6 +99,7 @@ function tiktok() {
     const campaign_id = String(state.mode === 'duplicate' ? 1 : page);
     if (url.pathname.includes('campaign/get')) {
       state.requests.push('list' + page);
+      if (state.mode === 'noPages') return Response.json({ code: 0, data: { list: [{ campaign_id }] } });
       if (state.mode === 'listError') return Response.json({ code: 40002, data: { list: [] } });
       return result([{ campaign_id, campaign_name: 'Campaign ' + campaign_id }], pages);
     }
@@ -234,7 +238,7 @@ it('A12 | both page sequences must finish and reconcile', async () => {
   });
 });
 
-it.each(['lateError', 'listError', 'badJson', 'short', 'duplicate', 'fail'])(
+it.each(['noPages', 'lateError', 'listError', 'badJson', 'short', 'duplicate', 'fail'])(
   'A12 | withhold incomplete first generation on %s',
   async (mode) => {
     const f = await setup('tiktokAds');
@@ -286,9 +290,11 @@ function google() {
   const state = { mode: 'ok', queries: [] as string[] };
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
     const query = JSON.parse(String(init?.body)).query as string;
+    const date = state.mode === 'newWindow' ? '2027-01-08' : '2026-12-09';
     state.queries.push(query);
     const stream = (results: unknown[]) => Response.json([{ results }]);
-    const customer = { id: accountId, currencyCode: 'USD' };
+    const customer = { id: accountId, currencyCode: 'USD', descriptiveName: state.mode === 'badName' ? 17 : ' Ads ' };
+    if (state.mode === 'quiet' && !query.includes('campaign_budget.amount_micros')) return stream([]);
     const campaign = { id: '251', status: 'ENABLED' };
     const metrics = {
       costMicros: '50000000',
@@ -326,7 +332,7 @@ function google() {
           conversionAction: {
             resourceName: action(id),
             category: id === 'lead' && state.mode !== 'mixedWindows' ? 'SUBMIT_LEAD_FORM' : 'PURCHASE',
-            clickThroughLookbackWindowDays: id === 'lead' ? '7' : '30',
+            clickThroughLookbackWindowDays: id === 'lead' || state.mode === 'newWindow' ? '7' : '30',
             viewThroughLookbackWindowDays: '1',
             valueSettings: { alwaysUseDefaultValue: id === 'fixed' }
           }
@@ -450,4 +456,136 @@ it('A13 | preserve covered history but reject a range spanning an import gap', a
     spend: null
   });
   expect((await f.report('2026-12-09', '2027-01-20')).status).toBe('unavailable');
+});
+
+it('TikTok preserves omitted reach but replaces it on an explicit zero', async () => {
+  const f = await setup('tiktokAds');
+  const mock = tiktok();
+  for (const [mode, reach] of Object.entries({ reach: 500, ok: 500, zeroReach: 0 })) {
+    mock.mode = mode;
+    const { workspace } = await f.refresh();
+    expect(workspace.metricsSeries[String(f.h.blogId)].tiktokAds).toMatchObject([{ date, reach }]);
+  }
+});
+
+it('a changed account, reconnect or disconnect supersedes scratch updates', async () => {
+  const f = await setup('tiktokAds');
+  tiktok();
+  const { workspace } = await f.refresh(false);
+  for (const change of [{ accountId: 'other' }, { connectAttemptId: 'new' }, { connected: false }]) {
+    const live = await f.h.workspace();
+    Object.assign(f.brandOf(live).connections.tiktokAds, change);
+    const before = structuredClone(live);
+    mergeSyncedBrandState(live, workspace, f.h.blogId, ['tiktokAds']);
+    expect(live).toEqual(before);
+  }
+});
+
+it('missing credentials invalidate verification without replacing the last successful sync', async () => {
+  const f = await setup('googleAds');
+  google();
+  await f.refresh();
+  const live = await f.h.workspace();
+  const conn = f.brandOf(live).connections.googleAds;
+  Object.assign(conn, { verified: true, authMode: 'oauth', lastSync: date });
+  const scratch = structuredClone(live);
+  const campaigns = live.adCampaigns;
+  await syncBrandChannelMetrics({
+    workspace: scratch, brand: f.brandOf(scratch), repo: f.h.repo, onlyNetwork: 'googleAds'
+  });
+  mergeSyncedBrandState(live, scratch, f.h.blogId, ['googleAds']);
+  expect(conn).toMatchObject({ verified: false, authMode: 'unverified', lastSync: date });
+  expect(live.adCampaigns).toBe(campaigns);
+});
+
+it('credential expiry excludes the previous generation until a successful retry', async () => {
+  const f = await setup('googleAds');
+  google();
+  const first = await f.refresh();
+  const failed = await f.refresh(true, true);
+  expect(failed.detail).toContain('partial sync');
+  expect(failed.workspace.adCampaigns).toEqual(first.workspace.adCampaigns);
+  expect((await f.read()).totals.spendByCurrency).toEqual([]);
+  await f.refresh();
+  expect((await f.read()).totals.blendedRoas).toBe(4);
+});
+
+it('Google preserves verified history across quiet windows and ignores malformed optional names', async () => {
+  const later = '2027-01-20T12:00:00Z';
+  const f = await setup('googleAds', 0, later);
+  vi.setSystemTime(new Date(now));
+  const mock = google();
+  mock.mode = 'badName';
+  expect((await f.refresh()).detail).toContain('251 Google Ads campaigns synced');
+  mock.mode = 'ok';
+  await f.refresh();
+  expect(f.brandOf(await f.h.workspace()).connections.googleAds.accountHandle).toBe('Ads');
+  vi.setSystemTime(new Date(later));
+  mock.mode = 'quiet';
+  await f.refresh();
+  const old = await f.read('dateFrom=' + date + '&dateTo=' + date);
+  expect(old.campaigns[250]).toMatchObject({
+    metricsStatus: 'current', spend: 50, clicks: 12, roas: 4, attributionWindow: 'click 30d, view 1d'
+  });
+});
+
+it('Google keeps delivery but withholds ROAS across different attribution windows', async () => {
+  const later = '2027-01-09T12:00:00Z';
+  const f = await setup('googleAds', 0, later);
+  vi.setSystemTime(new Date(now));
+  const mock = google();
+  await f.refresh();
+  vi.setSystemTime(new Date(later));
+  mock.mode = 'newWindow';
+  await f.refresh();
+  const range = await f.read('dateFrom=' + date + '&dateTo=2027-01-08');
+  expect(range.campaigns[250]).toMatchObject({ spend: 100, clicks: 24, revenue: null, roas: null });
+  const prior = await f.read('dateFrom=' + date + '&dateTo=' + date);
+  expect(prior.campaigns[250]).toMatchObject({ spend: 50, roas: 4, attributionWindow: 'click 30d, view 1d' });
+});
+
+it('Google discovery can upgrade an unchanged connection but cannot supersede a reconnect', async () => {
+  const f = await setup('googleAds');
+  google();
+  const { workspace } = await f.refresh(false);
+  const live = await f.h.workspace();
+  const conn = f.brandOf(live).connections.googleAds;
+  conn.accountId = 'legacy';
+  const original = structuredClone(f.brandOf(live).connections);
+  conn.connectAttemptId = 'new';
+  mergeSyncedBrandState(live, workspace, f.h.blogId, ['googleAds'], [], original);
+  expect(conn.accountId).toBe('legacy');
+  delete conn.connectAttemptId;
+  mergeSyncedBrandState(live, workspace, f.h.blogId, ['googleAds'], [], original);
+  expect(conn.accountId).toBe(accountId);
+  expect(live.adCampaigns).toHaveLength(251);
+});
+
+it('Google accepts only valid metadata or result arrays for empty streams', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch');
+  for (const [chunk, ok] of [
+    [{ fieldMask: null, requestId: null }, false],
+    [{ fieldMask: 'campaign.id', requestId: ' ' }, false],
+    [{ fieldMask: 'campaign.id', requestId: 'abc' }, true],
+    [{ results: [] }, true]
+  ] as const) {
+    fetch.mockResolvedValueOnce(Response.json([chunk]));
+    expect(await runGoogleAdsSearchStream({
+      customerId: accountId, accessToken: 'token', developerToken: 'fixture', query: 'fixture'
+    })).toMatchObject({ ok });
+  }
+});
+
+it('the fetch deadline aborts a stalled JSON body after headers arrive', async () => {
+  vi.useFakeTimers();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) =>
+    new Response(new ReadableStream({
+      start(controller) {
+        init!.signal!.addEventListener('abort', () => controller.error(new Error('body aborted')));
+      }
+    }))
+  );
+  const result = expect(fetchJsonWithTimeout('https://example.test', {}, 100)).rejects.toThrow('body aborted');
+  await vi.advanceTimersByTimeAsync(101);
+  await result;
 });

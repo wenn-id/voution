@@ -638,10 +638,23 @@ export async function fetchWithTimeout(
   init: RequestInit = {},
   timeoutMs = 10000
 ): Promise<Response> {
+  return withFetchDeadline(url, init, timeoutMs, (response) => response);
+}
+
+export function fetchJsonWithTimeout<T>(url: string, init: RequestInit = {}, timeoutMs = 10000) {
+  return withFetchDeadline(url, init, timeoutMs, async (response) => ({
+    response,
+    body: (await response.json()) as T
+  }));
+}
+
+async function withFetchDeadline<T>(
+  url: string, init: RequestInit, timeoutMs: number, consume: (response: Response) => T | Promise<T>
+): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await consume(await fetch(url, { ...init, signal: controller.signal }));
   } finally {
     clearTimeout(timer);
   }

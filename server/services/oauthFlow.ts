@@ -1104,6 +1104,7 @@ export async function exchangeOAuthCallback(params: {
     const scratch = structuredClone(activation.user.workspace);
     const scratchBrand = scratch.brands.find((b) => b.blogId === stateRow.blogId && !b.deleted);
     if (!scratchBrand) return;
+    const originalConnections = activation.user.workspace.brands.find((b) => b.blogId === stateRow.blogId)?.connections;
     if (importsMetric(params.network, 'followers', accountId)) {
       recordInitialMetricSnapshot(scratch, scratchBrand, params.network, initialFollowers);
     }
@@ -1126,7 +1127,7 @@ export async function exchangeOAuthCallback(params: {
         return { save: false, value: null };
       }
       mergeSyncedBrandState(user.workspace, scratch, stateRow.blogId, [params.network],
-        activation.user.workspace.adCampaigns);
+        activation.user.workspace.adCampaigns, originalConnections);
       return { save: true, value: true };
     });
   });

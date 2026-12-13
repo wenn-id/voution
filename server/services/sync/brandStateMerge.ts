@@ -1,4 +1,4 @@
-import type { BeeloftDatabase, NetworkKey } from '../../types.js';
+import type { BeeloftDatabase, Brand, NetworkKey } from '../../types.js';
 import { upsertTopPosts } from '../socialTransport.js';
 
 /**
@@ -11,7 +11,8 @@ export function mergeSyncedBrandState(
   syncedWorkspace: BeeloftDatabase,
   blogId: number,
   touchedNetworks: NetworkKey[],
-  originalCampaigns?: BeeloftDatabase['adCampaigns']
+  originalCampaigns?: BeeloftDatabase['adCampaigns'],
+  originalConnections?: Brand['connections']
 ): void {
   const touched = new Set<NetworkKey>(touchedNetworks);
   if (touched.size === 0) return;
@@ -23,6 +24,14 @@ export function mergeSyncedBrandState(
     // scratch refresh must never replace a newer success, even on a failed attempt.
     for (const net of ['googleAds', 'tiktokAds'] as const) {
       if (!touched.has(net)) continue;
+      // Discovery can change the scratch customer ID. Compare the pre-request identity.
+      const original = (originalConnections ?? sourceBrand.connections)[net];
+      const connection = targetBrand.connections[net];
+      if (!original?.connected || !connection?.connected || original.accountId !== connection.accountId ||
+          original.connectAttemptId !== connection.connectAttemptId) {
+        touched.delete(net);
+        continue;
+      }
       const key = String(blogId);
       const attempt = syncedWorkspace.metricSnapshots?.[key]?.[net]?.lastSync;
       const live = targetWorkspace.metricSnapshots?.[key]?.[net]?.lastSync;
@@ -34,6 +43,11 @@ export function mergeSyncedBrandState(
       if (attempt.status !== 'complete' || !marker || marker.completedAt !== attempt.at) {
         targetWorkspace.metricSnapshots ??= {};
         targetWorkspace.metricSnapshots[key] ??= {};
+        const source = sourceBrand.connections[net];
+        if (source.verified === false && source.authMode === 'unverified') {
+          connection.verified = false;
+          connection.authMode = 'unverified';
+        }
         // Keep the live observations even when the failed request started on an older snapshot.
         const snapshot = targetWorkspace.metricSnapshots[key][net] ?? syncedWorkspace.metricSnapshots![key][net];
         if (snapshot) targetWorkspace.metricSnapshots[key][net] = { ...snapshot, lastSync: attempt };
@@ -62,7 +76,10 @@ export function mergeSyncedBrandState(
       if (srcConn.accountHandle) dstConn.accountHandle = srcConn.accountHandle;
       if (srcConn.accountId) dstConn.accountId = srcConn.accountId;
     }
+  } else {
+    return;
   }
+  if (touched.size === 0) return;
 
   // Replace metricsSeries rows belonging to (blogId, touchedNetworks) while leaving all other brands/channels untouched.
   const blogKey = String(blogId);

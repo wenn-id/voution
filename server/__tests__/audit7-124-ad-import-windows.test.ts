@@ -87,6 +87,20 @@ afterEach(() => {
 });
 
 describe('#124 advertising totals come from one completed import with explicit date bounds', () => {
+  it('includes zero-purchase spend without blending distinct purchase actions', async () => {
+    setToday('2026-12-03T10:00:00.000Z');
+    const h = await createSyncHarness('a124-zero@beeloft.id', 'metaAds', { accountId: 'act_1' });
+    const row = (id: string, action?: string) => campaign(id, '50', '2026-11-03', '2026-12-02', {
+      actions: action ? [{ action_type: action, value: '1' }] : [],
+      action_values: action ? [{ action_type: action, value: '200' }] : []
+    });
+    const first = [row('zero'), row('one', 'purchase')];
+    await h.sync(metaAds({ first }));
+    expect((await advertising(h)).totals.blendedRoas).toBe(2);
+    await h.sync(metaAds({ first: [...first, row('two', 'omni_purchase')] }));
+    expect((await advertising(h)).totals.blendedRoas).toBeNull();
+  });
+
   it('a completed import stores and returns the date bounds of its 30-day figures', async () => {
     setToday('2026-12-03T10:00:00.000Z');
     const h = await createSyncHarness('a124-window@beeloft.id', 'metaAds', { accountId: 'act_1' });

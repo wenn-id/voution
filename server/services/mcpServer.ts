@@ -1704,7 +1704,7 @@ export async function handleMcpJsonRpc(params: {
           repo,
           access.owner.userId,
           (fresh) => {
-            mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks, access.owner.workspace.adCampaigns);
+            mergeSyncedBrandState(fresh.workspace, scratch, access.brand.blogId, touchedNetworks, access.owner.workspace.adCampaigns, access.brand.connections);
             const freshBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
             let emitted: GeneratedAlert[] = [];
             if (freshBrand) {
