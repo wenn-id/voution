@@ -2904,6 +2904,12 @@ export class D1PlatformRepository implements PlatformRepository {
       );
       extraBinds.push(reqScheduleClaim.postId, user.userId, reqScheduleClaim.claimToken);
     }
+    const disconnect = options?.disconnectCredential;
+    if (disconnect) {
+      extraPredicates.push(`NOT EXISTS (SELECT 1 FROM oauth_credentials WHERE blog_id = ? AND network = ?
+        AND (user_id != ? OR updated_at IS NOT ?))`);
+      extraBinds.push(disconnect.blogId, disconnect.network, user.userId, disconnect.updatedAt);
+    }
     const extraWhereClause = extraPredicates.length > 0 ? ` AND ${extraPredicates.join(' AND ')}` : '';
     const revStmt =
       expectedVersion === 0
@@ -3290,6 +3296,12 @@ export class D1PlatformRepository implements PlatformRepository {
       );
     }
 
+    if (disconnect) {
+      stmts.push(this.db.prepare(
+        `DELETE FROM oauth_credentials WHERE blog_id = ? AND network = ? AND user_id = ? AND updated_at = ?
+         AND EXISTS (SELECT 1 FROM user_revisions WHERE user_id = ? AND write_token = ?)`
+      ).bind(disconnect.blogId, disconnect.network, user.userId, disconnect.updatedAt, user.userId, writeToken));
+    }
     if (storedUpsertCred) {
       stmts.push(
         this.db
@@ -4528,6 +4540,14 @@ export class D1PlatformRepository implements PlatformRepository {
     };
   }
 
+  async listReconciliationHolds(userId: number): Promise<string[]> {
+    await this.ensureReady();
+    const rows = await this.db.prepare(
+      "SELECT post_id FROM scheduled_posts WHERE user_id = ? AND status = 'RECONCILE_HOLD'"
+    ).bind(userId).all<{ post_id: string }>();
+    return (rows.results ?? []).map(row => row.post_id);
+  }
+
   async listDueScheduledPosts(
     nowIso: string,
     options?: { onlyUserId?: number; staleSeconds?: number; limit?: number }
@@ -4641,7 +4661,7 @@ export class D1PlatformRepository implements PlatformRepository {
           `UPDATE scheduled_posts
            SET status = 'PUBLISHING', claimed_at = ?, claim_token = ?, updated_at = ?
            WHERE post_id = ? AND user_id = ?
-             AND status != 'PUBLISHED'
+             AND status NOT IN ('PUBLISHED', 'RECONCILE_HOLD')
              AND (status != 'PUBLISHING' OR claimed_at <= ?)`
         )
         .bind(nowIso, claimToken, nowIso, params.postId, params.userId, staleIso),

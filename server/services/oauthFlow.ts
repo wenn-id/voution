@@ -1,6 +1,6 @@
-import { fetchWithTimeout } from '../security/authGuard.js';
+import { fetchJsonWithTimeout, fetchWithTimeout } from '../security/authGuard.js';
 import { resolveBrandAccess } from '../security/brandAccess.js';
-import { randomToken, sha256Base64Url } from '../security/crypto.js';
+import { randomToken, sha256Base64Url, sha256Hex } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { mergeSyncedBrandState, syncSingleChannel } from './socialSync.js';
 import { importsMetric } from './metricCoverage.js';
@@ -489,11 +489,11 @@ export async function exchangeOAuthCallback(params: {
 
   const resolveMetaGrantorId = async (userToken: string): Promise<string | null> => {
     try {
-      const r = await fetchWithTimeout(
+      const r = await fetchJsonWithTimeout<{ id?: string | number }>(
         metaGraphUrl(`me?fields=id&access_token=${encodeURIComponent(userToken)}`, env)
       );
       if (!r.ok) return null;
-      const j = (await r.json().catch(() => ({}))) as { id?: string | number };
+      const j = r.data;
       const id = j?.id !== undefined && j?.id !== null ? String(j.id).trim() : '';
       return id || null;
     } catch {
@@ -1118,6 +1118,11 @@ export async function exchangeOAuthCallback(params: {
         brand.connections[params.network].accountHandle = accountHandle;
         brand.connections[params.network].lastSync = nowIso;
         brand.connections[params.network].connectAttemptId = connectAttemptId;
+        if (['facebook', 'instagram', 'threads', 'metaAds'].includes(params.network)) {
+          // This is authoritative even when updating the legacy reverse index fails.
+          brand.connections[params.network].metaGrantorHash =
+            metaGrantorUserId ? await sha256Hex(metaGrantorUserId) : null;
+        }
         if (params.network === 'googleAds') {
           brand.googleAdsLoginCustomerId = googleAdsLoginCustomerId;
         }

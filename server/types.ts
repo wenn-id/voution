@@ -58,6 +58,8 @@ export interface BrandConnection {
   lastSync: string | null;
   /** Dedicated identifier for the OAuth connect attempt that activated this connection. */
   connectAttemptId?: string;
+  /** Null means grantor lookup failed. Undefined identifies pre-migration connections. */
+  metaGrantorHash?: string | null;
   /** Website only: when the last Connections test beacon was accepted. Not traffic; never counted. */
   lastTestAt?: string | null;
 }
@@ -328,6 +330,9 @@ export interface UserProfile {
   lastDeliveredVerificationExpiresAt?: string | null;
   /** True while the current verificationToken has been saved but email delivery has not yet succeeded. */
   verificationTokenDeliveryPending?: boolean;
+  verificationGeneration?: string;
+  verificationAttempt?: number;
+  verificationDeliveredAttempt?: number;
   role?: 'ADMIN' | 'USER';
   validUntil: string;
   brandLimit: number;
@@ -1846,6 +1851,8 @@ export interface SaveUserOptions {
   deleteAllPasswordResetsForUser?: boolean;
   /** Atomically upserts this OAuth credential row in the same transaction as the user workspace commit. */
   upsertOAuthCredential?: OAuthCredentialRow;
+  /** Delete only the observed credential in the same versioned workspace commit. */
+  disconnectCredential?: { blogId: number; network: NetworkKey; updatedAt: string | null };
   /** Commit succeeds ONLY if scheduled_posts still holds this claimToken for postId and userId. */
   requireScheduledPostClaim?: { postId: string; claimToken: string };
 }
@@ -2052,7 +2059,11 @@ export interface PlatformGlobalMeta {
       requestedAt: string;
       updatedAt: string;
       /** Persisted before credential deletion so workspace disconnect cleanup survives transient save failures. */
+      planId?: string;
       pendingDisconnects?: Array<{
+        connectAttemptId?: string | null;
+        accountId?: string | null;
+        credentialUpdatedAt?: string | null;
         userId: number;
         blogId: number;
         network: NetworkKey;
@@ -2315,6 +2326,7 @@ export interface PlatformRepository {
   touchOAuthCredentialSync(blogId: number, network: NetworkKey, syncedAtIso: string): Promise<void>;
   deleteOAuthCredential(blogId: number, network: NetworkKey): Promise<void>;
 
+  listReconciliationHolds(userId: number): Promise<string[]>;
   listDueScheduledPosts(
     nowIso: string,
     options?: { onlyUserId?: number; staleSeconds?: number; limit?: number }

@@ -18,7 +18,8 @@ import {
 } from '../security/crypto.js';
 import { isLocalOriginAllowed, isTrustedOrigin } from '../security/authGuard.js';
 import { runScheduledJobs } from '../jobs/scheduler.js';
-import { handleMidtransWebhook, handleStripeWebhook } from '../services/billing.js';
+import * as mailer from '../services/mailer.js';
+import { activatePaidPlan, handleMidtransWebhook, handleStripeWebhook } from '../services/billing.js';
 import { createVoutioMediaServer } from '../../services/voutio-media/server.mjs';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -68,6 +69,34 @@ function makePkcePair(): { verifier: string; challenge: string } {
 }
 
 describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
+  it('keeps an earlier successful resend active when the next attempt fails first', async () => {
+    const { db } = createSqliteD1Adapter();
+    const repo = new D1PlatformRepository(db, 'audit_low_info_test_key_32_chars_ok');
+    const app = await buildApp(repo, { APP_ENCRYPTION_KEY: 'audit_low_info_test_key_32_chars_ok' });
+    cleanups.push(() => app.close());
+    const email = 'overlap@voution.test';
+    const reg = await app.inject({
+      method: 'POST', url: '/api/v2/auth/register',
+      payload: { name: 'Overlap', email, password: 'StrongPassword123!' }
+    });
+    const headers = { cookie: extractCookie(reg.headers['set-cookie']), origin: 'https://voution.com' };
+    const resend = async () => app.inject({ method: 'POST', url: '/api/v2/auth/resend-verification', headers });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const send = vi.spyOn(mailer, 'sendTransactionalEmail').mockImplementationOnce(async () => {
+      await gate;
+      return { delivered: true, provider: 'resend', detail: 'sent' };
+    }).mockResolvedValue({ delivered: false, provider: 'resend', detail: 'failed' });
+    const first = resend();
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const token = lastVerificationToken(email);
+    expect((await resend()).json().previousLinkPreserved).toBe(false);
+    release();
+    expect((await first).json().verificationEmailSent).toBe(true);
+    expect((await resend()).json().previousLinkPreserved).toBe(true);
+    expect((await repo.getUserByVerificationToken(token))?.email).toBe(email);
+  });
+
   it('LOW-01/02/03/04/06/08: password policy, versioned hash, suspended check order, TOTP replay, reset invalidation, verify expiry, logout-all', async () => {
     expect(validatePasswordPolicy('short9').ok).toBe(false);
     expect(validatePasswordPolicy('a'.repeat(129)).ok).toBe(false);
@@ -133,6 +162,7 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
       headers: { cookie: cookie1, origin: 'https://voution.com' }
     });
     expect(resendRes.statusCode).toBe(200);
+    expect(resendRes.json().previousLinkPreserved).toBe(false);
     const freshVerifyTok = lastVerificationToken('hardened@voution.test')!;
     expect(freshVerifyTok).not.toBe(verifyTok);
     const okVerify = await app.inject({
@@ -613,6 +643,33 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
       updatedAt: new Date().toISOString()
     });
 
+    // A Page credential may belong to a password-only account without a Facebook identity.
+    const passwordOnly = (await repo.getUserById(userId))!;
+    passwordOnly.workspace.user.socialIdentities = [];
+    await repo.saveUser(passwordOnly);
+    const facebook = (await repo.getOAuthCredential(blogId, 'facebook'))!;
+    await repo.saveOAuthCredential({ ...facebook, accountId: 'legacy_page' });
+    const unresolved = await app.inject({
+      method: 'POST', url: `/api/v2/backoffice/meta/data-deletion/${delCode}/complete`,
+      headers: { cookie, origin: 'https://voution.com' }
+    });
+    expect(unresolved.statusCode).toBe(409);
+    expect(unresolved.json().code).toBe('META_GRANTOR_RESOLUTION_REQUIRED');
+    await repo.saveOAuthCredential(facebook);
+    const linked = (await repo.getUserById(userId))!;
+    linked.workspace.user.socialIdentities = metaSeedUser.workspace.user.socialIdentities;
+    await repo.saveUser(linked);
+
+    const invalidTarget = await app.inject({
+      method: 'POST',
+      url: `/api/v2/backoffice/meta/data-deletion/${delCode}/complete`,
+      headers: { cookie, origin: 'https://voution.com' },
+      payload: { grantorResolved: true, additionalTargets: [{ blogId: blogId + 99999, network: 'facebook' }] }
+    });
+    expect(invalidTarget.statusCode).toBe(400);
+    expect(await repo.getOAuthCredential(blogId, 'facebook')).toBeTruthy();
+    expect((await repo.getUserById(userId))!.workspace.user.socialIdentities).toHaveLength(1);
+
     // Operator backoffice workflow completes Meta deletion request, erases linked Meta data,
     // preserves unrelated credentials, and updates public status to COMPLETED.
     const completeDel = await app.inject({
@@ -859,6 +916,20 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     ).toBe(true);
     expect((await repo.getUserById(userId))!.plan).toBe('ADVANCED');
 
+    // Rollout: renewing a two-month legacy stack must not assign both months to B.
+    const legacy = (await repo.getUserById(userId))!;
+    const prior = 'ORD-LOW18-PRIOR';
+    await repo.savePaymentOrder({ ...(await repo.getPaymentOrder(orderB))!, orderId: prior });
+    legacy.workspace.user.creditedOrderIds = [prior, orderB];
+    legacy.workspace.user.validUntil = new Date(Date.now() + 50 * 86400000).toISOString();
+    delete legacy.workspace.user.activeFundingTerms;
+    delete legacy.workspace.user.activeFundingOrderIds;
+    await repo.saveUser(legacy);
+    await activatePaidPlan(repo, userId, 'ADVANCED', 19, null, 'renewal');
+    const migrated = (await repo.getUserById(userId))!.workspace.user.activeFundingTerms!;
+    expect(migrated.map(t => t.orderId)).toEqual([prior, orderB, 'renewal']);
+    expect(migrated[1].endMs - migrated[1].startMs).toBe(31 * 86400000);
+
     // Early reversal before settlement blocks subsequent late settlement from crediting
     const orderEarly = 'ORD-LOW18-EARLY-REV';
     await repo.savePaymentOrder({
@@ -1024,6 +1095,25 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     });
     await repo.saveUser(owner);
 
+    const claim = await repo.claimScheduledPost('post_very_overdue', 120, uid);
+    expect(claim).toBeTruthy();
+    await repo.finalizeScheduledPost('post_very_overdue', claim!, 'RECONCILE_HOLD');
+    await repo.saveUser((await repo.getUserById(uid))!);
+    const headers = { cookie: extractCookie(reg.headers['set-cookie']), origin: 'https://voution.com' };
+    const listing = await app.inject({ method: 'GET', url: `/api/v2/planner/posts?blogId=${bid}`, headers });
+    expect(listing.json().data.find((p: any) => p.id === 'post_very_overdue').publishHold.code).toBe('RECONCILE_HOLD');
+    const patch = (payload: Record<string, unknown>) => app.inject({
+      method: 'PATCH', url: '/api/v2/planner/posts/post_very_overdue', headers, payload
+    });
+    expect((await patch({ scheduledAt: new Date().toISOString() })).statusCode).toBe(409);
+    expect((await patch({ status: 'DRAFT', confirmedAbsent: true })).statusCode).toBe(200);
+    expect(await repo.listReconciliationHolds(uid)).toEqual([]);
+    const draft = (await repo.getUserById(uid))!;
+    const post = draft.workspace.plannerPosts.find(p => p.id === 'post_very_overdue')!;
+    expect(post.status).toBe('DRAFT');
+    post.status = 'SCHEDULED';
+    await repo.saveUser(draft);
+
     const tick = await runScheduledJobs(repo, { MAX_SCHEDULE_LATENESS_HOURS: '24' });
     expect(tick.failedCount).toBeGreaterThanOrEqual(1);
     const updatedOwner = (await repo.getUserById(uid))!;
@@ -1105,5 +1195,19 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
       body: pdfPayload
     });
     expect(hdrUpload.status).toBe(200);
+    const part = (await hdrUpload.json()).data;
+    const complete = () => fetch(`${base}/internal/multipart/${validUploadId}/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Voutio-Media-Secret': secret },
+      body: JSON.stringify({
+        id: 'med_validtoken01', userId: 1, blogId: 2, mimeType: 'application/pdf',
+        totalBytes: pdfPayload.length, parts: [part]
+      })
+    });
+    const [first, second] = await Promise.all([complete(), complete()]);
+    expect([first.status, second.status]).toEqual([200, 200]);
+    const result = await first.json();
+    expect(await second.json()).toEqual(result);
+    expect(await (await complete()).json()).toEqual(result);
   });
 });

@@ -1343,6 +1343,8 @@
                 <p v-if="post.notes && post.status === 'FAILED'" class="bm-error-text">{{ post.notes }}</p>
                 <p v-if="post.publishHold" class="bm-error-text">{{ post.publishHold.reason }}</p>
                 <div class="bm-post-slot__actions">
+                  <button v-if="post.publishHold?.code === 'RECONCILE_HOLD'" type="button"
+                    class="bm-slot-link" @click="returnHeldToDraft(post)">Return to draft</button>
                   <button
                     v-if="post.status === 'SCHEDULED'"
                     type="button"
@@ -1401,6 +1403,8 @@
                 <td><BmBadge :tone="postTone(post.status)">{{ post.status }}</BmBadge></td>
                 <td>
                   <div class="bm-row-actions">
+                    <button v-if="post.publishHold?.code === 'RECONCILE_HOLD'" type="button"
+                      class="bm-slot-link" @click="returnHeldToDraft(post)">Return to draft</button>
                     <BmButton
                       v-if="post.status === 'SCHEDULED'"
                       variant="secondary"
@@ -3453,6 +3457,19 @@ async function submitPost(
   }
 }
 
+async function returnHeldToDraft(post: PlannerPost): Promise<void> {
+  if (!window.confirm('Have you checked every destination and confirmed this post was never published?')) return;
+  pageError.value = '';
+  try {
+    await apiRequest(`/api/v2/planner/posts/${encodeURIComponent(post.id)}`, {
+      method: 'PATCH', body: JSON.stringify({ status: 'DRAFT', confirmedAbsent: true })
+    });
+    await loadPlanner();
+  } catch (err) {
+    pageError.value = err instanceof Error ? err.message : 'Unable to return post to draft.';
+  }
+}
+
 async function markPublished(post: PlannerPost): Promise<void> {
   pageError.value = '';
   try {
@@ -3909,6 +3926,7 @@ async function uploadSingleMediaFile(file: File, fileIndex: number, totalFiles: 
     let completedData: MultipartCompletePayload['data'];
     try {
       const doneRes = await requestMultipartComplete();
+      if (cancelled) throw new Error('Multipart upload cancelled.');
       completedData = doneRes.data;
     } catch (completeErr) {
       const unknownOutcome =
@@ -3916,17 +3934,22 @@ async function uploadSingleMediaFile(file: File, fileIndex: number, totalFiles: 
         completeErr.status === 408 ||
         completeErr.status >= 502;
       if (!unknownOutcome) throw completeErr;
+      if (cancelled) throw new Error('Multipart upload cancelled.');
       uploadStatusText.value = `${batchPrefix}Checking upload status for ${file.name}...`;
       const existing = await reconcileCompletedUpload();
+      if (cancelled) throw new Error('Multipart upload cancelled.');
       if (existing) {
         completedData = existing;
       } else {
         uploadStatusText.value = `${batchPrefix}Retrying finalization for ${file.name}...`;
         try {
           const retryRes = await requestMultipartComplete();
+          if (cancelled) throw new Error('Multipart upload cancelled.');
           completedData = retryRes.data;
         } catch (retryErr) {
+          if (cancelled) throw new Error('Multipart upload cancelled.');
           const lateMatch = await reconcileCompletedUpload();
+          if (cancelled) throw new Error('Multipart upload cancelled.');
           if (lateMatch) {
             completedData = lateMatch;
           } else {

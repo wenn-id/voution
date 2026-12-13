@@ -364,6 +364,14 @@ export class MemoryPlatformRepository implements PlatformRepository {
         options?.upsertOAuthCredential && options.upsertOAuthCredential.userId === copy.userId
           ? { ...options.upsertOAuthCredential }
           : null;
+      const disconnect = options?.disconnectCredential;
+      const removedCred = disconnect && this.data.oauthCredentials.find(
+        c => c.blogId === disconnect.blogId && c.network === disconnect.network
+      );
+      if (disconnect && ((removedCred?.updatedAt ?? null) !== disconnect.updatedAt ||
+          (removedCred && removedCred.userId !== copy.userId))) {
+        throw new WorkspaceConflictError(copy.userId);
+      }
       const prevOAuthCred = upsertCred
         ? this.data.oauthCredentials.find(
             (c) => c.blogId === upsertCred.blogId && c.network === upsertCred.network
@@ -472,6 +480,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (pos >= 0) this.data.users[pos] = copy;
       else this.data.users.push(copy);
 
+      if (removedCred) this.data.oauthCredentials = this.data.oauthCredentials.filter(c => c !== removedCred);
       if (upsertCred) {
         this.data.oauthCredentials = this.data.oauthCredentials.filter(
           (c) => !(c.blogId === upsertCred.blogId && c.network === upsertCred.network)
@@ -557,6 +566,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
             this.data.passwordResets.push(resetHit);
           }
         }
+        if (removedCred) this.data.oauthCredentials.push(removedCred);
         if (upsertCred) {
           // Restore the previous credential ONLY when the provisional upsert is still the stored
           // row. Credential writes and deletes serialize on persistLock, so a different row (or
@@ -1233,6 +1243,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
     });
   }
 
+  async listReconciliationHolds(userId: number): Promise<string[]> {
+    await this.ensureReady();
+    return (this.data.scheduledPosts ?? [])
+      .filter(row => row.userId === userId && row.status === 'RECONCILE_HOLD')
+      .map(row => row.postId);
+  }
+
   async listDueScheduledPosts(
     nowIso: string,
     options?: { onlyUserId?: number; staleSeconds?: number; limit?: number }
@@ -1326,7 +1343,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
 
       const existing = scheduledPosts.find((p) => p.postId === params.postId && p.userId === params.userId);
-      if (existing?.status === 'PUBLISHED') return null;
+      if (existing?.status === 'PUBLISHED' || existing?.status === 'RECONCILE_HOLD') return null;
       if (existing?.status === 'PUBLISHING' && existing.claimedAt && existing.claimedAt > staleIso) return null;
       const row = existing ?? {
         postId: params.postId,
@@ -2072,19 +2089,26 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async recordInvoice(invoice: InvoiceItem): Promise<void> {
     await this.ensureReady();
-    if (!this.data.invoices) this.data.invoices = [];
-    const orderId =
-      invoice.orderId ?? (invoice.id.startsWith('INV-') ? invoice.id.slice(4) : null);
-    const exists = this.data.invoices.some(
-      (i) => i.id === invoice.id || (orderId !== null && i.orderId === orderId)
-    );
-    if (exists) return;
-    this.data.invoices.unshift({
-      ...invoice,
-      orderId,
-      createdAt: invoice.createdAt || new Date().toISOString()
+    await this.withPersistLock(async () => {
+      if (!this.data.invoices) this.data.invoices = [];
+      const orderId =
+        invoice.orderId ?? (invoice.id.startsWith('INV-') ? invoice.id.slice(4) : null);
+      const exists = this.data.invoices.some(
+        (i) => i.id === invoice.id || (orderId !== null && i.orderId === orderId)
+      );
+      if (exists) return;
+      this.data.invoices.unshift({
+        ...invoice,
+        orderId,
+        createdAt: invoice.createdAt || new Date().toISOString()
+      });
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        this.data.invoices.shift();
+        throw error;
+      }
     });
-    await this.flush();
   }
 
   async markInvoiceRefunded(orderId: string, fallbackInvoice?: InvoiceItem): Promise<void> {

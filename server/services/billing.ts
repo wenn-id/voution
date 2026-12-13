@@ -296,6 +296,32 @@ export async function createSubscriptionCheckout(params: {
   }
 }
 
+// Before per-order terms, the expiry was the end of a stack of 31-day credits.
+// Walk backwards in credit order, stopping at a plan change or explicit grant.
+function recoverFundingTerms(
+  user: UserAccountRow, history: PaymentOrderRow[], nowMs: number, endMs: number,
+  reversed: string[]
+): ActivePlanFundingEntry[] {
+  const profile = user.workspace.user;
+  const floor = Math.max(nowMs, Date.parse(profile.planGrantFloorUntil ?? '') || 0);
+  const byId = new Map(history.map(order => [order.orderId, order]));
+  const ids = profile.activeFundingOrderIds ?? profile.creditedOrderIds ?? [];
+  const terms: ActivePlanFundingEntry[] = [];
+  for (const orderId of [...ids].reverse()) {
+    if (endMs <= floor) break;
+    if (reversed.includes(orderId)) continue;
+    if (!profile.activeFundingOrderIds && byId.get(orderId)?.plan !== user.plan) break;
+    const startMs = Math.max(floor, endMs - 31 * 86400000);
+    terms.unshift({ orderId, plan: user.plan, startMs, endMs });
+    endMs = startMs;
+  }
+  // Preserve any unattributed baseline instead of assigning it to the last renewal.
+  if (endMs > floor) {
+    terms.unshift({ orderId: `legacy-${user.plan}-${endMs}`, plan: user.plan, startMs: floor, endMs });
+  }
+  return terms;
+}
+
 export async function activatePaidPlan(
   repo: PlatformRepository,
   userId: number,
@@ -309,7 +335,7 @@ export async function activatePaidPlan(
   const paidAtIso = new Date(nowMs).toISOString();
   const periodMs = 31 * 86400000;
 
-  const updated = await runAtomicUserMutation(repo, userId, (user) => {
+  const updated = await runAtomicUserMutation(repo, userId, async (user) => {
     const reversedIds = Array.isArray(user.workspace.user.reversedOrderIds)
       ? user.workspace.user.reversedOrderIds
       : [];
@@ -341,25 +367,11 @@ export async function activatePaidPlan(
     const endMs = baseMs + periodMs;
     const validUntilIso = new Date(endMs).toISOString();
 
-    const existingFunding = Array.isArray(user.workspace.user.activeFundingOrderIds)
-      ? user.workspace.user.activeFundingOrderIds
-      : hasActivePaidTerm && creditedIds.length > 0
-        ? [creditedIds[creditedIds.length - 1]]
-        : [];
-    const existingTerms: ActivePlanFundingEntry[] = Array.isArray(user.workspace.user.activeFundingTerms)
-      ? user.workspace.user.activeFundingTerms.filter(
-          (t) => t.plan === plan && !reversedIds.includes(t.orderId)
-        )
-      : hasActivePaidTerm
-        ? [
-            {
-              orderId: existingFunding[existingFunding.length - 1] || `legacy-${plan}-${baseMs}`,
-              plan,
-              startMs: nowMs,
-              endMs: existingValidMs
-            }
-          ]
-        : [];
+    const existingTerms = !hasActivePaidTerm ? [] :
+      user.workspace.user.activeFundingTerms?.filter(
+        t => t.plan === plan && !reversedIds.includes(t.orderId)
+      ) ?? recoverFundingTerms(user, await repo.listUserPaymentOrders(userId), nowMs, existingValidMs, reversedIds);
+    const existingFunding = existingTerms.map(term => term.orderId);
 
     user.plan = isAdmin ? 'ENTERPRISE_CUSTOM' : plan;
     user.workspace.user.plan = user.plan;
@@ -488,7 +500,6 @@ async function handleRefundOrDispute(
 ): Promise<void> {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
-  const periodMs = 31 * 86400000;
 
   // Order-level reversal FIRST: invalidates any in-flight fulfillment claim, prevents completion,
   // and releases coupon holds on orders that had not settled yet.
@@ -529,10 +540,6 @@ async function handleRefundOrDispute(
       ? user.workspace.user.creditedOrderIds
       : [];
     const wasCredited = credited.includes(order.orderId);
-    const hasExplicitFunding =
-      Array.isArray(user.workspace.user.activeFundingTerms) ||
-      Array.isArray(user.workspace.user.activeFundingOrderIds);
-
     const grantFloorMs =
       user.workspace.user.planGrantFloorUntil &&
       Number.isFinite(Date.parse(user.workspace.user.planGrantFloorUntil))
@@ -546,6 +553,12 @@ async function handleRefundOrDispute(
         ? Date.parse(user.workspace.user.validUntil)
         : Number.NaN;
 
+      if (!user.workspace.user.activeFundingTerms && currentValidMs > nowMs && user.plan === order.plan) {
+        user.workspace.user.activeFundingTerms = recoverFundingTerms(
+          user, [...orderHistory, order], nowMs, currentValidMs, reversed
+        );
+        user.workspace.user.activeFundingOrderIds = user.workspace.user.activeFundingTerms.map(t => t.orderId);
+      }
       if (Array.isArray(user.workspace.user.activeFundingTerms)) {
         const terms = user.workspace.user.activeFundingTerms;
         const removedTerm = terms.find((t) => t.orderId === order.orderId);
@@ -585,68 +598,6 @@ async function handleRefundOrDispute(
             user.workspace.user.validUntil = nowIso;
             user.workspace.user.activeFundingTerms = [];
             user.workspace.user.activeFundingOrderIds = [];
-            benefitSummary = 'Paid plan benefits were paused pending billing review.';
-          }
-        }
-      } else if (hasExplicitFunding) {
-        const activeFunding = user.workspace.user.activeFundingOrderIds ?? [];
-        if (activeFunding.includes(order.orderId)) {
-          const remainingFunding = activeFunding.filter(
-            (id) => id !== order.orderId && !nextReversed.includes(id)
-          );
-          user.workspace.user.activeFundingOrderIds = remainingFunding;
-          const reducedMs = Number.isFinite(currentValidMs) ? currentValidMs - periodMs : 0;
-          const survivingEndMs = Math.max(
-            grantFloorMs,
-            remainingFunding.length > 0 ? Math.max(reducedMs, nowMs + 1) : 0
-          );
-          if (grantFloorMs > nowMs && remainingFunding.length === 0) {
-            user.workspace.user.validUntil = new Date(grantFloorMs).toISOString();
-            benefitSummary = 'Order extension was removed while your active grant remains in effect.';
-          } else if (remainingFunding.length > 0 && reducedMs > nowMs) {
-            user.workspace.user.validUntil = new Date(Math.max(grantFloorMs, reducedMs)).toISOString();
-            benefitSummary =
-              'The 31-day extension from this order was removed while remaining paid time stays active.';
-          } else if (survivingEndMs > nowMs) {
-            // Later stacked order already started; keep current validUntil rather than stripping paid time
-            benefitSummary =
-              'Reversed order recorded; remaining active paid term stays intact pending billing review.';
-          } else {
-            user.plan = 'FREE';
-            user.workspace.user.plan = 'FREE';
-            user.workspace.user.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
-            user.workspace.user.validUntil = nowIso;
-            user.workspace.user.activeFundingOrderIds = [];
-            benefitSummary = 'Paid plan benefits were paused pending billing review.';
-          }
-        }
-      } else {
-        // Legacy pre-rollout account without activeFundingTerms: reconstruct from verified order history
-        const samePlanPaidOrders = orderHistory.filter(
-          (o) =>
-            o.plan === user.plan &&
-            o.orderId !== order.orderId &&
-            (o.status === 'PAID' || credited.includes(o.orderId)) &&
-            !nextReversed.includes(o.orderId)
-        );
-        const matchesCurrentPlan = order.plan === user.plan;
-        if (matchesCurrentPlan) {
-          const reducedMs = Number.isFinite(currentValidMs) ? currentValidMs - periodMs : 0;
-          if (grantFloorMs > nowMs && reducedMs <= grantFloorMs) {
-            user.workspace.user.validUntil = new Date(grantFloorMs).toISOString();
-            benefitSummary = 'Order time was removed while your active grant stays in effect.';
-          } else if (reducedMs > nowMs) {
-            // Preserves paid time from earlier stacked orders or backoffice grants during rollout
-            user.workspace.user.validUntil = new Date(reducedMs).toISOString();
-            benefitSummary =
-              samePlanPaidOrders.length > 0
-                ? 'The 31-day period from this order was removed while earlier paid time stays active.'
-                : 'One 31-day period was deducted and remaining term is preserved pending billing reconciliation.';
-          } else if (credited[credited.length - 1] === order.orderId) {
-            user.plan = 'FREE';
-            user.workspace.user.plan = 'FREE';
-            user.workspace.user.brandLimit = PLAN_QUOTAS.FREE.brandLimit;
-            user.workspace.user.validUntil = nowIso;
             benefitSummary = 'Paid plan benefits were paused pending billing review.';
           }
         }

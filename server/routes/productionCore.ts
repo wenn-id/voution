@@ -300,6 +300,44 @@ export function registerProductionCoreRoutes(
   app: RouteRegistry,
   repo: PlatformRepository
 ): void {
+  // Only a confirmed delivery can supersede a previous delivery. A later failed
+  // attempt must not invalidate a successful send that finishes out of order.
+  async function finishVerification(
+    userId: number, email: string, generation: string | undefined, attempt: number,
+    token: string, expiresAt: string, delivered: boolean
+  ) {
+    const hash = `sha256:${await sha256Hex(token)}`;
+    const result = await runAtomicUserMutation(repo, userId, (fresh) => {
+      const profile = fresh.workspace.user;
+      if (fresh.emailVerified || fresh.email !== email || profile.verificationGeneration !== generation ||
+          (profile.verificationDeliveredAttempt ?? 0) >= attempt) {
+        return { save: false, value: false };
+      }
+      if (delivered) {
+        profile.verificationDeliveredAttempt = attempt;
+        profile.lastDeliveredVerificationToken = hash;
+        profile.lastDeliveredVerificationExpiresAt = expiresAt;
+        fresh.verificationToken = hash;
+        profile.verificationTokenExpiresAt = expiresAt;
+        profile.verificationTokenDeliveryPending = false;
+        return { save: true, value: true };
+      }
+      const previous = profile.lastDeliveredVerificationToken;
+      const expiry = profile.lastDeliveredVerificationExpiresAt;
+      if (!previous || !expiry || Date.parse(expiry) <= Date.now() || !Number.isFinite(Date.parse(expiry))) {
+        return { save: false, value: false };
+      }
+      if (fresh.verificationToken !== hash && fresh.verificationToken !== token) {
+        return { save: false, value: fresh.verificationToken === previous };
+      }
+      fresh.verificationToken = previous;
+      profile.verificationTokenExpiresAt = expiry;
+      profile.verificationTokenDeliveryPending = false;
+      return { save: true, value: true };
+    }, { hydration: { chunks: 'none' } });
+    return Boolean(result?.value);
+  }
+
   // ==========================================
   // Embeddable Real-Time Web Tracker & Attribution
   // ==========================================
@@ -768,6 +806,9 @@ export function registerProductionCoreRoutes(
       origin
     });
     workspace.user.emailEverVerified = false;
+    workspace.user.verificationGeneration = randomToken('gen', 16);
+    workspace.user.verificationAttempt = 1;
+    workspace.user.verificationTokenDeliveryPending = true;
     workspace.user.verificationTokenExpiresAt = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
 
     // Record referral attribution but credit the referrer only once the new user verifies their email
@@ -825,6 +866,10 @@ export function registerProductionCoreRoutes(
       })
     });
 
+    if (emailDelivery.delivered) {
+      await finishVerification(userId, email, workspace.user.verificationGeneration, 1,
+        verificationToken, workspace.user.verificationTokenExpiresAt, true);
+    }
     await issueUserSession({ repo, req, reply, userId });
     const safeUser = presentSafeUserProfile(workspace.user);
     const requestedPlan = readStringField(body.plan);
@@ -1711,13 +1756,7 @@ export function registerProductionCoreRoutes(
       return { ok: true, alreadyVerified: true, verificationEmailSent: false };
     }
     const freshToken = randomToken('vrf', 20);
-    const freshTokenStoredHash = `sha256:${await sha256Hex(freshToken)}`;
     const expiresAt = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
-    const isTokenUnexpired = (exp: string | null | undefined): boolean => {
-      if (!exp) return true;
-      const parsed = Date.parse(exp);
-      return !Number.isFinite(parsed) || parsed > Date.now();
-    };
     const updated = await runAtomicUserMutation(
       repo,
       auth.user.userId,
@@ -1731,24 +1770,20 @@ export function registerProductionCoreRoutes(
             }
           };
         }
-        // Only snapshot the current token as last-delivered when it is not itself from an
-        // in-flight/unconfirmed resend, so overlapping failed resends preserve T0 instead of T1.
-        if (!fresh.workspace.user.verificationTokenDeliveryPending) {
-          if (fresh.verificationToken && isTokenUnexpired(fresh.workspace.user.verificationTokenExpiresAt)) {
-            fresh.workspace.user.lastDeliveredVerificationToken = fresh.verificationToken;
-            fresh.workspace.user.lastDeliveredVerificationExpiresAt =
-              fresh.workspace.user.verificationTokenExpiresAt ?? null;
-          } else {
-            fresh.workspace.user.lastDeliveredVerificationToken = null;
-            fresh.workspace.user.lastDeliveredVerificationExpiresAt = null;
-          }
+        const profile = fresh.workspace.user;
+        const attempt = (profile.verificationAttempt ?? 0) + 1;
+        profile.verificationAttempt = attempt;
+        // Keep a confirmed link active until its replacement has been delivered.
+        if (!profile.lastDeliveredVerificationToken ||
+            !(Date.parse(profile.lastDeliveredVerificationExpiresAt ?? '') > Date.now())) {
+          fresh.verificationToken = freshToken;
+          profile.verificationTokenExpiresAt = expiresAt;
+          profile.verificationTokenDeliveryPending = true;
         }
-        fresh.verificationToken = freshToken;
-        fresh.workspace.user.verificationTokenExpiresAt = expiresAt;
-        fresh.workspace.user.verificationTokenDeliveryPending = true;
         return {
           save: true,
-          value: { alreadyVerified: false as const, email: fresh.email }
+          value: { alreadyVerified: false as const, email: fresh.email,
+            generation: profile.verificationGeneration, attempt }
         };
       },
       { initialUser: auth.user, hydration: { chunks: 'none' } }
@@ -1771,54 +1806,12 @@ export function registerProductionCoreRoutes(
         footerNote: 'You requested a fresh email verification link from your Voution workspace.'
       })
     });
-    if (delivery.delivered) {
-      await runAtomicUserMutation(
-        repo,
-        auth.user.userId,
-        (fresh) => {
-          if (fresh.emailVerified) return { save: false, value: false };
-          fresh.workspace.user.lastDeliveredVerificationToken = freshTokenStoredHash;
-          fresh.workspace.user.lastDeliveredVerificationExpiresAt = expiresAt;
-          const stillCurrent =
-            fresh.verificationToken === freshTokenStoredHash || fresh.verificationToken === freshToken;
-          if (stillCurrent) {
-            fresh.workspace.user.verificationTokenDeliveryPending = false;
-          }
-          return { save: true, value: true };
-        },
-        { hydration: { chunks: 'none' } }
-      ).catch(() => undefined);
-      return { ok: true, alreadyVerified: false, verificationEmailSent: true, previousLinkPreserved: false };
-    }
-    // Delivery failed: restore the last confirmed-delivered, unexpired verification token only if
-    // the account is still unverified and no newer resend superseded this attempt.
-    let previousLinkPreserved = false;
-    try {
-      const restored = await runAtomicUserMutation(
-        repo,
-        auth.user.userId,
-        (fresh) => {
-          if (fresh.emailVerified) return { save: false, value: false };
-          const stillMatchesFailed =
-            fresh.verificationToken === freshTokenStoredHash || fresh.verificationToken === freshToken;
-          if (!stillMatchesFailed) return { save: false, value: false };
-          const restoreToken = fresh.workspace.user.lastDeliveredVerificationToken ?? null;
-          const restoreExpiresAt = fresh.workspace.user.lastDeliveredVerificationExpiresAt ?? null;
-          if (!restoreToken || !isTokenUnexpired(restoreExpiresAt)) {
-            return { save: false, value: false };
-          }
-          fresh.verificationToken = restoreToken;
-          fresh.workspace.user.verificationTokenExpiresAt = restoreExpiresAt;
-          fresh.workspace.user.verificationTokenDeliveryPending = false;
-          return { save: true, value: true };
-        },
-        { hydration: { chunks: 'none' } }
-      );
-      previousLinkPreserved = Boolean(restored?.value);
-    } catch {
-      previousLinkPreserved = false;
-    }
-    return { ok: true, alreadyVerified: false, verificationEmailSent: false, previousLinkPreserved };
+    const active = await finishVerification(auth.user.userId, updated.value.email,
+      updated.value.generation, updated.value.attempt, freshToken, expiresAt, delivery.delivered);
+    return {
+      ok: true, alreadyVerified: false, verificationEmailSent: delivery.delivered && active,
+      previousLinkPreserved: !delivery.delivered && active
+    };
   });
 
   app.post('/api/v2/auth/bootstrap-admin', async (req, reply) => {
@@ -2455,7 +2448,10 @@ export function registerProductionCoreRoutes(
         ).toISOString();
         user.workspace.user.lastDeliveredVerificationToken = null;
         user.workspace.user.lastDeliveredVerificationExpiresAt = null;
-        user.workspace.user.verificationTokenDeliveryPending = false;
+        user.workspace.user.verificationGeneration = randomToken('gen', 16);
+        user.workspace.user.verificationAttempt = 1;
+        user.workspace.user.verificationDeliveredAttempt = 0;
+        user.workspace.user.verificationTokenDeliveryPending = true;
         user.verificationToken = freshVerificationToken;
         emailChanged = true;
       }
@@ -2499,12 +2495,16 @@ export function registerProductionCoreRoutes(
     if (emailChanged && freshVerificationToken) {
       const origin = getRequestOrigin(req);
       const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(freshVerificationToken)}`;
-      await sendTransactionalEmail(req.env, {
+      const delivery = await sendTransactionalEmail(req.env, {
         to: user.email,
         subject: 'Verify your new Voution email address',
         text: `Your Voution account email was updated. Confirm this new address within 48 hours:\n${verifyUrl}`,
         html: `<p>Your Voution account email was updated.</p><p><a href="${escapeHtml(verifyUrl)}">Verify your new email address</a> (expires in 48 hours).</p>`
       });
+      if (delivery.delivered) {
+        await finishVerification(user.userId, user.email, user.workspace.user.verificationGeneration, 1,
+          freshVerificationToken, user.workspace.user.verificationTokenExpiresAt!, true);
+      }
       if (previousEmail && previousEmail !== user.email) {
         await sendTransactionalEmail(req.env, {
           to: previousEmail,
@@ -4495,7 +4495,10 @@ export function registerProductionCoreRoutes(
       });
     // Surface why a post cannot be published right now (derived at read time, never stored): the
     // same hold the manual publish route enforces, so the planner can show the reason on a DRAFT.
-    const withHolds: Array<PlannerPost & { publishHold?: LegacyCoverPublishHold }> = [];
+    const held = new Set(await repo.listReconciliationHolds(access.owner.userId));
+    const withHolds: Array<PlannerPost & {
+      publishHold?: LegacyCoverPublishHold | { code: 'RECONCILE_HOLD'; networks: NetworkKey[]; reason: string }
+    }> = [];
     // Index this brand's revision records (active and Trash) by parent post once per request, so
     // each hold check only reads the records that can belong to that post.
     const revisionRecords = indexRevisionRecordsByParent(
@@ -4503,6 +4506,13 @@ export function registerProductionCoreRoutes(
       access.brand.blogId
     );
     for (const p of posts) {
+      if (held.has(p.id)) {
+        withHolds.push({ ...p, publishHold: {
+          code: 'RECONCILE_HOLD', networks: p.networks,
+          reason: 'Delivery uncertain. Check every destination. If absent everywhere, return to draft. Otherwise move to trash and recreate only for missing destinations.'
+        } });
+        continue;
+      }
       const hold =
         p.status !== 'PUBLISHED' && (hasOutboundCoverFields(p.media) || revisionRecords.has(p.id))
           ? await resolveLegacyCoverPublishHold({
@@ -4682,6 +4692,18 @@ export function registerProductionCoreRoutes(
       return { error: found.status === 404 ? 'Scheduled post not found.' : found.error };
     }
     const existingPost = found.item;
+    const reconcile = (req.body as { confirmedAbsent?: boolean } | undefined)?.confirmedAbsent === true;
+    const held = (await repo.listReconciliationHolds(found.owner.userId)).includes(id);
+    if (held || reconcile) {
+      if (!held || !reconcile || auth.authMethod === 'api_token' || body.status !== 'DRAFT') {
+        reply.code(409);
+        return { code: 'RECONCILE_HOLD', error: 'Refresh Planner and verify delivery before editing this post.' };
+      }
+      // A versioned draft save removes the held queue entry without dispatching anything.
+      existingPost.status = 'DRAFT';
+      await repo.saveUser(found.owner);
+      return { data: existingPost };
+    }
     if (existingPost.receiptCheckpoint) {
       reply.code(409);
       return {

@@ -1384,33 +1384,30 @@ export function registerProductionExtraRoutes(
     const providerUserId = targetRecord.providerUserId;
     const metaNetworks: NetworkKey[] = ['facebook', 'instagram', 'threads', 'metaAds'];
     const extraTargetKeys = new Set<string>();
-    if (Array.isArray(body.additionalTargets)) {
-      for (const item of body.additionalTargets) {
-        const bId = Number(item?.blogId);
-        const net = String(item?.network || '') as NetworkKey;
-        if (Number.isInteger(bId) && bId > 0 && metaNetworks.includes(net)) {
-          extraTargetKeys.add(`${bId}:${net}`);
-        }
+    if (body.additionalTargets !== undefined && !Array.isArray(body.additionalTargets)) {
+      reply.code(400);
+      return { error: 'Expected an array of Meta targets.' };
+    }
+    for (const item of body.additionalTargets ?? []) {
+      const blogId = Number(item?.blogId);
+      const network = item?.network as NetworkKey;
+      if (!Number.isSafeInteger(blogId) || blogId <= 0 || !metaNetworks.includes(network)) {
+        reply.code(400);
+        return { error: 'Invalid Meta target.' };
       }
+      extraTargetKeys.add(`${blogId}:${network}`);
     }
 
-    const targets = new Map<string, { userId: number; blogId: number; network: NetworkKey }>();
     const pendingEntry = pendingMap && Object.hasOwn(pendingMap, code) ? pendingMap[code] : undefined;
-    for (const prevTarget of pendingEntry?.pendingDisconnects ?? []) {
-      if (metaNetworks.includes(prevTarget.network)) {
-        targets.set(`${prevTarget.blogId}:${prevTarget.network}`, prevTarget);
+    type Target = NonNullable<NonNullable<typeof pendingEntry>['pendingDisconnects']>[number];
+    const targets = new Map<string, Target>();
+    for (const target of pendingEntry?.pendingDisconnects ?? []) {
+      if (metaNetworks.includes(target.network) && target.connectAttemptId !== undefined) {
+        targets.set(`${target.blogId}:${target.network}`, target);
       }
     }
-    for (const grant of globalMeta.metaGrantorLinks?.[providerUserId] ?? []) {
-      if (metaNetworks.includes(grant.network)) {
-        targets.set(`${grant.blogId}:${grant.network}`, {
-          userId: grant.userId,
-          blogId: grant.blogId,
-          network: grant.network
-        });
-      }
-    }
-
+    const grantorHash = await sha256Hex(providerUserId);
+    const legacyLinks = globalMeta.metaGrantorLinks?.[providerUserId] ?? [];
     const allUsers = await repo.listUsers();
     const linkedAccountIds = new Set<number>();
     const unresolvedCandidates: Array<{
@@ -1433,75 +1430,94 @@ export function registerProductionExtraRoutes(
 
       for (const brand of account.workspace.brands) {
         const creds = await repo.listOAuthCredentialsByBlog(brand.blogId);
-        const seenNetworks = new Set<NetworkKey>();
-        for (const cred of creds) {
-          if (!metaNetworks.includes(cred.network)) continue;
-          seenNetworks.add(cred.network);
-          const key = `${brand.blogId}:${cred.network}`;
-          if (cred.accountId === providerUserId || extraTargetKeys.has(key)) {
-            targets.set(key, { userId: account.userId, blogId: brand.blogId, network: cred.network });
-          } else if (hasLinkedMeta && !targets.has(key)) {
-            // A Facebook Page or IG/Ads credential stores the Page/asset ID, not the granting
-            // person's app-scoped user_id. Without a grantor link or operator resolution, do not
-            // silently skip it and claim COMPLETED.
-            unresolvedCandidates.push({
-              userId: account.userId,
-              blogId: brand.blogId,
-              network: cred.network,
-              accountId: cred.accountId ?? '',
-              accountHandle: cred.accountHandle ?? ''
-            });
+        for (const network of metaNetworks) {
+          const key = `${brand.blogId}:${network}`;
+          const cred = creds.find(c => c.network === network);
+          const conn = brand.connections?.[network];
+          if (!cred && !conn?.connected) {
+            if (targets.has(key)) extraTargetKeys.delete(key);
+            continue;
           }
-        }
-        // Also honor operator-supplied additionalTargets whose credential was already removed
-        // on a prior interrupted attempt while the workspace connection remained marked connected.
-        for (const net of metaNetworks) {
-          const key = `${brand.blogId}:${net}`;
-          if (extraTargetKeys.has(key) && !seenNetworks.has(net)) {
-            targets.set(key, { userId: account.userId, blogId: brand.blogId, network: net });
+          const accountId = cred?.accountId ?? conn?.accountId ?? null;
+          const previous = targets.get(key);
+          if (previous) {
+            // Never rebind a persisted plan to a new occupant, even on operator retry.
+            if (previous.connectAttemptId === (conn?.connectAttemptId ?? null) &&
+                previous.accountId === accountId) {
+              // Token refresh changes updatedAt without changing the durable grant identity.
+              if (previous.connectAttemptId) targets.set(key, { ...previous, credentialUpdatedAt: cred?.updatedAt ?? null });
+              extraTargetKeys.delete(key);
+            }
+            continue;
+          }
+          const known = conn?.metaGrantorHash;
+          const legacyMatch = known === undefined && legacyLinks.some(link =>
+            link.userId === account.userId && link.blogId === brand.blogId && link.network === network &&
+            link.accountId === accountId && link.updatedAt === cred?.updatedAt);
+          if (known && known !== grantorHash) continue;
+          if (known === grantorHash || legacyMatch || accountId === providerUserId || extraTargetKeys.has(key)) {
+            targets.set(key, {
+              userId: account.userId, blogId: brand.blogId, network, accountId,
+              connectAttemptId: conn?.connectAttemptId ?? null, credentialUpdatedAt: cred?.updatedAt ?? null
+            });
+            extraTargetKeys.delete(key);
+          } else {
+            unresolvedCandidates.push({
+              userId: account.userId, blogId: brand.blogId, network,
+              accountId: accountId ?? '', accountHandle: cred?.accountHandle ?? conn?.accountHandle ?? ''
+            });
           }
         }
       }
     }
 
+    if (extraTargetKeys.size) {
+      reply.code(400);
+      return { error: 'Unknown or superseded Meta targets.', targets: [...extraTargetKeys] };
+    }
     if (unresolvedCandidates.length > 0 && body.grantorResolved !== true) {
       reply.code(409);
       return {
         code: 'META_GRANTOR_RESOLUTION_REQUIRED',
         error:
-          'One or more Meta Page/asset credentials belong to a linked account without an app-scoped grantor mapping. Verify which credentials were granted by this user and re-submit with additionalTargets (and grantorResolved: true once confirmed).',
+          'One or more Meta Page/asset credentials lack an app-scoped grantor mapping. Verify which credentials were granted by this user and re-submit with additionalTargets (and grantorResolved: true once confirmed).',
         unresolvedCandidates
       };
     }
 
     const targetList = Array.from(targets.values());
-    if (targetList.length > 0) {
-      // Persist the disconnect targets BEFORE deleting credentials so a transient workspace
-      // save failure remains fully retryable even after the OAuth credential row is gone.
-      await repo.updateGlobalMeta((metaDoc) => {
-        const nextPending = { ...(metaDoc.metaDataDeletionPending ?? {}) };
-        const nextArchive = { ...(metaDoc.metaDataDeletionRequests ?? {}) };
-        const existing =
-          (Object.hasOwn(nextPending, code) ? nextPending[code] : undefined) ||
-          (Object.hasOwn(nextArchive, code) ? nextArchive[code] : undefined);
-        if (!existing || existing.status === 'COMPLETED') {
-          return { save: false, value: false };
-        }
-        nextPending[code] = {
-          confirmationCode: existing.confirmationCode,
-          providerUserId: existing.providerUserId,
-          status: 'PENDING',
-          requestedAt: existing.requestedAt,
-          updatedAt: new Date().toISOString(),
-          pendingDisconnects: targetList
-        };
-        if (Object.hasOwn(nextArchive, code) && nextArchive[code]?.status === 'PENDING') {
-          delete nextArchive[code];
-          metaDoc.metaDataDeletionRequests = nextArchive;
-        }
-        metaDoc.metaDataDeletionPending = nextPending;
-        return { save: true, value: true };
-      });
+    const planId = randomToken('plan', 16);
+    // Persist the disconnect targets BEFORE deleting credentials so a transient workspace
+    // save failure remains fully retryable even after the OAuth credential row is gone.
+    const planned = await repo.updateGlobalMeta((metaDoc) => {
+      const nextPending = { ...(metaDoc.metaDataDeletionPending ?? {}) };
+      const nextArchive = { ...(metaDoc.metaDataDeletionRequests ?? {}) };
+      const existing =
+        (Object.hasOwn(nextPending, code) ? nextPending[code] : undefined) ||
+        (Object.hasOwn(nextArchive, code) ? nextArchive[code] : undefined);
+      if (!existing || existing.status === 'COMPLETED' ||
+          nextPending[code]?.planId !== pendingEntry?.planId) {
+        return { save: false, value: false };
+      }
+      nextPending[code] = {
+        confirmationCode: existing.confirmationCode,
+        providerUserId: existing.providerUserId,
+        status: 'PENDING',
+        requestedAt: existing.requestedAt,
+        updatedAt: new Date().toISOString(),
+        planId,
+        pendingDisconnects: targetList
+      };
+      if (Object.hasOwn(nextArchive, code) && nextArchive[code]?.status === 'PENDING') {
+        delete nextArchive[code];
+        metaDoc.metaDataDeletionRequests = nextArchive;
+      }
+      metaDoc.metaDataDeletionPending = nextPending;
+      return { save: true, value: true };
+    });
+    if (!planned.value) {
+      reply.code(409);
+      return { error: 'Deletion plan changed. Refresh before retrying.' };
     }
 
     let unlinkedIdentities = 0;
@@ -1526,27 +1542,39 @@ export function registerProductionExtraRoutes(
     }
 
     for (const target of targetList) {
-      const existingCred = await repo.getOAuthCredential(target.blogId, target.network);
-      if (existingCred) {
-        await repo.deleteOAuthCredential(target.blogId, target.network);
-        deletedCredentials += 1;
-      }
-      await runAtomicUserMutation(
-        repo,
-        target.userId,
-        (fresh) => {
-          const liveBrand = fresh.workspace.brands.find((b) => b.blogId === target.blogId);
-          if (!liveBrand) return { save: false, value: false };
-          const conn = liveBrand.connections?.[target.network];
-          if (!conn || !conn.connected) return { save: false, value: false };
-          conn.connected = false;
-          conn.verified = false;
-          conn.accountId = null;
-          conn.accountHandle = null;
-          return { save: true, value: true };
+      const result = await runAtomicUserMutation(
+        repo, target.userId,
+        async (fresh) => {
+          const brand = fresh.workspace.brands.find(b => b.blogId === target.blogId);
+          const conn = brand?.connections?.[target.network];
+          const cred = await repo.getOAuthCredential(target.blogId, target.network);
+          if ((conn?.connectAttemptId ?? null) !== target.connectAttemptId ||
+              (cred?.accountId ?? conn?.accountId ?? null) !== target.accountId) {
+            return { save: false, value: false };
+          }
+          if (cred && cred.updatedAt !== target.credentialUpdatedAt) {
+            return { save: false, value: 'changed' as const };
+          }
+          if (!cred && !conn?.connected) return { save: false, value: false };
+          if (conn) {
+            conn.connected = false;
+            conn.verified = false;
+            conn.accountId = null;
+            conn.accountHandle = null;
+            delete conn.metaGrantorHash;
+            delete conn.connectAttemptId;
+          }
+          return { save: true, value: Boolean(cred) };
         },
-        { hydration: { chunks: 'none' } }
+        { hydration: { chunks: 'none' }, saveOptions: { disconnectCredential: {
+          blogId: target.blogId, network: target.network, updatedAt: target.credentialUpdatedAt ?? null
+        } } }
       );
+      if (result?.value === 'changed') {
+        reply.code(409);
+        return { error: 'Credential changed during deletion. Review the pending grant.' };
+      }
+      if (result?.value) deletedCredentials += 1;
     }
 
     const completedAt = new Date().toISOString();
@@ -1557,7 +1585,7 @@ export function registerProductionExtraRoutes(
       const source =
         (Object.hasOwn(nextPending, code) ? nextPending[code] : undefined) ||
         (Object.hasOwn(nextArchive, code) ? nextArchive[code] : undefined);
-      if (!source) return { save: false, value: null };
+      if (!source || nextPending[code]?.planId !== planId) return { save: false, value: null };
       delete nextPending[code];
 
       // Migrate any legacy PENDING records out of metaDataDeletionRequests BEFORE pruning so
@@ -1603,6 +1631,10 @@ export function registerProductionExtraRoutes(
       return { save: true, value: completedRecord };
     });
 
+    if (!finished.value) {
+      reply.code(409);
+      return { error: 'Deletion plan changed. Refresh before retrying.' };
+    }
     logBackofficeAudit(guard.user.userId, 'meta_data_deletion_complete', {
       confirmationCode: code,
       unlinkedIdentities,

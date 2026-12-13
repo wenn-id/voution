@@ -78,6 +78,9 @@ export function presentSafeUserProfile(
   | 'lastDeliveredVerificationToken'
   | 'lastDeliveredVerificationExpiresAt'
   | 'verificationTokenDeliveryPending'
+  | 'verificationGeneration'
+  | 'verificationAttempt'
+  | 'verificationDeliveredAttempt'
 > {
   const {
     passwordHash: _ignoredHash,
@@ -85,6 +88,9 @@ export function presentSafeUserProfile(
     lastDeliveredVerificationToken: _ignoredLastVerifyToken,
     lastDeliveredVerificationExpiresAt: _ignoredLastVerifyExp,
     verificationTokenDeliveryPending: _ignoredVerifyPending,
+    verificationGeneration: _generation,
+    verificationAttempt: _attempt,
+    verificationDeliveredAttempt: _deliveredAttempt,
     ...safeUser
   } = profile;
   return safeUser;

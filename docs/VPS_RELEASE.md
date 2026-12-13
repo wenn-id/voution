@@ -38,10 +38,11 @@ A custom-cover post with an unverifiable older delivery receipt is held before p
 
 SQLite WAL mode requires consistent online snapshots rather than raw `cp` of the `.db` file while `voution-api.service` is writing.
 
-1. **Daily online backup:** Provision `/var/backups/voution` owned by the backup/service account with mode `0700` first (`sudo install -d -o <service-user> -g <service-group> -m 0700 /var/backups/voution`), install a dedicated Bash backup script at `/usr/local/bin/voution-backup.sh` (`chmod 0750`), and trigger it via a systemd `oneshot` service + timer with `EnvironmentFile=/etc/voution-api.env` (never `source` a systemd `EnvironmentFile` from a shell, because systemd preserves unquoted spaces in values, and never put unescaped `%` date formats directly in a crontab entry):
+1. **Daily online backup** — Install the SQLite CLI and check it with `sqlite3 --version`. Replace the placeholders below using the API unit's user, group, environment file and working directory from `systemctl cat voution-api.service`. Use the same working directory so relative database paths resolve correctly. Keep systemd environment files out of shell scripts.
+
+   Save the script below as `voution-backup.sh`. Run `sudo install -d -o <service-user> -g <service-group> -m 0700 /var/backups/voution` and `sudo install -o root -g <service-group> -m 0750 voution-backup.sh /usr/local/bin/voution-backup.sh`.
 
    ```bash
-   # /usr/local/bin/voution-backup.sh
    #!/usr/bin/env bash
    set -euo pipefail
    : "${SQLITE_DB_PATH:?SQLITE_DB_PATH must be set}"
@@ -59,7 +60,8 @@ SQLite WAL mode requires consistent online snapshots rather than raw `cp` of the
    Type=oneshot
    User=<service-user>
    Group=<service-group>
-   EnvironmentFile=/etc/voution-api.env
+   EnvironmentFile=<api-environment-file>
+   WorkingDirectory=<api-working-directory>
    ExecStart=/usr/local/bin/voution-backup.sh
    ```
 

@@ -1158,6 +1158,8 @@ export function createVoutioMediaServer(options) {
     return typeof provided === 'string' && safeEqual(provided, secret);
   }
 
+  const completingUploads = new Map();
+
   async function handleRequest(req, res) {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
     const method = (req.method || 'GET').toUpperCase();
@@ -1622,130 +1624,150 @@ export function createVoutioMediaServer(options) {
         }
         sorted.sort((a, b) => a.partNumber - b.partNumber);
 
-        const upDir = path.join(tmpDir, uploadId);
-        let expectedTotal = 0;
-        for (const p of sorted) {
-          const pf = path.join(upDir, `part-${String(p.partNumber).padStart(5, '0')}.bin`);
-          const pst = await fsp.stat(pf).catch(() => null);
-          if (!pst || !pst.isFile()) {
-            sendJson(res, 400, { error: `Missing uploaded part ${p.partNumber}.` }, origin);
+        // Waiters re-read durable metadata, including any completed transcode.
+        while (completingUploads.has(uploadId)) await completingUploads.get(uploadId);
+        let release;
+        completingUploads.set(uploadId, new Promise(resolve => { release = resolve; }));
+        try {
+          const metaPath = path.join(objectsDir, `${id}.json`);
+          const existing = await readMetaJson(metaPath);
+          if (existing) {
+            if (existing.uploadId !== uploadId || existing.userId !== Number(body.userId) ||
+                existing.blogId !== Number(body.blogId)) {
+              sendJson(res, 409, { error: 'Media ID already in use.' }, origin);
+              return;
+            }
+            sendJson(res, 200, { data: existing }, origin);
             return;
           }
-          expectedTotal += pst.size;
-        }
-        if (expectedTotal !== body.totalBytes || sorted.some((part, i) => part.partNumber !== i + 1)) {
-          sendJson(res, 400, { error: 'Incomplete upload or size mismatch.' }, origin);
-          return;
-        }
-        if (expectedTotal <= 0 || expectedTotal > maxFileBytes) {
-          sendJson(res, 413, { error: 'Combined multipart size exceeds 1 GB limit.' }, origin);
-          return;
-        }
-        const cap = await hasStorageCapacity(expectedTotal);
-        if (!cap.ok) {
-          sendJson(res, 507, { error: cap.error }, origin);
-          return;
-        }
-
-        const binPath = path.join(objectsDir, `${id}.bin`);
-        const metaPath = path.join(objectsDir, `${id}.json`);
-        const outTmp = path.join(tmpDir, `${id}.bin.assembling-${Date.now()}`);
-        const fullHash = crypto.createHash('sha256');
-        const headChunks = [];
-        let headLen = 0;
-        let writtenTotal = 0;
-
-        const ws = fs.createWriteStream(outTmp, { flags: 'w', mode: 0o640 });
-        ws.on('error', () => {});
-        try {
+          const upDir = path.join(tmpDir, uploadId);
+          let expectedTotal = 0;
           for (const p of sorted) {
             const pf = path.join(upDir, `part-${String(p.partNumber).padStart(5, '0')}.bin`);
-            const partHash = crypto.createHash('sha256');
-            for await (const chunk of fs.createReadStream(pf)) {
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              partHash.update(buf);
-              fullHash.update(buf);
-              writtenTotal += buf.length;
-              if (headLen < 16) {
-                const take = buf.subarray(0, 16 - headLen);
-                headChunks.push(take);
-                headLen += take.length;
-              }
-              if (!ws.write(buf)) {
-                await new Promise((resolve, reject) => {
-                  const onDrain = () => {
-                    ws.off('error', onErr);
-                    resolve();
-                  };
-                  const onErr = (e) => {
-                    ws.off('drain', onDrain);
-                    reject(e);
-                  };
-                  ws.once('drain', onDrain);
-                  ws.once('error', onErr);
-                });
-              }
+            const pst = await fsp.stat(pf).catch(() => null);
+            if (!pst || !pst.isFile()) {
+              sendJson(res, 400, { error: `Missing uploaded part ${p.partNumber}.` }, origin);
+              return;
             }
-            const actualEtag = `"${partHash.digest('hex').slice(0, 32)}"`;
-            const normProvided = p.etag.startsWith('"') ? p.etag : `"${p.etag}"`;
-            if (!safeEqual(actualEtag, normProvided)) {
-              throw Object.assign(new Error(`ETag mismatch on part ${p.partNumber}.`), { statusCode: 400 });
-            }
+            expectedTotal += pst.size;
           }
-          await new Promise((resolve, reject) => {
-            ws.end((err) => (err ? reject(err) : resolve()));
-          });
-        } catch (err) {
-          if (!ws.destroyed) {
-            await new Promise((resolve) => {
-              ws.once('close', resolve);
-              ws.destroy();
+          if (expectedTotal !== body.totalBytes || sorted.some((part, i) => part.partNumber !== i + 1)) {
+            sendJson(res, 400, { error: 'Incomplete upload or size mismatch.' }, origin);
+            return;
+          }
+          if (expectedTotal <= 0 || expectedTotal > maxFileBytes) {
+            sendJson(res, 413, { error: 'Combined multipart size exceeds 1 GB limit.' }, origin);
+            return;
+          }
+          const cap = await hasStorageCapacity(expectedTotal);
+          if (!cap.ok) {
+            sendJson(res, 507, { error: cap.error }, origin);
+            return;
+          }
+
+          const binPath = path.join(objectsDir, `${id}.bin`);
+          const outTmp = path.join(tmpDir, `${id}.bin.assembling-${Date.now()}`);
+          const fullHash = crypto.createHash('sha256');
+          const headChunks = [];
+          let headLen = 0;
+          let writtenTotal = 0;
+
+          const ws = fs.createWriteStream(outTmp, { flags: 'w', mode: 0o640 });
+          ws.on('error', () => {});
+          try {
+            for (const p of sorted) {
+              const pf = path.join(upDir, `part-${String(p.partNumber).padStart(5, '0')}.bin`);
+              const partHash = crypto.createHash('sha256');
+              for await (const chunk of fs.createReadStream(pf)) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                partHash.update(buf);
+                fullHash.update(buf);
+                writtenTotal += buf.length;
+                if (headLen < 16) {
+                  const take = buf.subarray(0, 16 - headLen);
+                  headChunks.push(take);
+                  headLen += take.length;
+                }
+                if (!ws.write(buf)) {
+                  await new Promise((resolve, reject) => {
+                    const onDrain = () => {
+                      ws.off('error', onErr);
+                      resolve();
+                    };
+                    const onErr = (e) => {
+                      ws.off('drain', onDrain);
+                      reject(e);
+                    };
+                    ws.once('drain', onDrain);
+                    ws.once('error', onErr);
+                  });
+                }
+              }
+              const actualEtag = `"${partHash.digest('hex').slice(0, 32)}"`;
+              const normProvided = p.etag.startsWith('"') ? p.etag : `"${p.etag}"`;
+              if (!safeEqual(actualEtag, normProvided)) {
+                throw Object.assign(new Error(`ETag mismatch on part ${p.partNumber}.`), { statusCode: 400 });
+              }
+            }
+            await new Promise((resolve, reject) => {
+              ws.end((err) => (err ? reject(err) : resolve()));
             });
+          } catch (err) {
+            if (!ws.destroyed) {
+              await new Promise((resolve) => {
+                ws.once('close', resolve);
+                ws.destroy();
+              });
+            }
+            await fsp.rm(outTmp, { force: true }).catch(() => {});
+            throw err;
           }
-          await fsp.rm(outTmp, { force: true }).catch(() => {});
-          throw err;
-        }
 
-        const headBuf = Buffer.concat(headChunks);
-        if (writtenTotal !== body.totalBytes || !matchesMagicBytes(mime, headBuf)) {
-          await fsp.rm(outTmp, { force: true }).catch(() => {});
-          sendJson(res, 400, { error: `Assembled file binary signature does not match "${mime}".` }, origin);
+          const headBuf = Buffer.concat(headChunks);
+          if (writtenTotal !== body.totalBytes || !matchesMagicBytes(mime, headBuf)) {
+            await fsp.rm(outTmp, { force: true }).catch(() => {});
+            sendJson(res, 400, { error: `Assembled file binary signature does not match "${mime}".` }, origin);
+            return;
+          }
+
+          await fsp.rename(outTmp, binPath);
+          const digest = fullHash.digest('hex');
+          const ext = ALLOWED_MIMES.get(mime) || 'bin';
+          const safeName = String(body.filename || `${id}.${ext}`)
+            .replace(/[^a-zA-Z0-9._-]/g, '_')
+            .slice(0, 80);
+          const isVideo = mime.startsWith('video/');
+          const wantAuto = body.autoProcess !== false && autoProcessVideos && isVideo;
+          const meta = {
+            id,
+            uploadId,
+            blogId: Number(body.blogId || 0) || null,
+            userId: Number(body.userId || 0) || null,
+            filename: safeName,
+            mimeType: mime,
+            ext,
+            sizeBytes: writtenTotal,
+            sha256: digest,
+            etag: `"${digest.slice(0, 32)}"`,
+            hasThumbnail: false,
+            transcoded: false,
+            processingStatus: wantAuto ? 'queued' : 'idle',
+            createdAt: new Date().toISOString()
+          };
+          await writeMetaAtomic(metaPath, meta);
+          await fsp.rm(upDir, { recursive: true, force: true }).catch(() => {});
+          cachedUsedBytes += writtenTotal;
+          cachedObjectCount += 1;
+
+          if (wantAuto) {
+            void processVideoObject(id).catch(() => {});
+          }
+          sendJson(res, 200, { data: meta }, origin);
           return;
+        } finally {
+          completingUploads.delete(uploadId);
+          release();
         }
-
-        await fsp.rename(outTmp, binPath);
-        const digest = fullHash.digest('hex');
-        const ext = ALLOWED_MIMES.get(mime) || 'bin';
-        const safeName = String(body.filename || `${id}.${ext}`)
-          .replace(/[^a-zA-Z0-9._-]/g, '_')
-          .slice(0, 80);
-        const isVideo = mime.startsWith('video/');
-        const wantAuto = body.autoProcess !== false && autoProcessVideos && isVideo;
-        const meta = {
-          id,
-          blogId: Number(body.blogId || 0) || null,
-          userId: Number(body.userId || 0) || null,
-          filename: safeName,
-          mimeType: mime,
-          ext,
-          sizeBytes: writtenTotal,
-          sha256: digest,
-          etag: `"${digest.slice(0, 32)}"`,
-          hasThumbnail: false,
-          transcoded: false,
-          processingStatus: wantAuto ? 'queued' : 'idle',
-          createdAt: new Date().toISOString()
-        };
-        await writeMetaAtomic(metaPath, meta);
-        await fsp.rm(upDir, { recursive: true, force: true }).catch(() => {});
-        cachedUsedBytes += writtenTotal;
-        cachedObjectCount += 1;
-
-        if (wantAuto) {
-          void processVideoObject(id).catch(() => {});
-        }
-        sendJson(res, 200, { data: meta }, origin);
-        return;
       }
 
       if (method === 'POST' && pathname === '/internal/cleanup') {
