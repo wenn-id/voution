@@ -1,5 +1,6 @@
 import { referrerHostLabel } from '../services/referrerHost.js';
-import { mergePostRowPair, postInstant, postInventoryKeyOf } from '../services/postInventory.js';
+import { inferContentKind } from '../services/contentInsights.js';
+import { mergePostRowPair, postInstant, postInventoryKeyOf, postLocalDate } from '../services/postInventory.js';
 import {
   WEB_FACT_BUCKET_MS,
   factBucketOf,
@@ -55,6 +56,7 @@ import {
   type PendingFlowDeliveryRow,
   type PlatformGlobalMeta,
   type PlatformRepository,
+  type PostInventoryDepth,
   type PruneSummary,
   type RateLimitResult,
   type RealtimeAggregation,
@@ -916,9 +918,37 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.flush();
   }
 
+  async postInventoryDepth(blogId: number, network?: NetworkKey) {
+    await this.ensureReady();
+    const depth = new Map<string, PostInventoryDepth>();
+    for (const row of Object.values(this.data.postInventory ?? {})) {
+      if (row.blogId !== blogId || (network && row.network !== network)) continue;
+      const key = `${row.network}:${row.accountId ?? ''}`;
+      const instant = postInstant(row);
+      const entry = depth.get(key) ?? { network: row.network, accountId: row.accountId ?? null, oldest: instant, count: 0 };
+      entry.count++;
+      if (instant < entry.oldest) entry.oldest = instant;
+      depth.set(key, entry);
+    }
+    return [...depth.values()];
+  }
+
+  async earliestStoryDay(blogId: number, network: NetworkKey, timezone: string, accountId?: string) {
+    await this.ensureReady();
+    let oldest: string | null = null;
+    for (const row of Object.values(this.data.postInventory ?? {})) {
+      if (row.blogId !== blogId || row.network !== network) continue;
+      if (accountId && row.accountId && row.accountId !== accountId) continue;
+      if (inferContentKind(row) !== 'story') continue;
+      const day = postLocalDate(row, timezone);
+      if (day && (!oldest || day < oldest)) oldest = day;
+    }
+    return oldest;
+  }
+
   async listPostInventory(
     blogId: number,
-    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number }
+    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number; allPages?: boolean }
   ): Promise<EvolutionPostRow[]> {
     await this.ensureReady();
     const limit = Math.max(1, Math.min(2000, Math.floor(options?.limit ?? 1000)));
@@ -931,8 +961,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (options?.untilIso && instant > options.untilIso) continue;
       out.push({ ...row });
     }
-    out.sort((a, b) => postInstant(b).localeCompare(postInstant(a)));
-    return out.slice(0, limit);
+    out.sort((a, b) => {
+      const left = [postInstant(a), a.network, postInventoryKeyOf(a)];
+      const right = [postInstant(b), b.network, postInventoryKeyOf(b)];
+      for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return left[i] < right[i] ? 1 : -1;
+      return 0;
+    });
+    return options?.allPages ? out : out.slice(0, limit);
   }
 
   async insertWebEventOnce(ev: WebEventRow): Promise<boolean> {

@@ -60,7 +60,7 @@ describe('audit #119: partial responses never erase history or invent audience c
   });
 
   it('Instagram same-day retry with views 503 keeps the two stored 500-view days and reports a partial sync', async () => {
-    setToday('2026-12-03T10:00:00.000Z');
+    setToday('2026-12-04T10:00:00.000Z');
     const h = await createSyncHarness('a119-ig-retry@beeloft.id', 'instagram');
     const reach = { '2026-12-02': 100, '2026-12-03': 100 };
     await h.sync(instagram({ followers: 1000, reach, dayViews: { '2026-12-02': 500, '2026-12-03': 500 } }));

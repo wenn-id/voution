@@ -1,3 +1,4 @@
+import { chooseUnit, score, peerEvidence } from './postEvidence.js';
 import type {
   BeeloftDatabase,
   Brand,
@@ -19,9 +20,11 @@ import type {
   NetworkKey,
   PlatformRepository
 } from '../types.js';
-import { computeCanonicalBrandMetrics } from './analyticsMetrics.js';
+import { fieldMeasured } from './metricCoverage.js';
+import { compareAccountDays, measuredTotal, computeCanonicalBrandMetrics, type CanonicalBrandMetrics } from './analyticsMetrics.js';
 import { connectedAccountKey } from './metricAccounts.js';
-import { describePostInventoryCoverage, postLocalDate, selectPostsPublishedInWindow } from './postInventory.js';
+import { instagramCoverageNotice } from './metricSnapshots.js';
+import { postInventoryNotice, readPostWindow, describePostInventoryCoverage, postLocalDate, selectPostsPublishedInWindow } from './postInventory.js';
 import { presentPostRows } from './postMetrics.js';
 import { fastZoneOffsetMinutes } from './reportingDay.js';
 import { resolveSafeTimeZone } from './timezone.js';
@@ -162,7 +165,7 @@ function buildContentGroup(
   const days = Math.max(1, dates.length);
   const count = items.length;
   const viewsList = items.map((r) => (r.impressionsUnit === 'views' ? r.impressions : null));
-  const imprList = items.map((r) => r.impressions);
+  const imprList = items.map((r) => r.impressionsUnit === 'impressions' ? r.impressions : null);
   const reachList = items.map((r) => r.reach);
   const interList = items.map((r) => r.interactions ?? null);
   const erList = items.map((r) => r.engagementRate);
@@ -219,7 +222,7 @@ function buildContentGroup(
       date,
       count: dayItems.length,
       views: sumNullable(dayItems.map((r) => (r.impressionsUnit === 'views' ? r.impressions : null))),
-      impressions: sumNullable(dayItems.map((r) => r.impressions)),
+      impressions: sumNullable(dayItems.map((r) => r.impressionsUnit === 'impressions' ? r.impressions : null)),
       reach: sumNullable(dayItems.map((r) => r.reach)),
       avgReach: avgNullable(dayItems.map((r) => r.reach)),
       interactions: sumNullable(dayItems.map((r) => r.interactions ?? null)),
@@ -281,7 +284,7 @@ function buildAutoHashtags(items: EvolutionPostRow[]): EvolutionAutoHashtagRow[]
       hashtag: display,
       postsCount: rows.length,
       views: sumNullable(rows.map((r) => (r.impressionsUnit === 'views' ? r.impressions : null))),
-      impressions: sumNullable(rows.map((r) => r.impressions)),
+      impressions: sumNullable(rows.map((r) => r.impressionsUnit === 'impressions' ? r.impressions : null)),
       reach: sumNullable(rows.map((r) => r.reach)),
       likes: sumNullable(rows.map((r) => r.likes)),
       comments: sumNullable(rows.map((r) => r.comments)),
@@ -296,25 +299,9 @@ function buildAutoHashtags(items: EvolutionPostRow[]): EvolutionAutoHashtagRow[]
     .slice(0, 100);
 }
 
-function buildExploreInsights(
-  items: EvolutionPostRow[],
-  timeZone: string
-): EvolutionExploreInsights {
-  const reachCount = items.filter((r) => typeof r.reach === 'number' && r.reach > 0).length;
-  const viewsCount = items.filter((r) => typeof r.impressions === 'number' && r.impressions > 0).length;
-  const scoreUnit: 'reach' | 'views' | 'interactions' =
-    reachCount >= Math.max(1, Math.floor(viewsCount / 2)) && reachCount > 0
-      ? 'reach'
-      : viewsCount > 0
-        ? 'views'
-        : 'interactions';
-
-  const scoreOf = (row: EvolutionPostRow): number | null => {
-    if (scoreUnit === 'reach') return typeof row.reach === 'number' ? row.reach : null;
-    if (scoreUnit === 'views') return typeof row.impressions === 'number' ? row.impressions : null;
-    return typeof row.interactions === 'number' ? row.interactions : null;
-  };
-
+export function postingSlots(items: EvolutionPostRow[], timeZone: string) {
+  const scoreUnit = chooseUnit(items);
+  const scoreOf = (row: EvolutionPostRow) => score(row, scoreUnit);
   const scoredItems = items
     .map((row) => ({ row, score: scoreOf(row) }))
     .filter((x): x is { row: EvolutionPostRow; score: number } => x.score !== null && x.score >= 0);
@@ -335,6 +322,7 @@ function buildExploreInsights(
   }
   const bestTimeHeatmap: EvolutionInsightHeatmapCell[] = [];
   let bestSlot: EvolutionExploreInsights['bestSlot'] = null;
+  let bestCell: { dayOfWeek: number; hourBlock: number; mean: number } | null = null;
   for (let dayOfWeek = 0; dayOfWeek < 7; dayOfWeek += 1) {
     for (let hourBlock = 0; hourBlock < 6; hourBlock += 1) {
       const stat = cellMap.get(`${dayOfWeek}|${hourBlock}`);
@@ -346,7 +334,10 @@ function buildExploreInsights(
         avgScore,
         scoreUnit
       });
-      if (avgScore !== null && stat && (!bestSlot || avgScore > bestSlot.avgScore)) {
+      if (!stat || avgScore === null) continue;
+      const mean = stat.sum / stat.count;
+      if (!bestCell || !bestSlot || mean > bestCell.mean || (mean === bestCell.mean && stat.count > bestSlot.count)) {
+        bestCell = { dayOfWeek, hourBlock, mean };
         bestSlot = {
           dayLabel: DAY_NAMES[dayOfWeek],
           hourRange: HOUR_RANGES[hourBlock],
@@ -356,6 +347,16 @@ function buildExploreInsights(
       }
     }
   }
+
+  return { bestSlot, bestCell, bestTimeHeatmap, scoreUnit, scoreOf, medianScore, scoredItems };
+}
+
+function buildExploreInsights(
+  items: EvolutionPostRow[],
+  timeZone: string
+): EvolutionExploreInsights {
+  const { bestSlot, bestTimeHeatmap, scoreUnit, scoreOf, medianScore, scoredItems } = postingSlots(items, timeZone);
+  const evidence = peerEvidence(items, scoreUnit);
 
   // 2. Format Winners with lift % vs channel median
   const byFormat = new Map<string, EvolutionPostRow[]>();
@@ -407,22 +408,20 @@ function buildExploreInsights(
     });
 
   // 4. Hashtag Lift
-  const tagStats = new Map<string, { display: string; scores: number[] }>();
+  const tagStats = new Map<string, { display: string; scores: number[]; members: EvolutionPostRow[] }>();
   for (const { row, score } of scoredItems) {
     for (const tag of extractRawHashtags(row.title || '')) {
       const key = tag.toLowerCase();
-      const cur = tagStats.get(key) ?? { display: tag, scores: [] };
+      const cur = tagStats.get(key) ?? { display: tag, scores: [], members: [] };
+      cur.members.push(row);
       cur.scores.push(score);
       tagStats.set(key, cur);
     }
   }
   const hashtagLift = Array.from(tagStats.values())
-    .map(({ display, scores }) => {
+    .map(({ display, scores, members }) => {
       const avgScore = Math.round(scores.reduce((s, v) => s + v, 0) / scores.length);
-      const liftPct =
-        medianScore !== null && medianScore > 0
-          ? Number((((avgScore - medianScore) / medianScore) * 100).toFixed(1))
-          : null;
+      const liftPct = evidence.lift(members);
       return { hashtag: display, postsCount: scores.length, avgScore, liftPct };
     })
     .sort((a, b) => b.avgScore - a.avgScore || b.postsCount - a.postsCount)
@@ -431,11 +430,13 @@ function buildExploreInsights(
   // 5. Outliers (>=1.5x median winners, <=0.5x median underperformers)
   const topOutliers: EvolutionInsightOutlier[] = [];
   const lowOutliers: EvolutionInsightOutlier[] = [];
-  if (medianScore !== null && medianScore > 0 && scoredItems.length >= 3) {
-    const metricLabel = scoreUnit === 'reach' ? 'Reach' : scoreUnit === 'views' ? 'Views' : 'Interactions';
+  if (scoredItems.length >= 4) {
+    const metricLabel = scoreUnit[0].toUpperCase() + scoreUnit.slice(1);
     for (const { row, score } of scoredItems) {
-      const mult = Number((score / medianScore).toFixed(2));
-      if (mult >= 1.5) {
+      const baseline = evidence.peers.get(row);
+      if (!baseline || baseline.median <= 0) continue;
+      const mult = Number((score / baseline.median).toFixed(2));
+      if (score >= 1.5 * baseline.median) {
         topOutliers.push({
           id: row.id,
           title: row.title,
@@ -446,11 +447,11 @@ function buildExploreInsights(
           permalink: row.permalink ?? null,
           metricLabel,
           value: Math.round(score),
-          medianBaseline: Math.round(medianScore),
+          medianBaseline: Math.round(baseline.median),
           multiplier: mult,
-          reason: `${mult}x above median ${metricLabel.toLowerCase()} (${Math.round(score).toLocaleString('en-US')} vs ${Math.round(medianScore).toLocaleString('en-US')})`
+          reason: `${mult}x peer median ${metricLabel.toLowerCase()} (${Math.round(score).toLocaleString('en-US')} vs ${Math.round(baseline.median).toLocaleString('en-US')})`
         });
-      } else if (mult <= 0.5) {
+      } else if (score <= 0.5 * baseline.median) {
         lowOutliers.push({
           id: row.id,
           title: row.title,
@@ -461,9 +462,9 @@ function buildExploreInsights(
           permalink: row.permalink ?? null,
           metricLabel,
           value: Math.round(score),
-          medianBaseline: Math.round(medianScore),
+          medianBaseline: Math.round(baseline.median),
           multiplier: mult,
-          reason: `${mult}x of median ${metricLabel.toLowerCase()} (${Math.round(score).toLocaleString('en-US')} vs ${Math.round(medianScore).toLocaleString('en-US')})`
+          reason: `${mult}x of peer median ${metricLabel.toLowerCase()} (${Math.round(score).toLocaleString('en-US')} vs ${Math.round(baseline.median).toLocaleString('en-US')})`
         });
       }
     }
@@ -479,7 +480,7 @@ function buildExploreInsights(
       `${topFormat.format} leads by +${topFormat.liftPct}% over channel median (avg ${topFormat.avgScore?.toLocaleString('en-US')} ${scoreUnit} across ${topFormat.count} items).`
     );
   }
-  if (bestSlot) {
+  if (bestSlot && bestSlot.count >= 3 && bestSlot.avgScore > 0) {
     takeaways.push(
       `Strongest publishing window: ${bestSlot.dayLabel} ${bestSlot.hourRange} (avg ${bestSlot.avgScore.toLocaleString('en-US')} ${scoreUnit} across ${bestSlot.count} posts).`
     );
@@ -494,7 +495,7 @@ function buildExploreInsights(
   }
   if (topOutliers[0]) {
     takeaways.push(
-      `Breakout piece "${topOutliers[0].title.slice(0, 48)}" reached ${topOutliers[0].multiplier}x channel median.`
+      `Breakout piece "${topOutliers[0].title.slice(0, 48)}" reached ${topOutliers[0].multiplier}x its matched peer median.`
     );
   }
 
@@ -517,7 +518,7 @@ function buildExploreInsights(
 
 function compareMetric(current: number | null, previous: number | null): EvolutionCompareMetric {
   if (current === null || previous === null) return { current, previous, deltaPct: null };
-  if (previous === 0) return { current, previous, deltaPct: current === 0 ? 0 : null };
+  if (previous === 0) return { current, previous, deltaPct: null };
   return {
     current,
     previous,
@@ -526,36 +527,37 @@ function compareMetric(current: number | null, previous: number | null): Evoluti
 }
 
 function compareSeriesLikeForLike(
-  currentTotal: number | null,
-  previousTotal: number | null,
-  curDates: string[],
-  prevDates: string[],
-  curByDate: Map<string, { measured?: boolean; impressions: number | null; reach: number | null; interactions?: number | null }>,
-  prevByDate: Map<string, { measured?: boolean; impressions: number | null; reach: number | null; interactions?: number | null }>,
+  current: CanonicalBrandMetrics,
+  previous: CanonicalBrandMetrics,
   field: 'impressions' | 'reach' | 'interactions'
 ): EvolutionCompareMetric {
-  const len = Math.min(curDates.length, prevDates.length);
-  let curSum = 0;
-  let prevSum = 0;
-  let compared = 0;
-  for (let i = 0; i < len; i += 1) {
-    const cPt = curByDate.get(curDates[i]);
-    const pPt = prevByDate.get(prevDates[i]);
-    if (!cPt || !pPt || cPt.measured === false || pPt.measured === false) continue;
-    const cv = cPt[field];
-    const pv = pPt[field];
-    if (typeof cv !== 'number' || !Number.isFinite(cv) || typeof pv !== 'number' || !Number.isFinite(pv)) continue;
-    curSum += cv;
-    prevSum += pv;
-    compared += 1;
+  function byAccount(metrics: CanonicalBrandMetrics) {
+    const rows: Record<string, Record<string, number>> = {};
+    for (const account of metrics.accounts) {
+      rows[account.network + '::' + account.accountId] = Object.fromEntries(
+        account.series.filter((pt) => fieldMeasured(pt, field)).map((pt) => [pt.date, pt[field]])
+      );
+    }
+    if (metrics.connectedNetworks.includes('web') && metrics.webCoverage) {
+      rows.web = Object.fromEntries(metrics.series.filter((pt) => fieldMeasured(pt, field)).map((pt) => [pt.date, pt[field]]));
+    }
+    return rows;
   }
-  if (compared === 0 || prevSum <= 0) {
-    return { current: currentTotal, previous: previousTotal, deltaPct: null };
-  }
+  const paired = compareAccountDays(
+    byAccount(current), byAccount(previous), current.dateFrom, previous.dateFrom,
+    Math.max(current.series.length, previous.series.length)
+  );
+  const observedCurrent = measuredTotal(current, field);
+  const observedPrevious = measuredTotal(previous, field);
   return {
-    current: currentTotal,
-    previous: previousTotal,
-    deltaPct: Number((((curSum - prevSum) / prevSum) * 100).toFixed(1))
+    current: paired.comparedAccountDays ? paired.currentValue : observedCurrent,
+    previous: paired.comparedAccountDays ? paired.previousValue : observedPrevious,
+    deltaPct: paired.changePct === null ? null : Number(paired.changePct.toFixed(1)),
+    observedCurrent,
+    observedPrevious,
+    comparedAccountDays: paired.comparedAccountDays,
+    expectedAccountDays: paired.expectedAccountDays,
+    ...(field === 'impressions' ? { unit: current.deliveryUnit } : {})
   };
 }
 
@@ -594,8 +596,9 @@ export async function buildEvolutionDeepDive(params: {
   const days = Math.max(1, dates.length);
   const conn = brand.connections[network];
   const postInventory =
-    params.postInventory ?? (await repo.listPostInventory(brand.blogId, { network, limit: 1000 }));
+    params.postInventory ?? (await readPostWindow(repo, brand, dateFrom, dateTo, network, compareRange));
 
+  const activeAccountId = params.accountId ?? connectedAccountKey(brand, network);
   const current = await computeCanonicalBrandMetrics({
     repo,
     workspace,
@@ -609,7 +612,6 @@ export async function buildEvolutionDeepDive(params: {
     skipPublicationCounts: true
   });
 
-  const activeAccountId = params.accountId ?? connectedAccountKey(brand, network);
   const allWindowRows = presentPostRows(
     selectPostsPublishedInWindow(workspace, brand, network, dateFrom, dateTo, postInventory, activeAccountId),
     brand.engagementRatioMode
@@ -632,6 +634,7 @@ export async function buildEvolutionDeepDive(params: {
 
   let archivedStoriesSince: string | null = null;
   if (supportsStories || storyRows.length > 0) {
+    archivedStoriesSince = await repo.earliestStoryDay(brand.blogId, network, timeZone, activeAccountId);
     const storyCandidates = [
       ...(postInventory ?? []),
       ...workspace.topPosts.filter((r) => r.blogId === brand.blogId && r.network === network)
@@ -785,7 +788,6 @@ export async function buildEvolutionDeepDive(params: {
 
   let compare: EvolutionCompareSummary | null = null;
   if (compareRange) {
-    const prevDates = enumerateDates(compareRange.dateFrom, compareRange.dateTo);
     const prev = await computeCanonicalBrandMetrics({
       repo,
       workspace,
@@ -794,7 +796,7 @@ export async function buildEvolutionDeepDive(params: {
       dateFrom: compareRange.dateFrom,
       dateTo: compareRange.dateTo,
       fillMissingDates: true,
-      accountId: activeAccountId,
+      accountId: params.accountId,
       postInventory,
       skipPublicationCounts: true
     });
@@ -807,10 +809,9 @@ export async function buildEvolutionDeepDive(params: {
       postInventory,
       activeAccountId
     );
-    const prevByDate = new Map(prev.series.map((pt) => [pt.date, pt]));
-    const prevPostCoverage = describePostInventoryCoverage(workspace, brand, [network], compareRange.dateFrom, postInventory)[0];
+    const prevPostCoverage = describePostInventoryCoverage(workspace, brand, [network], compareRange.dateFrom, postInventory, activeAccountId)[0];
     const contentCompare =
-      prevPostCoverage && prevPostCoverage.status === 'partial'
+      prevPostCoverage && prevPostCoverage.status !== 'complete'
         ? { current: allWindowRows.length, previous: prevRows.length, deltaPct: null }
         : compareMetric(allWindowRows.length, prevRows.length);
 
@@ -818,33 +819,9 @@ export async function buildEvolutionDeepDive(params: {
       dateFrom: compareRange.dateFrom,
       dateTo: compareRange.dateTo,
       metrics: {
-        impressions: compareSeriesLikeForLike(
-          current.impressions,
-          prev.impressions,
-          dates,
-          prevDates,
-          seriesByDate,
-          prevByDate,
-          'impressions'
-        ),
-        reach: compareSeriesLikeForLike(
-          current.reach,
-          prev.reach,
-          dates,
-          prevDates,
-          seriesByDate,
-          prevByDate,
-          'reach'
-        ),
-        interactions: compareSeriesLikeForLike(
-          current.interactions,
-          prev.interactions,
-          dates,
-          prevDates,
-          seriesByDate,
-          prevByDate,
-          'interactions'
-        ),
+        impressions: compareSeriesLikeForLike(current, prev, 'impressions'),
+        reach: compareSeriesLikeForLike(current, prev, 'reach'),
+        interactions: compareSeriesLikeForLike(current, prev, 'interactions'),
         followers: compareMetric(
           current.followersObserved ? current.latestFollowers : null,
           prev.followersObserved ? prev.latestFollowers : null
@@ -856,9 +833,22 @@ export async function buildEvolutionDeepDive(params: {
 
   return {
     connected: current.connected,
+    coverageNotice: [
+      current.providerPeriodReach
+        ? `Unique reach for this period is ${current.providerPeriodReach.value.toLocaleString('en-US')} accounts.`
+        : measuredTotal(current, 'reach') !== null
+          ? `Daily reach totals ${current.reach.toLocaleString('en-US')} across ${current.series.filter(day => fieldMeasured(day, 'reach')).length} of ${days} days. Accounts can repeat across days.`
+          : null,
+      network === 'instagram' && (!activeAccountId || activeAccountId === conn?.accountId)
+        ? instagramCoverageNotice(snap)
+        : null,
+      postInventoryNotice(brand, describePostInventoryCoverage(workspace, brand, [network], dateFrom, postInventory, activeAccountId))
+    ].filter(Boolean).join(' ') || null,
     network,
     networkLabel: conn?.label ?? network,
-    accountHandle: conn?.accountHandle ?? null,
+    accountHandle: activeAccountId && activeAccountId !== conn?.accountId
+      ? current.accounts.find((a) => a.accountId === activeAccountId)?.handle ?? null
+      : conn?.accountHandle ?? null,
     brandName: brand.name,
     interval: { dateFrom, dateTo, days },
     sections: sectionsForNetwork(network, contentGroups, hasAct, autoHashtags.length > 0),

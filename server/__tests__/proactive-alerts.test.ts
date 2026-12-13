@@ -101,8 +101,8 @@ describe('Paket C: Proactive Viral, Drop & Health Alerts + SSRF-Safe Webhook Del
     brand.connections.instagram.accountId = 'ig-1';
 
     // Prior 7 measured days: 1,000 reach/day; last 3 measured days: 200 reach/day (-80% drop).
-    for (let d = 24; d <= 30; d += 1) {
-      upsertDailyPoint(owner.workspace, h.blogId, 'instagram', `2026-11-${d}`, {
+    for (let d = 26; d <= 32; d += 1) {
+      upsertDailyPoint(owner.workspace, h.blogId, 'instagram', new Date(Date.UTC(2026, 10, d)).toISOString().slice(0, 10), {
         impressions: 1200,
         reach: 1000,
         followers: 5000,
@@ -110,7 +110,7 @@ describe('Paket C: Proactive Viral, Drop & Health Alerts + SSRF-Safe Webhook Del
         clicks: 0
       });
     }
-    for (let d = 4; d <= 6; d += 1) {
+    for (let d = 3; d <= 5; d += 1) {
       upsertDailyPoint(owner.workspace, h.blogId, 'instagram', `2026-12-0${d}`, {
         impressions: 250,
         reach: 200,
@@ -123,16 +123,16 @@ describe('Paket C: Proactive Viral, Drop & Health Alerts + SSRF-Safe Webhook Del
     // 3 baseline posts (~500 reach) + 1 recent breakout Reel (2,500 reach = 5x median) + 1 high-reach Story (ignored).
     const rows = [
       buildPostRow(
-        { id: 'ext-ig-b1', blogId: h.blogId, network: 'instagram', title: 'Base 1', publishedAt: '2026-11-20', publishedTime: '2026-11-20T06:00:00Z', accountId: 'ig-1', format: 'IMAGE' },
-        { source: 'meta_insights', reach: 450, impressions: 600, impressionsUnit: 'views', interactions: 20, contentKind: 'post', observedAt: TODAY }
+        { id: 'ext-ig-b1', blogId: h.blogId, network: 'instagram', title: 'Base 1', publishedAt: '2026-11-20', publishedTime: '2026-11-20T06:00:00Z', accountId: 'ig-1', format: 'REEL' },
+        { source: 'meta_insights', reach: 450, impressions: 600, impressionsUnit: 'views', interactions: 20, contentKind: 'reel', observedAt: '2026-11-21T08:00:00Z' }
       ),
       buildPostRow(
-        { id: 'ext-ig-b2', blogId: h.blogId, network: 'instagram', title: 'Base 2', publishedAt: '2026-11-24', publishedTime: '2026-11-24T06:00:00Z', accountId: 'ig-1', format: 'IMAGE' },
-        { source: 'meta_insights', reach: 500, impressions: 650, impressionsUnit: 'views', interactions: 25, contentKind: 'post', observedAt: TODAY }
+        { id: 'ext-ig-b2', blogId: h.blogId, network: 'instagram', title: 'Base 2', publishedAt: '2026-11-24', publishedTime: '2026-11-24T06:00:00Z', accountId: 'ig-1', format: 'REEL' },
+        { source: 'meta_insights', reach: 500, impressions: 650, impressionsUnit: 'views', interactions: 25, contentKind: 'reel', observedAt: '2026-11-25T08:00:00Z' }
       ),
       buildPostRow(
-        { id: 'ext-ig-b3', blogId: h.blogId, network: 'instagram', title: 'Base 3', publishedAt: '2026-11-28', publishedTime: '2026-11-28T06:00:00Z', accountId: 'ig-1', format: 'IMAGE' },
-        { source: 'meta_insights', reach: 550, impressions: 700, impressionsUnit: 'views', interactions: 28, contentKind: 'post', observedAt: TODAY }
+        { id: 'ext-ig-b3', blogId: h.blogId, network: 'instagram', title: 'Base 3', publishedAt: '2026-11-28', publishedTime: '2026-11-28T06:00:00Z', accountId: 'ig-1', format: 'REEL' },
+        { source: 'meta_insights', reach: 550, impressions: 700, impressionsUnit: 'views', interactions: 28, contentKind: 'reel', observedAt: '2026-11-29T08:00:00Z' }
       ),
       buildPostRow(
         { id: 'ext-ig-viral', blogId: h.blogId, network: 'instagram', title: 'Rahasia packing aman kirim luar kota', publishedAt: '2026-12-05', publishedTime: '2026-12-05T10:00:00Z', accountId: 'ig-1', format: 'REEL' },

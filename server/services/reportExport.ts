@@ -1,4 +1,5 @@
-import type { Brand, DailyMetricPoint, ReportArchiveDailyRow, ReportArchiveItem } from '../types.js';
+import { DELIVERY_UNITS, fieldMeasured } from './metricCoverage.js';
+import type { Brand, DeliveryUnit, DailyMetricPoint, ReportArchiveDailyRow, ReportArchiveItem } from '../types.js';
 import { SECTION_BRAND_KPIS, SECTION_CAMPAIGN_SPEND, SECTION_DAILY, isPaidLayout } from './reportSections.js';
 
 // Windows-1252 (PDF WinAnsiEncoding) mapping for Unicode code points outside 0x0020-0x007E / 0x00A0-0x00FF
@@ -124,10 +125,10 @@ export const REPORT_DAILY_ROW_LIMIT = 12;
 export function snapshotReportDailyRows(series: DailyMetricPoint[]): ReportArchiveDailyRow[] {
   return series.slice(-REPORT_DAILY_ROW_LIMIT).map((pt) => ({
     date: pt.date,
-    impressions: pt.impressions,
-    reach: pt.reach,
+    impressions: fieldMeasured(pt, 'impressions') ? pt.impressions : null,
+    reach: fieldMeasured(pt, 'reach') ? pt.reach : null,
     followers: pt.followersObserved === false ? null : pt.followers,
-    clicks: pt.clicks
+    clicks: fieldMeasured(pt, 'clicks') ? pt.clicks : null
   }));
 }
 
@@ -136,6 +137,11 @@ export function buildReportPdfBytes(params: {
   brand?: Brand;
 }): Uint8Array {
   const { report, brand } = params;
+  const unit = report.summaryMetrics.deliveryUnit ?? 'impressions';
+  const label = unit === 'views' ? 'Views' : unit === 'pageviews' ? 'Pageviews' : 'Impressions';
+  const additional = Object.entries(report.summaryMetrics.deliveryTotals ?? {})
+    .filter(([key, total]) => key !== unit && total !== null)
+    .map(([key, total]) => `${key}: ${total!.toLocaleString('en-US')}`);
   const headerBrand =
     brand?.whiteLabel.enabled && brand.whiteLabel.logoText
       ? brand.whiteLabel.logoText
@@ -255,14 +261,15 @@ export function buildReportPdfBytes(params: {
       const rows =
         section.name === SECTION_BRAND_KPIS
           ? [
-              { label: 'Total Impressions (all channels)', value: report.summaryMetrics.impressions.toLocaleString('en-US') },
-              { label: 'Daily Reach (summed, all channels)', value: report.summaryMetrics.reach.toLocaleString('en-US') },
+              { label: `Total ${label}`, value: report.summaryMetrics.impressions?.toLocaleString('en-US') ?? 'n/a' },
+              { label: 'Daily Reach (summed, all channels)', value: report.summaryMetrics.reach?.toLocaleString('en-US') ?? 'n/a' },
+              ...additional.map((item) => ({ label: 'Other delivery', value: item })),
               { label: 'Published Posts', value: report.summaryMetrics.postsPublished.toLocaleString('en-US') }
             ]
           : section.name === SECTION_DAILY
             ? (report.dailyRows ?? []).slice(-REPORT_DAILY_ROW_LIMIT).map((pt) => ({
                 label: pt.date,
-                value: `${pt.impressions} impressions, ${pt.reach} reach, ${pt.clicks} clicks (all channels)`
+                value: `${pt.impressions ?? 'n/a'} ${unit}, ${pt.reach ?? 'n/a'} reach, ${pt.clicks ?? 'n/a'} clicks`
               }))
             : section.rows;
       for (const row of rows) {
@@ -291,8 +298,8 @@ export function buildReportPdfBytes(params: {
     lines.push(drawTextLine({ font: 'F2', size: 12, x: 64, y: 598, text: 'Executive Performance Summary' }));
 
     const kpis: Array<[string, string]> = [
-      ['Total Impressions', report.summaryMetrics.impressions.toLocaleString('en-US')],
-      ['Daily Reach (summed)', report.summaryMetrics.reach.toLocaleString('en-US')],
+      [`Total ${label}`, report.summaryMetrics.impressions?.toLocaleString('en-US') ?? 'n/a'],
+      ['Daily Reach (summed)', report.summaryMetrics.reach?.toLocaleString('en-US') ?? 'n/a'],
       [
         'Audience Net Change',
         report.summaryMetrics.followersDelta === null
@@ -312,6 +319,10 @@ export function buildReportPdfBytes(params: {
       lines.push('0.094 0.086 0.082 rg');
       lines.push(drawTextLine({ font: 'F2', size: 13, x, y: y - 4, text: val }));
     });
+
+    if (additional.length) {
+      lines.push(drawTextLine({ font: 'F1', size: 8, x: 270, y: 598, text: additional.join('   |   ') }));
+    }
 
     // What "Published Posts" counts: one planner post can have several channel deliveries, and posts
     // published directly on a connected channel are known from the imported post list only.
@@ -381,13 +392,13 @@ export function buildReportPdfBytes(params: {
     } else {
       lines.push('0.353 0.333 0.314 rg');
       lines.push(
-        'BT /F2 9 Tf 48 468 Td (Date) Tj 120 0 Td (Impressions) Tj 110 0 Td (Reach) Tj 100 0 Td (Followers) Tj 100 0 Td (Clicks) Tj ET'
+        `BT /F2 9 Tf 48 468 Td (Date) Tj 120 0 Td (${label}) Tj 110 0 Td (Reach) Tj 100 0 Td (Followers) Tj 100 0 Td (Clicks) Tj ET`
       );
       let y = 450;
       for (const pt of series) {
         lines.push('0.094 0.086 0.082 rg');
         lines.push(
-          `BT /F1 9 Tf 48 ${y} Td ${encodeWinAnsiLiteral(sanitizeControlChars(pt.date))} Tj 120 0 Td ${encodeWinAnsiLiteral(String(pt.impressions))} Tj 110 0 Td ${encodeWinAnsiLiteral(String(pt.reach))} Tj 100 0 Td ${encodeWinAnsiLiteral(pt.followers === null ? 'n/a' : String(pt.followers))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.clicks))} Tj ET`
+          `BT /F1 9 Tf 48 ${y} Td ${encodeWinAnsiLiteral(sanitizeControlChars(pt.date))} Tj 120 0 Td ${encodeWinAnsiLiteral(String(pt.impressions ?? 'n/a'))} Tj 110 0 Td ${encodeWinAnsiLiteral(String(pt.reach ?? 'n/a'))} Tj 100 0 Td ${encodeWinAnsiLiteral(pt.followers === null ? 'n/a' : String(pt.followers))} Tj 100 0 Td ${encodeWinAnsiLiteral(String(pt.clicks ?? 'n/a'))} Tj ET`
         );
         y -= 18;
       }
@@ -519,9 +530,12 @@ export function buildMetricsCsv(params: {
   accounts?: Array<{ accountId: string; handle: string | null; ambiguous: boolean; series: DailyMetricPoint[] }>;
   /** Timezone the `date` column follows (brand timezone, or the provider's for provider-day channels). */
   dayTimeZone?: string;
+  deliveryUnit?: DeliveryUnit;
 }): string {
+  const unit = params.deliveryUnit ?? 'impressions';
+  const extra = DELIVERY_UNITS.filter((key) => key !== unit && params.series.some((pt) => pt.deliveries?.[key] != null));
   const rows = [
-    ['date', 'brand', 'channel', 'impressions', 'reach', 'followers', 'interactions', 'clicks', 'account', 'followers_as_of', 'web_visitors', 'date_timezone', 'web_source'].join(',')
+    ['date', 'brand', 'channel', unit, 'reach', 'followers', 'interactions', 'clicks', 'account', 'followers_as_of', 'web_visitors', 'date_timezone', 'web_source', ...extra].join(',')
   ];
   const blocks: Array<{ account: string; series: DailyMetricPoint[] }> = params.accounts
     ? params.accounts.map((a) => ({
@@ -534,33 +548,33 @@ export function buildMetricsCsv(params: {
     for (const pt of block.series) lines.push({ date: pt.date, account: block.account, pt });
   }
   if (params.accounts) {
-    // Per-account blocks only hold measured days: the days of the interval nobody measured are
-    // still exported (empty cells), so the file covers the same dates as the chart.
+    // An account row can already represent a day with no usable fields.
+    const represented = new Set(lines.map(({ date }) => date));
     for (const pt of params.series) {
-      if (pt.measured === false) lines.push({ date: pt.date, account: '', pt });
+      if (pt.measured === false && !represented.has(pt.date)) lines.push({ date: pt.date, account: '', pt });
     }
   }
   lines.sort((a, b) => a.date.localeCompare(b.date) || a.account.localeCompare(b.account));
   for (const { account, pt } of lines) {
     // A day without any stored observation is exported with empty metric cells, never zeros.
-    const unmeasured = pt.measured === false;
     rows.push(
       [
         escapeCsvCell(pt.date),
         escapeCsvCell(params.brandName),
         escapeCsvCell(params.network),
-        unmeasured ? '' : pt.impressions,
-        unmeasured ? '' : pt.reach,
+        fieldMeasured(pt, 'impressions') ? pt.impressions : '',
+        fieldMeasured(pt, 'reach') ? pt.reach : '',
         // An unknown audience is an empty cell, never a zero.
         pt.followersObserved === false ? '' : pt.followers,
-        unmeasured ? '' : pt.interactions,
-        unmeasured ? '' : pt.clicks,
+        fieldMeasured(pt, 'interactions') ? pt.interactions : '',
+        fieldMeasured(pt, 'clicks') ? pt.clicks : '',
         escapeCsvCell(account),
         escapeCsvCell(pt.followersAsOf ?? ''),
         typeof pt.visitors === 'number' ? pt.visitors : '',
         escapeCsvCell(params.dayTimeZone ?? ''),
         // raw | finalized | partial | legacy_snapshot; visitors are blank where identities are not retained.
-        escapeCsvCell(pt.webSource ?? '')
+        escapeCsvCell(pt.webSource ?? ''),
+        ...extra.map((key) => pt.deliveries?.[key] ?? '')
       ].join(',')
     );
   }

@@ -275,6 +275,16 @@ describe('Hardening & Universal AI Agent Connector (MCP + OpenAPI + 6-Gate Appro
     expect(lb.json().result.isError).toBe(false);
     expect(lb.json().result.structuredContent.count).toBe(1);
 
+    const analyticsUser = (await repo.getUserById(owner.userId))!;
+    const analyticsBrand = analyticsUser.workspace.brands.find((b) => b.blogId === owner.primaryBlogId)!;
+    analyticsBrand.connections.youtube.connected = true;
+    analyticsUser.workspace.metricsSeries[String(owner.primaryBlogId)] = {
+      youtube: [{
+        date: new Date(Date.now() - 86400000).toISOString().slice(0, 10),
+        impressions: 250, reach: 0, interactions: 0, followers: 0, clicks: 0, measuredFields: ['impressions']
+      }]
+    };
+    await repo.saveUser(analyticsUser);
     const bs = await mcpCall({
       jsonrpc: '2.0',
       id: 61,
@@ -282,6 +292,9 @@ describe('Hardening & Universal AI Agent Connector (MCP + OpenAPI + 6-Gate Appro
       params: { name: 'get_brand_summary', arguments: { blogId: owner.primaryBlogId, days: 30 } }
     });
     expect(bs.json().result.isError).toBe(false);
+    expect(bs.json().result.structuredContent).toMatchObject({
+      views: 250, impressions: null, pageviews: null, reach: null, interactions: null, clicks: null
+    });
     expect(typeof bs.json().result.structuredContent.latestFollowers).toBe('number');
 
     const cc = await mcpCall({

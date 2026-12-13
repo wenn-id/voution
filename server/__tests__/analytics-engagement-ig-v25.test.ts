@@ -36,18 +36,18 @@ describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', ()
     const app = await buildApp(repo);
     const owner = await registerOwner(app, 'analytics-clean@beeloft.id');
 
-    // Connect TikTok + Instagram with realistic snapshots (IG reach temporarily 0, TikTok reach 353)
+    // Use two connectors with native reach to test cross-channel denominator isolation.
     const today = new Date().toISOString().slice(0, 10);
     const userRow = (await repo.getUserById(owner.userId))!;
     const brand = userRow.workspace.brands[0];
-    brand.connections.tiktok.connected = true;
-    brand.connections.tiktok.verified = true;
+    brand.connections.facebook.connected = true;
+    brand.connections.facebook.verified = true;
     brand.connections.instagram.connected = true;
     brand.connections.instagram.verified = true;
     brand.connections.web.connected = true;
     brand.connections.web.verified = true;
     userRow.workspace.metricsSeries[String(owner.blogId)] = {
-      tiktok: [{ date: today, impressions: 353, reach: 353, followers: 55, interactions: 0, clicks: 0 }],
+      facebook: [{ date: today, impressions: 353, reach: 353, followers: 55, interactions: 0, clicks: 0 }],
       instagram: [{ date: today, impressions: 0, reach: 0, followers: 54943, interactions: 74, clicks: 0 }]
     };
     await repo.saveUser(userRow);
@@ -256,8 +256,8 @@ describe('Analytics Engagement Rate Stability & Meta v25 Instagram Insights', ()
       value: 1000,
       unit: 'views',
       kind: 'range_total',
-      intervalEnd: '2026-12-03T10:00:00.000Z',
-      intervalStart: '2026-11-05T10:00:00.000Z'
+      intervalEnd: '2026-12-03T08:00:00.000Z',
+      intervalStart: '2026-11-05T08:00:00.000Z'
     });
     expect(igSnap?.totals['day:2026-12-01']).toMatchObject({
       value: 900,

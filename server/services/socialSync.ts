@@ -6,7 +6,7 @@ import {
   normalizeObservedPostRows,
   storedPostsAwaitingInsights
 } from './postInventory.js';
-import { META_REPORTING_TIME_ZONE, localDateOf, providerDayClosedBy, shiftIsoDate } from './reportingDay.js';
+import { META_REPORTING_TIME_ZONE, localDateOf, providerDayClosedBy, resolveLocalDayBounds, shiftIsoDate } from './reportingDay.js';
 import { beginMetricAccount, connectedAccountKey } from './metricAccounts.js';
 import { fetchWithTimeout, sanitizePublicHttpsUrl } from '../security/authGuard.js';
 import { randomToken } from '../security/crypto.js';
@@ -63,6 +63,35 @@ function trimDayMap<T>(record: Record<string, T>, maxDays = 90): void {
   const keys = Object.keys(record).sort();
   if (keys.length <= maxDays) return;
   for (const stale of keys.slice(0, keys.length - maxDays)) delete record[stale];
+}
+
+/** A rolling total needs a dated provider boundary. The fetch time cannot establish one. */
+function metaPeriodReach(
+  period: { value?: unknown; end_time?: string } | undefined,
+  metric: string,
+  accountId: string | undefined,
+  observedAt: string
+) {
+  const value = returnedNumber(period?.value);
+  if (!accountId || value === undefined || !period?.end_time) return null;
+  const until = providerDayClosedBy(period.end_time);
+  if (!until) return null;
+  const since = shiftIsoDate(until, -27);
+  const bounds = resolveLocalDayBounds(since, until, META_REPORTING_TIME_ZONE);
+  if (Date.parse(period.end_time) !== Date.parse(bounds.untilExclusiveIso)) return null;
+  return {
+    metric: `insights.${metric} (period=days_28)`,
+    value,
+    unit: 'unique accounts',
+    kind: 'range_total' as const,
+    since,
+    until,
+    accountId,
+    calendar: META_REPORTING_TIME_ZONE,
+    intervalStart: bounds.sinceIso,
+    intervalEnd: bounds.untilExclusiveIso,
+    observedAt
+  };
 }
 
 function toDemographicBuckets(entries: Array<[string, number]>, limit = 12): AudienceDemographicBucket[] {
@@ -169,7 +198,13 @@ export async function syncSingleChannel(params: {
 
       // Real 28-day daily insights (Meta Graph API v22+ / v25.0: reach time_series + views total_value)
       const untilSec = Math.floor(Date.now() / 1000);
-      const sinceSec = untilSec - 28 * 86400;
+      const pacificToday = localDateOf(Date.now(), META_REPORTING_TIME_ZONE);
+      const boundary = (daysAgo: number) => {
+        const date = shiftIsoDate(pacificToday, -daysAgo);
+        return Date.parse(resolveLocalDayBounds(date, date, META_REPORTING_TIME_ZONE).sinceIso) / 1000;
+      };
+      const sinceSec = boundary(28);
+      const endSec = boundary(0);
       // Reach is a dated time series (one provider bucket per day). Views are only available as a
       // total_value for a requested interval, so the 28-day total is kept as an explicitly named
       // range snapshot and daily views are fetched as a separate total_value for each exact provider
@@ -182,21 +217,21 @@ export async function syncSingleChannel(params: {
         workspace,
         brand.blogId,
         'instagram',
-        Object.entries(igSnap.totals).some(([key, total]) => key.startsWith('day:') && total.metric.includes('total_interactions'))
+        Object.entries(igSnap.totals).some(([key, total]) => (key.startsWith('day:') || key.startsWith('interactions:')) && total.metric.includes('total_interactions'))
           ? ['reach', 'impressions', 'interactions']
           : ['reach', 'impressions'],
         META_REPORTING_TIME_ZONE,
         nowIso,
         { renameDayTotals: true }
       );
-      const reachBuckets = new Map<string, { reach: number; endSec: number }>();
+      const reachBuckets = new Map<string, { reach: number }>();
 
       const [reachRes, viewsRes, periodReachRes] = await Promise.all([
         fetchWithTimeout(
-          `${graphBase}/${targetNode}/insights?metric=reach&period=day&metric_type=time_series&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+          `${graphBase}/${targetNode}/insights?metric=reach&period=day&metric_type=time_series&since=${sinceSec}&until=${endSec}&access_token=${encodeURIComponent(rawToken)}`
         ).catch(() => null),
         fetchWithTimeout(
-          `${graphBase}/${targetNode}/insights?metric=views&period=day&metric_type=total_value&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+          `${graphBase}/${targetNode}/insights?metric=views&period=day&metric_type=total_value&since=${sinceSec}&until=${endSec}&access_token=${encodeURIComponent(rawToken)}`
         ).catch(() => null),
         fetchWithTimeout(
           `${graphBase}/${targetNode}/insights?metric=reach&period=days_28&metric_type=total_value&access_token=${encodeURIComponent(rawToken)}`
@@ -219,7 +254,7 @@ export async function syncSingleChannel(params: {
             if (reach === undefined) continue;
             const providerDay = providerDayClosedBy(v.end_time);
             if (!providerDay) continue;
-            reachBuckets.set(providerDay, { reach, endSec: Math.floor(endMs / 1000) });
+            if (providerDay < pacificToday) reachBuckets.set(providerDay, { reach });
           }
         }
       } else {
@@ -238,7 +273,7 @@ export async function syncSingleChannel(params: {
             unit: 'views',
             kind: 'range_total',
             intervalStart: new Date(sinceSec * 1000).toISOString(),
-            intervalEnd: new Date(untilSec * 1000).toISOString(),
+            intervalEnd: new Date(endSec * 1000).toISOString(),
             observedAt: nowIso
           });
         }
@@ -250,25 +285,14 @@ export async function syncSingleChannel(params: {
         const prj = (await periodReachRes.json().catch(() => ({}))) as {
           data?: Array<{
             name: string;
-            total_value?: { value?: number };
+            total_value?: { value?: number; end_time?: string };
             values?: Array<{ value?: number; end_time?: string }>;
           }>;
         };
         const prMetric = (prj.data ?? []).find((m) => m.name === 'reach');
-        const prVal =
-          returnedNumber(prMetric?.total_value?.value) ??
-          returnedNumber(prMetric?.values?.[prMetric.values.length - 1]?.value);
-        if (prVal !== undefined) {
-          recordMetricTotal(igSnap, 'period_reach_28d', {
-            metric: 'insights.reach (period=days_28)',
-            value: prVal,
-            unit: 'unique accounts',
-            kind: 'range_total',
-            intervalStart: new Date(sinceSec * 1000).toISOString(),
-            intervalEnd: new Date(untilSec * 1000).toISOString(),
-            observedAt: nowIso
-          });
-        }
+        const period = prMetric?.values?.at(-1) ?? prMetric?.total_value;
+        const total = metaPeriodReach(period, 'reach', currentAccountId, nowIso);
+        if (total) recordMetricTotal(igSnap, 'period_reach_28d', total);
       }
 
       // The profile count is an observation of today only; it is never copied onto the reach days.
@@ -287,8 +311,8 @@ export async function syncSingleChannel(params: {
         (!Number.isFinite(reachBackfillAgeMs) || reachBackfillAgeMs > 7 * 86400 * 1000)
       ) {
         const olderWindows: Array<[number, number]> = [
-          [sinceSec - 28 * 86400, sinceSec],
-          [sinceSec - 56 * 86400, sinceSec - 28 * 86400]
+          [boundary(56), sinceSec],
+          [boundary(84), boundary(56)]
         ];
         const olderReachResponses = await Promise.all(
           olderWindows.map(([wSince, wUntil]) =>
@@ -308,7 +332,7 @@ export async function syncSingleChannel(params: {
             for (const v of metric.values) {
               const reach = returnedNumber(v.value);
               const providerDay = v.end_time ? providerDayClosedBy(v.end_time) : null;
-              if (!providerDay || reach === undefined || reachBuckets.has(providerDay)) continue;
+              if (!providerDay || providerDay >= pacificToday || reach === undefined || reachBuckets.has(providerDay)) continue;
               upsertDailyPoint(workspace, brand.blogId, 'instagram', providerDay, { reach });
               backfilledDays += 1;
             }
@@ -319,22 +343,34 @@ export async function syncSingleChannel(params: {
           value: backfilledDays,
           unit: 'days',
           kind: 'range_total',
-          intervalStart: new Date((sinceSec - 56 * 86400) * 1000).toISOString(),
+          intervalStart: new Date((boundary(84)) * 1000).toISOString(),
           intervalEnd: new Date(sinceSec * 1000).toISOString(),
           observedAt: nowIso
         });
       }
 
-      // Exact per-day totals, newest first, a bounded batch per invocation; older days are backfilled
-      // by later syncs. Each fetched day is stored with its interval so it is requested only once.
+      // Refresh the two most recent completed days for corrections. Rotate partial
+      // attempts behind untouched days so one missing field cannot starve the backfill.
       const IG_DAY_TOTAL_BUDGET = 6;
-      const pendingDays = Array.from(reachBuckets.entries())
-        .filter(([d]) => !igSnap.totals[`day:${d}`])
-        .sort(([a], [b]) => b.localeCompare(a))
-        .slice(0, IG_DAY_TOTAL_BUDGET);
+      const ledger = igSnap.totals;
+      const dailyAccountId = currentAccountId ?? (cred.accountId?.trim() || undefined);
+      const accountTotal = (key: string) =>
+        dailyAccountId && ledger[key]?.accountId === dailyAccountId ? ledger[key] : undefined;
+      const views = (d: string) => accountTotal(`day:${d}`);
+      const interactions = (d: string) => accountTotal(`interactions:${d}`) ??
+        (views(d)?.metric.includes('total_interactions') ? views(d) : undefined);
+      const recent = [shiftIsoDate(pacificToday, -1), shiftIsoDate(pacificToday, -2)];
+      const candidates = [...new Set([...recent, ...reachBuckets.keys(),
+        ...(igSnap.instagramDaily?.pendingViews ?? []), ...(igSnap.instagramDaily?.pendingInteractions ?? [])])]
+        .filter(d => d >= shiftIsoDate(pacificToday, -28) && d < pacificToday).sort().reverse();
+      const missing = (d: string) => !views(d) || !interactions(d);
+      const backlog = candidates.filter(d => !recent.includes(d) && missing(d))
+        .sort((a,b) => (igSnap.instagramDaily?.attempts?.[a] ?? '').localeCompare(igSnap.instagramDaily?.attempts?.[b] ?? ''));
+      const pendingDays = [...recent, ...backlog].slice(0, IG_DAY_TOTAL_BUDGET);
       let dayMetricList = 'views,total_interactions';
-      const fetchDayTotal = async ([d, bucket]: [string, { reach: number; endSec: number }]) => {
-        const range = `since=${bucket.endSec - 86400}&until=${bucket.endSec}`;
+      const fetchDayTotal = async (d: string) => {
+        const bounds = resolveLocalDayBounds(d, d, META_REPORTING_TIME_ZONE);
+        const range = `since=${Date.parse(bounds.sinceIso) / 1000}&until=${Date.parse(bounds.untilExclusiveIso) / 1000}`;
         const call = (metrics: string) =>
           fetchWithTimeout(
             `${graphBase}/${targetNode}/insights?metric=${metrics}&period=day&metric_type=total_value&${range}&access_token=${encodeURIComponent(rawToken)}`
@@ -352,40 +388,48 @@ export async function syncSingleChannel(params: {
         };
         const pick = (name: string) => {
           const value = (dj.data ?? []).find((m) => m.name === name)?.total_value?.value;
-          return typeof value === 'number' && Number.isFinite(value) ? value : null;
+          return returnedNumber(value) ?? null;
         };
-        return { d, bucket, views: pick('views'), interactions: pick('total_interactions') };
+        return { d, bounds, views: pick('views'), interactions: pick('total_interactions') };
       };
       // The first day settles which metric list the account accepts; the rest run in parallel.
       const dayResults = pendingDays.length > 0 ? [await fetchDayTotal(pendingDays[0])] : [];
       dayResults.push(...(await Promise.all(pendingDays.slice(1).map(fetchDayTotal))));
       let daysMeasured = 0;
       if (dayResults.some((row) => !row || row.views === null)) unavailable.push('daily views');
+      if (dayResults.some(row => !row || row.interactions === null)) unavailable.push('daily interactions');
       for (const row of dayResults) {
-        if (!row || row.views === null) continue;
-        const patch: { impressions: number; interactions?: number } = { impressions: row.views };
-        if (row.interactions !== null) patch.interactions = row.interactions;
-        upsertDailyPoint(workspace, brand.blogId, 'instagram', row.d, patch);
-        recordMetricTotal(igSnap, `day:${row.d}`, {
-          metric: row.interactions !== null ? 'insights.views,total_interactions (total_value)' : 'insights.views (total_value)',
-          value: row.views,
-          unit: 'views',
-          kind: 'range_total',
-          intervalStart: new Date((row.bucket.endSec - 86400) * 1000).toISOString(),
-          intervalEnd: new Date(row.bucket.endSec * 1000).toISOString(),
-          observedAt: nowIso
+        if (!row || (row.views === null && row.interactions === null)) continue;
+        upsertDailyPoint(workspace, brand.blogId, 'instagram', row.d, {
+          impressions: row.views ?? undefined, interactions: row.interactions ?? undefined
+        });
+        const interval = {
+          kind: 'range_total' as const, intervalStart: row.bounds.sinceIso, intervalEnd: row.bounds.untilExclusiveIso,
+          accountId: dailyAccountId, observedAt: nowIso
+        };
+        if (row.interactions !== null) recordMetricTotal(igSnap, `interactions:${row.d}`, {
+          ...interval, metric: 'insights.total_interactions', value: row.interactions, unit: 'interactions'
+        });
+        if (row.views !== null) recordMetricTotal(igSnap, `day:${row.d}`, {
+          ...interval, metric: interactions(row.d) ? 'insights.views,total_interactions (total_value)' : 'insights.views (total_value)',
+          value: row.views, unit: 'views'
         });
         daysMeasured += 1;
       }
-      // Keep the per-day ledger bounded to the reporting horizon.
-      const dayKeys = Object.keys(igSnap.totals).filter((k) => k.startsWith('day:')).sort();
-      for (const stale of dayKeys.slice(0, Math.max(0, dayKeys.length - 90))) delete igSnap.totals[stale];
-      const daysPending = Array.from(reachBuckets.keys()).filter((d) => !igSnap.totals[`day:${d}`]).length;
+      for (const prefix of ['day:', 'interactions:']) {
+        const keys = Object.keys(ledger).filter(k => k.startsWith(prefix)).sort();
+        for (const stale of keys.slice(0, -90)) delete ledger[stale];
+      }
+      const daysPending = candidates.filter(missing).length;
+      const attempts = Object.fromEntries(candidates.filter(missing).map(d =>
+        [d, pendingDays.includes(d) ? nowIso : igSnap.instagramDaily?.attempts?.[d] ?? '']));
+      igSnap.instagramDaily = { pendingViews: candidates.filter(d => !views(d)),
+        pendingInteractions: candidates.filter(d => !interactions(d)), pendingDays: daysPending, attempts };
       recordCoverage(
         igSnap,
         'dated_provider_report',
         null,
-        { objectsObserved: reachBuckets.size, objectsCovered: reachBuckets.size - daysPending },
+        { objectsObserved: candidates.length, objectsCovered: candidates.length - daysPending },
         nowIso
       );
 
@@ -716,18 +760,16 @@ export async function syncSingleChannel(params: {
         // `follower_count` (period=day) returns true daily acquired followers for the past 28-30 days;
         // `follows_and_unfollows` (total_value) is scoped to today's calendar day so a multi-day sum is never
         // misattributed onto today.
-        const todayStartSec = Math.floor(Date.parse(`${today}T00:00:00.000Z`) / 1000);
-        const daySinceSec = Number.isFinite(todayStartSec) && untilSec - todayStartSec >= 60 ? todayStartSec : untilSec - 3600;
         const [dailyFollowerCountRes, followBalRes, profActRes, demoAgeGenderRes, demoCountryRes, demoCityRes] =
           await Promise.all([
             fetchWithTimeout(
-              `${graphBase}/${targetNode}/insights?metric=follower_count&period=day&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+              `${graphBase}/${targetNode}/insights?metric=follower_count&period=day&since=${sinceSec}&until=${endSec}&access_token=${encodeURIComponent(rawToken)}`
+            ).catch(() => null),
+            untilSec <= endSec ? null : fetchWithTimeout(
+              `${graphBase}/${targetNode}/insights?metric=follows_and_unfollows&period=day&metric_type=total_value&breakdown=follow_type&since=${endSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
             ).catch(() => null),
             fetchWithTimeout(
-              `${graphBase}/${targetNode}/insights?metric=follows_and_unfollows&period=day&metric_type=total_value&breakdown=follow_type&since=${daySinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
-            ).catch(() => null),
-            fetchWithTimeout(
-              `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${sinceSec}&until=${untilSec}&access_token=${encodeURIComponent(rawToken)}`
+              `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${sinceSec}&until=${endSec}&access_token=${encodeURIComponent(rawToken)}`
             ).catch(() => null),
             fetchWithTimeout(
               `${graphBase}/${targetNode}/insights?metric=follower_demographics&period=lifetime&metric_type=total_value&timeframe=last_30_days&breakdown=age,gender&access_token=${encodeURIComponent(rawToken)}`
@@ -779,7 +821,7 @@ export async function syncSingleChannel(params: {
           }
           if (acquired !== null || lost !== null) {
             audience.dailyFollowerBalance ??= {};
-            audience.dailyFollowerBalance[today] = { acquired, lost };
+            audience.dailyFollowerBalance[pacificToday] = { acquired, lost };
             trimDayMap(audience.dailyFollowerBalance, 90);
           }
         }
@@ -820,10 +862,10 @@ export async function syncSingleChannel(params: {
           ) {
             const olderProfResponses = await Promise.all([
               fetchWithTimeout(
-                `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${sinceSec - 28 * 86400}&until=${sinceSec}&access_token=${encodeURIComponent(rawToken)}`
+                `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${boundary(56)}&until=${sinceSec}&access_token=${encodeURIComponent(rawToken)}`
               ).catch(() => null),
               fetchWithTimeout(
-                `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${sinceSec - 56 * 86400}&until=${sinceSec - 28 * 86400}&access_token=${encodeURIComponent(rawToken)}`
+                `${graphBase}/${targetNode}/insights?metric=profile_views,website_clicks&period=day&since=${boundary(84)}&until=${boundary(56)}&access_token=${encodeURIComponent(rawToken)}`
               ).catch(() => null)
             ]);
             let backfilledProf = 0;
@@ -833,7 +875,7 @@ export async function syncSingleChannel(params: {
               value: backfilledProf,
               unit: 'points',
               kind: 'range_total',
-              intervalStart: new Date((sinceSec - 56 * 86400) * 1000).toISOString(),
+              intervalStart: new Date((boundary(84)) * 1000).toISOString(),
               intervalEnd: new Date(sinceSec * 1000).toISOString(),
               observedAt: nowIso
             });
@@ -902,7 +944,7 @@ export async function syncSingleChannel(params: {
         // observed day-over-day change of the recent posts used instead.
         const igDelta = observeCounters(igSnap, today, nowIso, igReadings);
         const hasDatedInteractions = Object.entries(igSnap.totals).some(
-          ([key, total]) => key.startsWith('day:') && total.metric.includes('total_interactions')
+          ([key, total]) => (key.startsWith('day:') || key.startsWith('interactions:')) && total.metric.includes('total_interactions')
         );
         if (!hasDatedInteractions && typeof igDelta.delta.interactions === 'number') {
           igDaily.interactions = igDelta.delta.interactions;
@@ -1025,24 +1067,8 @@ export async function syncSingleChannel(params: {
           data?: Array<{ name: string; values?: Array<{ value?: unknown; end_time?: string }> }>;
         };
         const series = (prj.data ?? []).find((m) => m.name === uniqueMetricName);
-        const latest = series?.values?.[series.values.length - 1];
-        const prVal = returnedNumber(latest?.value);
-        if (prVal !== undefined) {
-          const endDay = latest?.end_time ? (providerDayClosedBy(latest.end_time) ?? today) : today;
-          const endMs = Date.parse(`${endDay}T00:00:00.000Z`);
-          const startIso = Number.isFinite(endMs)
-            ? new Date(endMs - 27 * 86400000).toISOString()
-            : new Date(fbSinceSec * 1000).toISOString();
-          recordMetricTotal(fbSnap, 'period_reach_28d', {
-            metric: `insights.${uniqueMetricName} (period=days_28)`,
-            value: prVal,
-            unit: 'unique accounts',
-            kind: 'range_total',
-            intervalStart: startIso,
-            intervalEnd: `${endDay}T23:59:59.999Z`,
-            observedAt: nowIso
-          });
-        }
+        const total = metaPeriodReach(series?.values?.at(-1), uniqueMetricName, currentAccountId, nowIso);
+        if (total) recordMetricTotal(fbSnap, 'period_reach_28d', total);
       }
 
       const fbDaily = new Map<string, { impressions?: number; reach?: number; interactions?: number }>();
@@ -1513,6 +1539,8 @@ export async function syncSingleChannel(params: {
             value: prVal,
             unit: 'unique accounts',
             kind: 'range_total',
+            since: firstRow.date_start.slice(0, 10), until: firstRow.date_stop.slice(0, 10),
+            accountId: currentAccountId, calendar: 'ad account timezone',
             intervalStart: `${firstRow.date_start.slice(0, 10)}T00:00:00.000Z`,
             intervalEnd: `${firstRow.date_stop.slice(0, 10)}T23:59:59.999Z`,
             observedAt: nowIso

@@ -1,3 +1,4 @@
+import { DAILY_FIELDS, fieldMeasured } from './metricCoverage.js';
 import type {
   BeeloftDatabase,
   CounterReading,
@@ -243,7 +244,7 @@ export function relabelPeriodEndRows(
     const byDate = new Map(rows.map((row) => [row.date, row]));
     // Ascending: a row's own values have already moved out before the next day's values move in.
     for (const row of rows) {
-      const moving = fields.filter((field) => row[field] !== 0 || row.invalid?.includes(field));
+      const moving = fields.filter((field) => row[field] !== 0 || row.measuredFields?.includes(field) || row.invalid?.includes(field));
       if (moving.length === 0) continue;
       const targetDate = previousDay(row.date);
       let target = byDate.get(targetDate);
@@ -253,7 +254,10 @@ export function relabelPeriodEndRows(
         byDate.set(targetDate, target);
         list.push(target);
       }
+      const known = new Set(DAILY_FIELDS.filter((field) => fieldMeasured(target, field)));
       for (const field of moving) {
+        if (fieldMeasured(row, field)) known.add(field);
+        else known.delete(field);
         target[field] = row[field];
         row[field] = 0;
         const wasInvalid = row.invalid?.includes(field) ?? false;
@@ -266,6 +270,8 @@ export function relabelPeriodEndRows(
         if (targetInvalid.length > 0) target.invalid = targetInvalid;
         else delete target.invalid;
       }
+      target.measuredFields = [...known];
+      if (row.measuredFields) row.measuredFields = row.measuredFields.filter((k) => !moving.includes(k));
       rowsMoved += 1;
     }
   }
@@ -278,4 +284,12 @@ export function relabelPeriodEndRows(
     snap.totals = renamed;
   }
   snap.providerDay = { timeZone: providerTimeZone, label: 'period_covered', relabelledAt: nowIso, rowsMoved };
+}
+
+export function instagramCoverageNotice(snapshot?: NetworkMetricSnapshot): string {
+  const progress = snapshot?.instagramDaily;
+  const pending = progress
+    ? `${progress.pendingDays} days pending (${progress.pendingViews.length} missing views, ${progress.pendingInteractions.length} missing interactions).`
+    : 'Daily coverage has not been checked yet.';
+  return `Instagram checks up to 6 completed days per sync for views and interactions in the last 28 days. ${pending} Reach history can extend to 84 days and post history to 90 days.`;
 }

@@ -87,7 +87,12 @@
           <AnimatedNumber :value="kpi.value" />
         </dd>
         <dd class="bs-metric__note" :title="kpi.deltaText">
-          <template v-if="compactKpiNote(kpi).lead">
+          <template v-if="kpi.id === 'impressions' && summary.comparison?.basis === 'subset'">
+            {{ compactKpiNote(kpi).lead }} on {{ summary.comparison.comparedAccountDays }} of
+            {{ summary.comparison.expectedAccountDays }} account-days
+            ({{ summary.comparison.currentValue.toLocaleString() }} vs {{ summary.comparison.previousValue.toLocaleString() }})
+          </template>
+          <template v-else-if="compactKpiNote(kpi).lead">
             <span :class="compactKpiNote(kpi).tone">{{ compactKpiNote(kpi).lead }}</span>{{ compactKpiNote(kpi).rest }}
           </template>
           <template v-else>{{ compactKpiNote(kpi).rest }}</template>
@@ -108,7 +113,7 @@
       <section class="bs-card bs-trend" aria-labelledby="impressions-trend">
         <div class="bs-panel-head">
           <div>
-            <h2 id="impressions-trend">Impressions and reach</h2>
+            <h2 id="impressions-trend">{{ barLabel }} and reach</h2>
             <p class="bs-panel-sub" aria-live="polite">
               Daily trend · {{ summary.periodLabel }}
               <template v-if="summary.dayCoverage && summary.dayCoverage.unmeasuredDays > 0">
@@ -117,6 +122,9 @@
             </p>
           </div>
           <div class="bs-legend" role="group" aria-label="Chart series visibility">
+            <select v-if="barUnits.length > 1" v-model="selectedUnit" aria-label="Daily delivery metric" class="bs-legend-btn">
+              <option v-for="unit in barUnits" :key="unit" :value="unit">{{ unitLabels[unit] }}</option>
+            </select>
             <button
               type="button"
               class="bs-legend-btn"
@@ -124,7 +132,7 @@
               @click="showBars = !showBars"
             >
               <i class="bs-swatch bs-swatch--bar" aria-hidden="true"></i>
-              <span>Impressions</span>
+              <span>{{ barLabel }}</span>
             </button>
             <button
               type="button"
@@ -139,7 +147,8 @@
         </div>
 
         <InteractiveMetricChart
-          :series="summary.series"
+          :series="chartSeries"
+          :bar-label="barLabel"
           :show-bars="showBars"
           :show-line="showLine"
           liquid-style
@@ -195,7 +204,7 @@
       :data="summary.contentIntelligence"
       :blog-id="blogId"
       :suggested-network="summary.commandCenter?.nextBestSlot?.network"
-      :suggested-local-time="summary.commandCenter?.nextBestSlot?.localDateTime"
+      :suggested-local-time="summary.commandCenter?.nextBestSlot?.localDateTime ?? undefined"
       @pillars-updated="$emit('pillarsUpdated')"
     />
 
@@ -439,13 +448,21 @@ async function remixPostInPlanner(post: EvolutionPostRow): Promise<void> {
   const query = buildPlannerRemixQuery({
     blogId: props.blogId,
     network: post.network,
-    scheduledAt: props.summary.commandCenter?.nextBestSlot?.localDateTime,
+    scheduledAt: props.summary.commandCenter?.nextBestSlot?.localDateTime ?? undefined,
     aiPrompt: `Create a fresh ${formatLabel(post.format)} follow-up for ${post.network} inspired by our top post: "${headline}". Keep an engaging hook and clear CTA.`,
     sourceNote: `Remix of top post: ${headline}`
   });
   await router.push({ path: '/planner', query });
 }
 
+const unitLabels = { impressions: 'Impressions', views: 'Views', pageviews: 'Pageviews' };
+const selectedUnit = ref(props.summary.deliveryUnit ?? 'impressions');
+const barUnits = computed(() => (Object.keys(unitLabels) as Array<keyof typeof unitLabels>)
+  .filter((unit) => props.summary.deliveryTotals?.[unit] != null));
+const barLabel = computed(() => unitLabels[selectedUnit.value]);
+const chartSeries = computed(() => props.summary.series.map((day) =>
+  day.deliveries ? { ...day, impressions: day.deliveries[selectedUnit.value] } : day
+));
 const showBars = ref(true);
 const showLine = ref(true);
 const showAllPosts = ref(false);
@@ -453,6 +470,7 @@ const sortKey = ref<'engagement' | 'reach' | 'published'>('engagement');
 const sortDesc = ref(true);
 
 watch(() => props.summary, () => {
+  selectedUnit.value = props.summary.deliveryUnit ?? 'impressions';
   showAllPosts.value = false;
 });
 
@@ -759,9 +777,7 @@ const visiblePosts = computed(() =>
   font-size: 12px;
   line-height: 1.4;
   color: var(--bs-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
 .bs-delta--up {

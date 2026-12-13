@@ -1,6 +1,6 @@
-import { POST_INVENTORY_NETWORKS, countPublicationsInRange, describePostInventoryCoverage } from './postInventory.js';
-import type { BeeloftDatabase, Brand, DailyMetricPoint, EvolutionPostRow, NetworkKey, PlatformRepository, PublicationBreakdown } from '../types.js';
-import { analyticsImportReason, importsMetric, unavailableFields, type CoverageField } from './metricCoverage.js';
+import { readPostWindow, POST_INVENTORY_NETWORKS, countPublicationsInRange, describePostInventoryCoverage } from './postInventory.js';
+import type { BeeloftDatabase, Brand, DailyMetricField, DailyMetricPoint, DeliveryTotals, DeliveryUnit, EvolutionPostRow, NetworkKey, PlatformRepository, PublicationBreakdown } from '../types.js';
+import { DAILY_FIELDS, DELIVERY_UNITS, deliveryUnit, emptyDeliveries, fieldMeasured, analyticsImportReason, importsMetric, unavailableFields, type CoverageField } from './metricCoverage.js';
 import { UNATTRIBUTED_ACCOUNT, connectedAccountKey, listMetricAccounts, rowAccountKey } from './metricAccounts.js';
 import {
   META_REPORTING_TIME_ZONE,
@@ -95,6 +95,8 @@ export interface WebHistoryCoverageSummary {
   sources: { raw: number; finalized: number; partial: number; legacy_snapshot: number };
   /** Days whose distinct visitors cannot be computed (visitor identities are not retained). */
   reachUnavailableDays: number;
+  visitorDates: string[];
+  trackedClicks: number | null;
   /** Days of the window that lie before any retained website history: unknown, not zero. */
   unretainedDays: number;
   /** First reporting day with retained website history (raw or materialised); null when unknown. */
@@ -166,9 +168,9 @@ export async function buildLiveWebDaily(params: {
   const sources = { raw: 0, finalized: 0, partial: 0, legacy_snapshot: 0 };
   for (const row of series) if (row.webSource) sources[row.webSource] += 1;
   // A day that is not entirely raw and reports (or cannot report) visitors breaks period dedup.
-  const rawCoversWindow = series.every(
-    (row) => row.webSource === 'raw' || (!row.reachUnavailable && row.reach === 0)
-  );
+  const visitorDates = series.filter(row => fieldMeasured(row, 'reach')).map(row => row.date);
+  const tracked = series.filter(row => row.webSource && row.webSource !== 'legacy_snapshot' && fieldMeasured(row, 'clicks'));
+  const rawCoversWindow = series.every(row => !row.webSource || row.webSource === 'raw');
 
   // History that was removed before facts were kept is unknown rather than zero.
   const retainedFromIso =
@@ -184,8 +186,10 @@ export async function buildLiveWebDaily(params: {
 
   return {
     series,
-    rawCoversWindow,
+    rawCoversWindow: rawCoversWindow && !unretainedDays && (!history.retainedFromIso || bounds.sinceIso >= history.retainedFromIso),
     coverage: {
+      visitorDates,
+      trackedClicks: tracked.length ? tracked.reduce((sum, row) => sum + row.clicks, 0) : null,
       sources,
       reachUnavailableDays: series.filter((row) => row.reachUnavailable).length,
       unretainedDays,
@@ -227,24 +231,25 @@ export function countPublishedDeliveriesInRange(
   return countPublicationsInRange(workspace, blogId, dateFrom, dateTo, timeZone).plannerDeliveries;
 }
 
-export function withoutInvalidFields(pt: DailyMetricPoint): DailyMetricPoint {
-  if (!pt.invalid || pt.invalid.length === 0) return pt;
-  const clean: DailyMetricPoint = {
-    date: pt.date,
-    impressions: pt.impressions,
-    reach: pt.reach,
-    followers: pt.followers,
-    interactions: pt.interactions,
-    clicks: pt.clicks
-  };
-  if (pt.followersObserved !== undefined) clean.followersObserved = pt.followersObserved;
-  if (pt.accountId !== undefined) clean.accountId = pt.accountId;
-  if (pt.webSource !== undefined) clean.webSource = pt.webSource;
-  if (pt.reachUnavailable !== undefined) clean.reachUnavailable = pt.reachUnavailable;
-  for (const field of pt.invalid) {
-    clean[field] = 0;
+type CleanPoint = DailyMetricPoint & { measuredFields: DailyMetricField[] };
+
+function cleanPoint(pt: DailyMetricPoint, missing: CoverageField[]): CleanPoint {
+  const measuredFields = DAILY_FIELDS.filter((k) => !missing.includes(k) && fieldMeasured(pt, k));
+  const clean = { ...pt, measuredFields };
+  delete clean.invalid;
+  for (const k of DAILY_FIELDS) if (!measuredFields.includes(k)) clean[k] = 0;
+  if (missing.includes('followers')) {
+    clean.followers = 0;
+    clean.followersObserved = false;
+  } else {
+    clean.followersObserved = hasObservedFollowers(pt);
   }
   return clean;
+}
+
+/** Numeric accumulators stay internal. Use null for an absent field at every output boundary. */
+export function measuredTotal(metrics: CanonicalBrandMetrics, field: DailyMetricField): number | null {
+  return metrics.series.some((row) => fieldMeasured(row, field)) ? metrics[field] : null;
 }
 
 /**
@@ -259,6 +264,9 @@ export function hasObservedFollowers(pt: DailyMetricPoint): boolean {
 }
 
 export interface CanonicalBrandMetrics {
+  /** Unit of the legacy impressions slot in this selection. */
+  deliveryUnit: DeliveryUnit;
+  deliveryTotals: DeliveryTotals;
   connected: boolean;
   connectedNetworks: NetworkKey[];
   hasLiveWeb: boolean;
@@ -322,13 +330,13 @@ export interface CanonicalBrandMetrics {
    * interval; `daily_sum` = retained raw events do not cover the window, so only daily counts exist.
    * null when the website is not part of the selection.
    */
-  webUniqueVisitors: { value: number; basis: 'period_distinct' | 'daily_sum' } | null;
+  webUniqueVisitors: { value: number | null; basis: 'period_distinct' | 'daily_sum' } | null;
   /**
    * Paid delivery (ad networks), kept apart from the platform totals above in the brand summary:
    * a platform's own figures can already include paid distribution, so adding both counts one
    * exposure twice. null when no ad network is selected or a single ad network is being viewed.
    */
-  paid: { networks: NetworkKey[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
+  paid: { networks: NetworkKey[]; impressions: number | null; reach: number | null; interactions: number | null; clicks: number | null } | null;
   /** Website visitors on the latest observed day of the window (daily count), when web is selected. */
   webVisitorsLatestDay: { date: string; visitors: number } | null;
   hasSocialChannels: boolean;
@@ -383,26 +391,30 @@ export interface EngagementSet {
   denominator: number | null;
   denominatorKind: 'daily reach' | 'followers' | 'pageviews' | 'impressions';
   networks: NetworkKey[];
-  /** REACH mode: days with interactions and measured reach / all days with interactions. */
+  /** REACH mode: paired account-days / account-days with either side of the ratio. */
   coveredDays: number | null;
   activeDays: number | null;
+  /** Account-days where reach was returned without interactions. */
+  missingInteractionDays: number;
   /** Interactions left out because their day or network has no measured denominator. */
   uncoveredInteractions: number;
   /** Networks left out of the ratio because their denominator is unknown. */
   excludedNetworks: NetworkKey[];
+  excludedAccounts: Array<{ network: NetworkKey; accountId: string }>;
   reason: string | null;
 }
 
 function finishEngagement(set: EngagementSet, missingReason: string): EngagementSet {
-  // Every recorded interaction lacks a denominator: the covered subset says nothing about them.
-  const nothingCovered = set.numerator === 0 && set.uncoveredInteractions > 0;
-  if (set.denominator !== null && set.denominator > 0 && !nothingCovered) {
+  // A denominator is added only for measured interactions, including explicit zero.
+  if (set.denominator !== null && set.denominator > 0) {
     set.rate = (set.numerator / set.denominator) * 100;
-    set.reason = set.uncoveredInteractions > 0 || set.excludedNetworks.length > 0 ? missingReason : null;
+    set.reason = set.missingInteractionDays > 0
+      ? 'Only account-days with measured reach and interactions are included'
+      : set.uncoveredInteractions > 0 || set.excludedAccounts.length > 0 ? missingReason : null;
   } else {
     set.rate = null;
     set.denominator = null;
-    set.reason = missingReason;
+    set.reason = set.missingInteractionDays > 0 ? 'Interactions unavailable for days with reach' : missingReason;
   }
   return set;
 }
@@ -441,6 +453,8 @@ export async function computeCanonicalBrandMetrics(params: {
   dateFrom: string;
   dateTo: string;
   fillMissingDates?: boolean;
+  /** Compare the same delivery unit even when the previous period has extra channels. */
+  comparisonUnit?: DeliveryUnit;
   /** Restrict a single-network read to one provider account. */
   accountId?: string;
   /** Pre-fetched dedicated post_inventory rows for this brand to avoid repeated reads. */
@@ -454,7 +468,7 @@ export async function computeCanonicalBrandMetrics(params: {
   const skipPubs = params.skipPublicationCounts === true;
   const postInventory = skipPubs
     ? (params.postInventory ?? [])
-    : (params.postInventory ?? (await repo.listPostInventory(brand.blogId, { limit: 1000 })));
+    : (params.postInventory ?? (await readPostWindow(repo, brand, dateFrom, dateTo)));
 
   const hasLiveWeb =
     Boolean(brand.connections.web?.connected) || (await repo.hasBrandWebEvents(brand.blogId));
@@ -514,6 +528,8 @@ export async function computeCanonicalBrandMetrics(params: {
   if (network === 'brandSummary') {
     if (connectedNetworks.length === 0 && historicalNetworks.length === 0) {
       return {
+        deliveryUnit: 'impressions',
+        deliveryTotals: emptyDeliveries(),
         connected: false,
         connectedNetworks,
         hasLiveWeb,
@@ -567,6 +583,8 @@ export async function computeCanonicalBrandMetrics(params: {
     );
     if (!targetConn || !targetConnected) {
       return {
+        deliveryUnit: 'impressions',
+        deliveryTotals: emptyDeliveries(),
         connected: false,
         connectedNetworks,
         hasLiveWeb,
@@ -616,11 +634,23 @@ export async function computeCanonicalBrandMetrics(params: {
   }
 
   const brandSeriesMap = workspace.metricsSeries[String(brand.blogId)] ?? {};
+  // Choose a single native series for the headline. Other units retain their own totals and dates.
+  const deliveryNetworks = selectedNetworks
+    .filter((net) => !(network === 'brandSummary' && isPaidNetwork(net)) &&
+      importsMetric(net, 'impressions', brand.connections[net]?.accountId));
+  const deliveryTotals = emptyDeliveries();
   const needsWeb = selectedNetworks.includes('web');
   const liveWeb = needsWeb
     ? await buildLiveWebDaily({ repo, workspace, blogId: brand.blogId, dateFrom, dateTo, timeZone: brand.timezone })
     : { series: [], rawCoversWindow: true, coverage: null };
   const liveWebSeries = liveWeb.series;
+  const measuredUnits = deliveryNetworks.filter((net) =>
+    (net === 'web' ? liveWebSeries : brandSeriesMap[net] ?? []).some((pt) =>
+      pt.date >= dateFrom && pt.date <= dateTo && fieldMeasured(pt, 'impressions')
+    )
+  ).map(deliveryUnit);
+  const primaryUnit = params.comparisonUnit ?? DELIVERY_UNITS.find((unit) => measuredUnits.includes(unit)) ??
+    deliveryNetworks.map(deliveryUnit)[0] ?? 'impressions';
   // Raw web events carry visitor ids: the period figure is one distinct count over the whole
   // interval, not the sum of each day's distinct count (one visitor on two days is one visitor).
   let webUniqueVisitors: CanonicalBrandMetrics['webUniqueVisitors'] = null;
@@ -635,26 +665,33 @@ export async function computeCanonicalBrandMetrics(params: {
           ),
           basis: 'period_distinct'
         }
-      : { value: liveWebSeries.reduce((sum, pt) => sum + pt.reach, 0), basis: 'daily_sum' };
+      : { value: liveWeb.coverage?.visitorDates.length
+          ? liveWebSeries.reduce((sum, pt) => sum + (fieldMeasured(pt, 'reach') ? pt.reach : 0), 0)
+          : null, basis: 'daily_sum' };
   }
   // In the brand rollup, ad networks are reported next to the platform totals, never inside them.
   const separatePaid = network === 'brandSummary';
   const paidNetworks = separatePaid ? selectedNetworks.filter(isPaidNetwork) : [];
   const paid: NonNullable<CanonicalBrandMetrics['paid']> = {
     networks: paidNetworks,
-    impressions: 0,
-    reach: 0,
-    interactions: 0,
-    clicks: 0
+    impressions: null,
+    reach: null,
+    interactions: null,
+    clicks: null
   };
 
   const impressionsByNetworkDay: CanonicalBrandMetrics['impressionsByNetworkDay'] = {};
   const impressionsByAccountDay: CanonicalBrandMetrics['impressionsByAccountDay'] = {};
-  const byDate = new Map<string, DailyMetricPoint>();
+  type AggregateDay = DailyMetricPoint & { measuredFields: DailyMetricField[]; deliveries: DeliveryTotals };
+  const byDate = new Map<string, AggregateDay>();
+  const emptyDay = (date: string): AggregateDay => ({
+    date, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0,
+    measured: false, measuredFields: [], deliveries: emptyDeliveries()
+  });
   if (fillMissingDates) {
     for (const d of enumerateDatesInclusive(dateFrom, dateTo)) {
       // A filled day is unmeasured until a stored observation of a selected channel lands on it.
-      byDate.set(d, { date: d, impressions: 0, reach: 0, followers: 0, interactions: 0, clicks: 0, measured: false });
+      byDate.set(d, emptyDay(d));
     }
   }
 
@@ -686,7 +723,9 @@ export async function computeCanonicalBrandMetrics(params: {
     coveredDays: daily ? 0 : null,
     activeDays: daily ? 0 : null,
     uncoveredInteractions: 0,
+    missingInteractionDays: 0,
     excludedNetworks: [],
+    excludedAccounts: [],
     reason: null
   });
   const organicSet = newSet(engagementMode === 'FOLLOWERS' ? 'followers' : 'daily reach', engagementMode === 'REACH');
@@ -721,34 +760,17 @@ export async function computeCanonicalBrandMetrics(params: {
     // One series per provider account. Within an account, same-date snapshots are deduplicated by
     // keeping the latest entry. Values flagged invalid (pre-audit lifetime/rolling/estimated totals
     // stamped on a date) are not measurements of that day and never enter a sum.
-    const perAccount = new Map<string, Map<string, DailyMetricPoint>>();
-    // Whether each kept (account, date) row holds a real impressions measurement (see #146).
-    const impressionsMeasured = new Map<string, boolean>();
+    const perAccount = new Map<string, Map<string, CleanPoint>>();
+    const unit = deliveryUnit(net);
     for (const pt of inWindow) {
       const key = rowAccountKey(pt, currentKey, net);
       if (!perAccount.has(key)) perAccount.set(key, new Map());
-      impressionsMeasured.set(`${key}|${pt.date}`, !pt.invalid?.includes('impressions'));
-      const clean = withoutInvalidFields(pt);
-      if (missing.length === 0) {
-        perAccount.get(key)!.set(pt.date, clean);
-        continue;
-      }
-      // Metrics this connection does not import are not measurements, whatever a row may hold
-      // (zero-filled days, or an identity-time follower count seeded on an ad channel).
-      const masked: DailyMetricPoint = { ...clean };
-      for (const field of missing) {
-        if (field === 'followers') {
-          masked.followers = 0;
-          masked.followersObserved = false;
-        } else {
-          masked[field] = 0;
-        }
-      }
-      perAccount.get(key)!.set(pt.date, masked);
+      perAccount.get(key)!.set(pt.date, cleanPoint(pt, missing));
     }
 
-    const cleanChannelPts: DailyMetricPoint[] = [];
+    const cleanChannelPts: CleanPoint[] = [];
     let chanLatestFollowers = 0;
+    const followersByAccount = new Map<string, number>();
     // An account with a known opening balance but no row inside the window still has an audience.
     for (const accountKey of openingByAccount.keys()) {
       if (!perAccount.has(accountKey)) perAccount.set(accountKey, new Map());
@@ -780,7 +802,7 @@ export async function computeCanonicalBrandMetrics(params: {
         // Daily unique visitors are a count of one day. They are neither an audience stock nor
         // something to subtract between days (10 visitors then 2 is not a loss of 8 followers).
         const lastDay = accountPts[accountPts.length - 1];
-        if (lastDay) webVisitorsLatestDay = { date: lastDay.date, visitors: lastDay.followers };
+        if (lastDay && fieldMeasured(lastDay, 'reach')) webVisitorsLatestDay = { date: lastDay.date, visitors: lastDay.reach };
         continue;
       }
 
@@ -802,6 +824,7 @@ export async function computeCanonicalBrandMetrics(params: {
       stocks.push({ obs, endedDate });
       if (endedDate !== null && endedDate < dateTo) continue;
       const last = obs[obs.length - 1];
+      followersByAccount.set(accountKey, last.value);
       chanLatestFollowers += last.value;
       latestFollowers += last.value;
       followersObserved = true;
@@ -817,16 +840,20 @@ export async function computeCanonicalBrandMetrics(params: {
       }
     }
     cleanChannelPts.sort((a, b) => a.date.localeCompare(b.date));
-    if (!missing.includes('impressions') && !(separatePaid && isPaidNetwork(net))) {
+    if (unit === primaryUnit && !missing.includes('impressions') && !(separatePaid && isPaidNetwork(net))) {
+      const expectedKey = accountFilter ?? currentKey ?? (net === 'web' ? '' : UNATTRIBUTED_ACCOUNT);
+      if (!perAccount.get(expectedKey)?.size && (currentKey || accountFilter || !perAccount.size)) {
+        impressionsByAccountDay[`${net}::${expectedKey}`] = {};
+      }
       const days: Record<string, number> = {};
       for (const [accountKey, byAccountDate] of perAccount) {
         const acctDays: Record<string, number> = {};
         for (const pt of byAccountDate.values()) {
-          if (impressionsMeasured.get(`${accountKey}|${pt.date}`) === false) continue;
+          if (!fieldMeasured(pt, 'impressions')) continue;
           days[pt.date] = (days[pt.date] ?? 0) + pt.impressions;
           acctDays[pt.date] = (acctDays[pt.date] ?? 0) + pt.impressions;
         }
-        if (Object.keys(acctDays).length > 0) {
+        if (byAccountDate.size > 0) {
           impressionsByAccountDay[`${net}::${accountKey}`] = acctDays;
         }
       }
@@ -838,6 +865,10 @@ export async function computeCanonicalBrandMetrics(params: {
     if (net === 'web') {
       webSet.networks.push(net);
       for (const pt of cleanChannelPts) {
+        if (!fieldMeasured(pt, 'interactions') || !fieldMeasured(pt, 'impressions')) {
+          webSet.uncoveredInteractions += pt.interactions;
+          continue;
+        }
         webSet.numerator += pt.interactions;
         webSet.denominator = (webSet.denominator ?? 0) + pt.impressions;
       }
@@ -845,6 +876,10 @@ export async function computeCanonicalBrandMetrics(params: {
       if (importsMetric(net, 'interactions', netAccountId) && importsMetric(net, 'impressions', netAccountId)) {
         paidSet.networks.push(net);
         for (const pt of cleanChannelPts) {
+          if (!fieldMeasured(pt, 'interactions') || !fieldMeasured(pt, 'impressions')) {
+            paidSet.uncoveredInteractions += pt.interactions;
+            continue;
+          }
           paidSet.numerator += pt.interactions;
           paidSet.denominator = (paidSet.denominator ?? 0) + pt.impressions;
         }
@@ -852,28 +887,42 @@ export async function computeCanonicalBrandMetrics(params: {
     } else if (importsMetric(net, 'interactions', netAccountId)) {
       organicSet.networks.push(net);
       if (engagementMode === 'REACH') {
-        // A day counts only when its reach was measured. Interactions of a day without reach have
-        // no denominator and are reported as uncovered, not divided by other days' reach.
+        // Both fields must be observed on the same account-day, including explicit zero interactions.
         for (const pt of cleanChannelPts) {
+          if (!fieldMeasured(pt, 'interactions')) {
+            if (fieldMeasured(pt, 'reach')) {
+              organicSet.missingInteractionDays += 1;
+              organicSet.activeDays = (organicSet.activeDays ?? 0) + 1;
+            }
+            continue;
+          }
           if (pt.reach > 0) {
             organicSet.numerator += pt.interactions;
             organicSet.denominator = (organicSet.denominator ?? 0) + pt.reach;
-            if (pt.interactions > 0) {
-              organicSet.coveredDays = (organicSet.coveredDays ?? 0) + 1;
-              organicSet.activeDays = (organicSet.activeDays ?? 0) + 1;
-            }
+            organicSet.coveredDays = (organicSet.coveredDays ?? 0) + 1;
+            organicSet.activeDays = (organicSet.activeDays ?? 0) + 1;
           } else if (pt.interactions > 0) {
             organicSet.uncoveredInteractions += pt.interactions;
             organicSet.activeDays = (organicSet.activeDays ?? 0) + 1;
           }
         }
       } else {
-        const netInteractions = cleanChannelPts.reduce((sum, pt) => sum + pt.interactions, 0);
-        if (chanLatestFollowers > 0) {
-          organicSet.numerator += netInteractions;
-          organicSet.denominator = (organicSet.denominator ?? 0) + chanLatestFollowers;
-        } else {
-          organicSet.uncoveredInteractions += netInteractions;
+        let included = false;
+        for (const [key, rows] of perAccount) {
+          const observed = [...rows.values()].filter((pt) => fieldMeasured(pt, 'interactions'));
+          if (!observed.length) continue;
+          const interactions = observed.reduce((sum, pt) => sum + pt.interactions, 0);
+          const followers = followersByAccount.get(key);
+          if (followers && (!currentKey || !followersByAccount.has(currentKey) || key === currentKey)) {
+            included = true;
+            organicSet.numerator += interactions;
+            organicSet.denominator = (organicSet.denominator ?? 0) + followers;
+          } else {
+            organicSet.uncoveredInteractions += interactions;
+            organicSet.excludedAccounts.push({ network: net, accountId: key });
+          }
+        }
+        if (!included && organicSet.excludedAccounts.some((a) => a.network === net)) {
           organicSet.excludedNetworks.push(net);
         }
       }
@@ -883,35 +932,32 @@ export async function computeCanonicalBrandMetrics(params: {
     let chanInteractions = 0;
     if (separatePaid && isPaidNetwork(net)) {
       for (const pt of cleanChannelPts) {
-        paid.impressions += pt.impressions;
-        paid.reach += pt.reach;
-        paid.interactions += pt.interactions;
-        paid.clicks += pt.clicks;
+        for (const field of pt.measuredFields) {
+          paid[field] = (paid[field] ?? 0) + pt[field];
+        }
       }
       continue;
     }
     for (const pt of cleanChannelPts) {
       chanReach += pt.reach;
       chanInteractions += pt.interactions;
-      const existing = byDate.get(pt.date);
-      if (existing) {
-        if (existing.measured === false) existing.measured = true;
-        existing.impressions += pt.impressions;
-        existing.reach += pt.reach;
-        // An unknown visitor count stays absent (never a zero) on days without retained identities.
-        if (net === 'web' && !pt.reachUnavailable) existing.visitors = (existing.visitors ?? 0) + pt.followers;
-        if (net === 'web' && pt.webSource) existing.webSource = pt.webSource;
-        if (net === 'web' && pt.reachUnavailable) existing.reachUnavailable = true;
-        existing.interactions += pt.interactions;
-        existing.clicks += pt.clicks;
-      } else {
-        const { accountId: _account, followersObserved: _observed, ...rest } = pt;
-        byDate.set(pt.date, {
-          ...rest,
-          followers: 0,
-          ...(net === 'web' && !pt.reachUnavailable ? { visitors: pt.followers } : {})
-        });
+      const day = byDate.get(pt.date) ?? emptyDay(pt.date);
+      if (fieldMeasured(pt, 'impressions')) {
+        deliveryTotals[unit] = (deliveryTotals[unit] ?? 0) + pt.impressions;
+        day.deliveries[unit] = (day.deliveries[unit] ?? 0) + pt.impressions;
       }
+      for (const field of pt.measuredFields) {
+        if (field === 'impressions' && unit !== primaryUnit) continue;
+        day[field] += pt[field];
+        if (!day.measuredFields.includes(field)) day.measuredFields.push(field);
+      }
+      if (pt.measuredFields.length || pt.followersObserved) day.measured = true;
+      if (net === 'web') {
+        if (fieldMeasured(pt, 'reach')) day.visitors = pt.reach;
+        if (pt.webSource) day.webSource = pt.webSource;
+        if (pt.reachUnavailable) day.reachUnavailable = true;
+      }
+      byDate.set(pt.date, day);
     }
 
     if (
@@ -957,48 +1003,32 @@ export async function computeCanonicalBrandMetrics(params: {
   const interactions = series.reduce((sum, pt) => sum + pt.interactions, 0);
   const clicks = series.reduce((sum, pt) => sum + pt.clicks, 0);
 
-  // Resolve provider-deduplicated period-unique reach for single-channel views when a stored
-  // snapshot covers the requested date window closely (never show a 28d/30d figure on a 7d query).
+  // Period reach cannot be shifted, prorated or transferred between accounts.
   let providerPeriodReach: CanonicalBrandMetrics['providerPeriodReach'] = null;
-  if (network !== 'brandSummary' && network !== 'web' && selectedNetworks.length === 1) {
+  if (network !== 'brandSummary' && selectedNetworks.length === 1) {
     const net = selectedNetworks[0];
     const snap = workspace.metricSnapshots?.[String(brand.blogId)]?.[net];
-    const currentAcctKey = connectedAccountKey(brand, net);
-    const filterAllowsCurrent = !accountFilter || !currentAcctKey || accountFilter === currentAcctKey;
-    if (snap && filterAllowsCurrent) {
-      const reqStartMs = Date.parse(`${dateFrom}T00:00:00.000Z`);
-      const reqEndMs = Date.parse(`${dateTo}T00:00:00.000Z`);
-      const reqDays = Math.round((reqEndMs - reqStartMs) / 86400000) + 1;
-      const candidates = [snap.totals?.period_reach_30d, snap.totals?.period_reach_28d].filter(
-        (t): t is NonNullable<typeof t> =>
-          Boolean(t && typeof t.value === 'number' && Number.isFinite(t.value) && t.intervalStart && t.intervalEnd)
-      );
-      for (const cand of candidates) {
-        const sinceDay = cand.intervalStart!.slice(0, 10);
-        const untilDay = cand.intervalEnd!.slice(0, 10);
-        const candStartMs = Date.parse(`${sinceDay}T00:00:00.000Z`);
-        const candEndMs = Date.parse(`${untilDay}T00:00:00.000Z`);
-        if (!Number.isFinite(candStartMs) || !Number.isFinite(candEndMs)) continue;
-        const candDays = Math.round((candEndMs - candStartMs) / 86400000) + 1;
-        const endDiffDays = Math.abs(Math.round((reqEndMs - candEndMs) / 86400000));
-        const lenDiffDays = Math.abs(reqDays - candDays);
-        if (endDiffDays <= 1 && lenDiffDays <= 2) {
-          providerPeriodReach = {
-            value: cand.value,
-            basis: 'provider_period_unique',
-            since: sinceDay,
-            until: untilDay,
-            metric: cand.metric,
-            network: net
-          };
-          break;
-        }
-      }
+    const account = connectedAccountKey(brand, net);
+    const calendar = describeDayConvention(brand, [net]).providerDays[0]?.timeZone;
+    if (snap && account && calendar && (!accountFilter || accountFilter === account)
+        && accounts.every(a => a.accountId === account)) {
+      const bounds = calendar === META_REPORTING_TIME_ZONE
+        ? resolveLocalDayBounds(dateFrom, dateTo, calendar)
+        : null;
+      const cand = [snap.totals?.period_reach_28d, snap.totals?.period_reach_30d].find(t =>
+        t?.accountId === account && t.calendar === calendar && t.since === dateFrom && t.until === dateTo
+        && (!bounds || (t.intervalStart === bounds.sinceIso && t.intervalEnd === bounds.untilExclusiveIso))
+        && t.kind === 'range_total' && Number.isFinite(t.value) && t.value >= 0);
+      if (cand) providerPeriodReach = {
+        value: cand.value, basis: 'provider_period_unique', since: dateFrom, until: dateTo, metric: cand.metric, network: net
+      };
     }
   }
 
   return {
     connected: true,
+    deliveryUnit: primaryUnit,
+    deliveryTotals,
     connectedNetworks,
     hasLiveWeb,
     dateFrom,
@@ -1053,9 +1083,9 @@ export async function computeCanonicalBrandMetrics(params: {
 }
 
 export interface PeriodComparison {
-  metric: 'impressions';
+  metric: DeliveryUnit;
   /**
-   * full = every account-day measured in either period is measured in both;
+   * full = each expected account-day was measured in both periods;
    * subset = only part of the period is measured in both, and only that part is compared;
    * unavailable = nothing comparable (no account-day measured in both, or a zero baseline).
    */
@@ -1068,6 +1098,7 @@ export interface PeriodComparison {
   /** Account-days measured in both periods / account-days measured in at least one of them. */
   comparedChannelDays: number;
   observedChannelDays: number;
+  expectedAccountDays: number;
   comparedAccountDays: number;
   observedAccountDays: number;
   /** Distinct day offsets with at least one compared account, out of the period length. */
@@ -1090,14 +1121,27 @@ export interface PeriodComparison {
  */
 export function comparePeriodsLikeForLike(
   current: Pick<CanonicalBrandMetrics, 'dateFrom' | 'impressionsByNetworkDay'> &
-    Partial<Pick<CanonicalBrandMetrics, 'impressionsByAccountDay'>>,
+    Partial<Pick<CanonicalBrandMetrics, 'impressionsByAccountDay' | 'deliveryUnit'>>,
   previous: Pick<CanonicalBrandMetrics, 'dateFrom' | 'impressionsByNetworkDay'> &
-    Partial<Pick<CanonicalBrandMetrics, 'impressionsByAccountDay'>>,
+    Partial<Pick<CanonicalBrandMetrics, 'impressionsByAccountDay' | 'deliveryUnit'>>,
   periodDays: number
 ): PeriodComparison {
   const useAccountKeys = Boolean(current.impressionsByAccountDay || previous.impressionsByAccountDay);
   const curMap = useAccountKeys ? (current.impressionsByAccountDay ?? {}) : current.impressionsByNetworkDay;
   const prevMap = useAccountKeys ? (previous.impressionsByAccountDay ?? {}) : previous.impressionsByNetworkDay;
+  return {
+    metric: current.deliveryUnit ?? 'impressions',
+    ...compareAccountDays(curMap, prevMap, current.dateFrom, previous.dateFrom, periodDays)
+  };
+}
+
+export function compareAccountDays(
+  curMap: Record<string, Record<string, number>>,
+  prevMap: Record<string, Record<string, number>>,
+  currentStart: string,
+  previousStart: string,
+  periodDays: number
+) {
   const keys = new Set([...Object.keys(curMap), ...Object.keys(prevMap)]);
   let currentValue = 0;
   let previousValue = 0;
@@ -1105,18 +1149,17 @@ export function comparePeriodsLikeForLike(
   let observed = 0;
   let currentOnly = 0;
   let previousOnly = 0;
-  let accounts = 0;
+  const accounts = keys.size;
   const observedChannels = new Set<string>();
   const comparedOffsets = new Set<number>();
   for (const key of keys) {
     const cur = curMap[key] ?? {};
     const prev = prevMap[key] ?? {};
-    let any = false;
+    observedChannels.add(key.split('::')[0]);
     for (let offset = 0; offset < periodDays; offset += 1) {
-      const c = cur[shiftIsoDate(current.dateFrom, offset)];
-      const p = prev[shiftIsoDate(previous.dateFrom, offset)];
+      const c = cur[shiftIsoDate(currentStart, offset)];
+      const p = prev[shiftIsoDate(previousStart, offset)];
       if (c === undefined && p === undefined) continue;
-      any = true;
       observed += 1;
       if (c !== undefined && p !== undefined) {
         compared += 1;
@@ -1129,16 +1172,14 @@ export function comparePeriodsLikeForLike(
         previousOnly += 1;
       }
     }
-    if (any) {
-      accounts += 1;
-      const channelName = useAccountKeys ? key.split('::')[0] : key;
-      observedChannels.add(channelName);
-    }
   }
   const comparable = compared > 0 && previousValue > 0;
+  const expectedAccountDays = periodDays * accounts;
+  const basis: PeriodComparison['basis'] =
+    !comparable ? 'unavailable' : compared === expectedAccountDays ? 'full' : 'subset';
   return {
-    metric: 'impressions',
-    basis: !comparable ? 'unavailable' : compared === observed ? 'full' : 'subset',
+    basis,
+    expectedAccountDays,
     changePct: comparable ? ((currentValue - previousValue) / previousValue) * 100 : null,
     currentValue,
     previousValue,
@@ -1158,7 +1199,8 @@ export function comparePeriodsLikeForLike(
 }
 
 /** A daily row as the API returns it: metric values are null on a day nothing was measured. */
-export type PresentedDailyPoint = Omit<DailyMetricPoint, 'impressions' | 'reach' | 'interactions' | 'clicks' | 'measured'> & {
+export type PresentedDailyPoint = Omit<DailyMetricPoint, 'impressions' | 'reach' | 'interactions' | 'clicks' | 'measured' | 'visitors'> & {
+  visitors?: number | null;
   impressions: number | null;
   reach: number | null;
   interactions: number | null;
@@ -1171,11 +1213,15 @@ export type PresentedDailyPoint = Omit<DailyMetricPoint, 'impressions' | 'reach'
  * carries null metrics (unknown), never a zero that would read as "nothing happened".
  */
 export function presentDailySeries(series: DailyMetricPoint[]): PresentedDailyPoint[] {
-  return series.map((pt) =>
-    pt.measured === false
-      ? { ...pt, impressions: null, reach: null, interactions: null, clicks: null, measured: false }
-      : { ...pt, measured: true }
-  );
+  return series.map((pt) => ({
+    ...pt,
+    measured: pt.measured !== false,
+    visitors: pt.reachUnavailable ? null : pt.visitors,
+    impressions: fieldMeasured(pt, 'impressions') ? pt.impressions : null,
+    reach: fieldMeasured(pt, 'reach') ? pt.reach : null,
+    interactions: fieldMeasured(pt, 'interactions') ? pt.interactions : null,
+    clicks: fieldMeasured(pt, 'clicks') ? pt.clicks : null
+  }));
 }
 
 /** How many days of the interval have at least one stored observation. */

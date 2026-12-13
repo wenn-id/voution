@@ -2,6 +2,8 @@ import { validDailyBudget } from '../security/brandAccess.js';
 import { summarizeEffectiveAiConfig } from '../services/aiAssistant.js';
 import {
   POST_INVENTORY_NETWORKS,
+  readPostWindow,
+  recentPostWindow,
   describePostInventoryCoverage,
   postInventoryNotice,
   premergePostInventory,
@@ -125,6 +127,7 @@ import {
   verifyLiveWebsiteTracker
 } from '../services/socialSync.js';
 import { getMetaCurrencyOffset, recordInitialMetricSnapshot } from '../services/socialTransport.js';
+import { instagramCoverageNotice } from '../services/metricSnapshots.js';
 import { endMetricAccount } from '../services/metricAccounts.js';
 import {
   type CanonicalBrandMetrics,
@@ -133,6 +136,7 @@ import {
   computeCanonicalBrandMetrics,
   comparePeriodsLikeForLike,
   presentDailySeries,
+  measuredTotal,
   summarizeDayCoverage
 } from '../services/analyticsMetrics.js';
 import { resolveReportingInterval } from '../services/reportingInterval.js';
@@ -2940,7 +2944,7 @@ export function registerProductionCoreRoutes(
     if (touchedNetworks.length > 0) {
       const syncedAt = new Date().toISOString();
       const [postInventory, oauthCredentials] = await Promise.all([
-        repo.listPostInventory(access.brand.blogId, { limit: 300 }).catch(() => []),
+        recentPostWindow(repo, access.brand).catch(() => []),
         repo.listOAuthCredentialsByBlog(access.brand.blogId).catch(() => [])
       ]);
       const commitRes = await runAtomicUserMutation(
@@ -3271,14 +3275,18 @@ export function registerProductionCoreRoutes(
       const parts: string[] = [];
       if (set.rate !== null && set.denominator !== null) {
         parts.push(`${fmt(set.numerator)} interactions ÷ ${fmt(set.denominator)} ${set.denominatorKind}`);
+      } else if (set.missingInteractionDays > 0 && !set.uncoveredInteractions) {
+        parts.push('Interactions unavailable on days with measured reach');
       } else {
         parts.push(`${fmt(set.numerator + set.uncoveredInteractions)} interactions, ${set.denominatorKind} unavailable`);
       }
-      if (set.activeDays !== null && set.activeDays > 0 && set.coveredDays !== null && set.coveredDays < set.activeDays) {
+      if (set.missingInteractionDays > 0) {
+        parts.push(`covers ${set.coveredDays} of ${set.activeDays} account-days, ${set.missingInteractionDays} missing interactions`);
+      } else if (set.activeDays !== null && set.activeDays > 0 && set.coveredDays !== null && set.coveredDays < set.activeDays) {
         parts.push(`covers ${set.coveredDays} of ${set.activeDays} days with interactions`);
       }
-      if (set.excludedNetworks.length > 0) {
-        parts.push(`excludes ${set.excludedNetworks.join(', ')} (no follower count)`);
+      if (set.excludedAccounts.length > 0) {
+        parts.push(`${set.excludedAccounts.length} account(s) without a matching audience excluded`);
       }
       if (set.rate !== null && set.uncoveredInteractions > 0) {
         parts.push(`${fmt(set.uncoveredInteractions)} interactions without a denominator left out`);
@@ -3386,22 +3394,17 @@ export function registerProductionCoreRoutes(
     const rangeDays = interval.days;
     const { dateFrom, dateTo, prevDateFrom, prevDateTo } = interval;
 
-    // Dedicated post_inventory rows (1 indexed query) survive workspace JSON trimming (#138).
-    // Filter by network on single-channel summary views so we avoid reading unrelated channels,
-    // and pre-merge once per request so repeated read helpers do not re-merge and re-sort.
-    const rawPostInventory = await repo.listPostInventory(brand.blogId, {
-      ...(network !== 'brandSummary' && network !== 'web' && brand.connections[network as NetworkKey]
-        ? { network: network as NetworkKey }
-        : {}),
-      limit: 1000
-    });
+    const accountFilter = network === 'brandSummary' ? undefined : q.accountId?.trim() || undefined;
+    const rawPostInventory = await readPostWindow(repo, brand, dateFrom, dateTo,
+      network === 'brandSummary' ? undefined : network as NetworkKey);
     // How far back each channel's post list has been read, against the start of this window.
     const brandPostCoverage = describePostInventoryCoverage(
       workspace,
       brand,
       POST_INVENTORY_NETWORKS,
       dateFrom,
-      rawPostInventory
+      rawPostInventory,
+      accountFilter
     );
     const postInventory = premergePostInventory(workspace.topPosts ?? [], rawPostInventory);
     const channelPostCoverage = brandPostCoverage.filter((c) => c.network === network);
@@ -3414,10 +3417,11 @@ export function registerProductionCoreRoutes(
       dateFrom,
       dateTo,
       fillMissingDates: true,
-      accountId: network === 'brandSummary' ? undefined : q.accountId,
+      accountId: accountFilter,
       postInventory,
       skipPublicationCounts: true
     });
+    const deliveryLabel = current.deliveryUnit === 'views' ? 'Views' : current.deliveryUnit === 'pageviews' ? 'Pageviews' : 'Impressions';
     // Accounts behind the figures: a past period keeps the account it was measured for (#128).
     const accountsInWindow = current.accounts.map((a) => ({
       network: a.network,
@@ -3484,6 +3488,7 @@ export function registerProductionCoreRoutes(
       }
 
       const previous = await computeCanonicalBrandMetrics({
+        comparisonUnit: current.deliveryUnit,
         repo,
         workspace,
         brand,
@@ -3506,7 +3511,7 @@ export function registerProductionCoreRoutes(
       const platformChannelCount =
         current.connectedNetworks.length + current.historicalNetworks.length - (current.paid?.networks.length ?? 0);
       const paidText = current.paid
-        ? ` · paid delivery reported separately: ${current.paid.impressions.toLocaleString('en-US')} impressions, ${current.paid.reach.toLocaleString('en-US')} daily reach`
+        ? ` · paid delivery reported separately: ${current.paid.impressions?.toLocaleString('en-US') ?? 'unavailable'} impressions, ${current.paid.reach?.toLocaleString('en-US') ?? 'unavailable'} daily reach`
         : '';
       // Like for like (#146): a day is compared only when the same channel was measured on the
       // matching day of both periods, so a partly imported previous period cannot inflate growth.
@@ -3534,7 +3539,7 @@ export function registerProductionCoreRoutes(
                 : 'days';
           const [done, all] =
             comparison.channels > 1 || comparison.accounts > 1
-              ? [comparison.comparedAccountDays, comparison.observedAccountDays]
+              ? [comparison.comparedAccountDays, comparison.expectedAccountDays]
               : [comparison.comparedDays, comparison.periodDays];
           comparisonText = `${signed} vs previous ${rangeDays} days, like for like on the ${done} of ${all} ${unit} measured in both periods (${comparison.currentValue.toLocaleString('en-US')} vs ${comparison.previousValue.toLocaleString('en-US')}); the rest is not comparable`;
         }
@@ -3544,12 +3549,7 @@ export function registerProductionCoreRoutes(
         selectPostsPublishedInWindow(workspace, brand, null, dateFrom, dateTo, postInventory),
         brand.engagementRatioMode
       );
-      const commandCenter = await buildBrandCommandCenter({
-        repo,
-        workspace,
-        brand,
-        postInventory
-      });
+      const commandCenter = await buildBrandCommandCenter({ repo, workspace, brand });
       const contentIntelligence = buildBrandContentIntelligence({
         brand,
         rows: presentedTopPosts
@@ -3567,15 +3567,16 @@ export function registerProductionCoreRoutes(
           kpis: [
             {
               id: 'impressions',
-              label: 'Total Impressions',
-              value: current.impressions,
+              label: `Total ${deliveryLabel}`,
+              unit: current.deliveryUnit,
+              value: measuredTotal(current, 'impressions') ?? '—',
               deltaText: `${comparisonText}${current.paid ? ' · platform totals; ad networks excluded to avoid counting paid exposure twice' : ''}`
             },
             {
               id: 'reach',
               // Additive: one person reached on two days or two channels is counted twice.
               label: 'Daily Reach (summed)',
-              value: current.reach,
+              value: measuredTotal(current, 'reach') ?? '—',
               deltaText: `Sum of daily reach across ${platformChannelCount} channel(s); not unique people for the period${
                 excludedChannels.length > 0
                   ? ` · excludes ${excludedChannels.length} without an analytics import`
@@ -3600,8 +3601,13 @@ export function registerProductionCoreRoutes(
                       : 'Net change unavailable: no opening balance and no second observation in this window'
                   } · as of ${current.followersAsOf}`
             },
-            engagementKpi
+            engagementKpi,
+            ...Object.entries(current.deliveryTotals)
+              .filter(([unit, total]) => unit !== current.deliveryUnit && total !== null)
+              .map(([unit, value]) => ({ id: unit, unit, label: unit === 'views' ? 'Views' : 'Pageviews', value, deltaText: periodText }))
           ],
+          deliveryUnit: current.deliveryUnit,
+          deliveryTotals: current.deliveryTotals,
           series: presentDailySeries(current.series),
           dayCoverage: summarizeDayCoverage(current.series),
           interval: { dateFrom, dateTo, days: rangeDays },
@@ -3662,10 +3668,10 @@ export function registerProductionCoreRoutes(
       Boolean(channelGap?.metrics.includes(field));
     const notImportedText = `Not imported for ${targetConn.label}`;
     const metricAvailability = {
-      impressions: notImported('impressions') ? 'unavailable' : 'imported',
-      reach: notImported('reach') ? 'unavailable' : 'imported',
-      interactions: notImported('interactions') ? 'unavailable' : 'imported',
-      clicks: notImported('clicks') ? 'unavailable' : 'imported',
+      impressions: notImported('impressions') || measuredTotal(current, 'impressions') === null ? 'unavailable' : 'imported',
+      reach: notImported('reach') || (!current.providerPeriodReach && measuredTotal(current, 'reach') === null) ? 'unavailable' : 'imported',
+      interactions: notImported('interactions') || measuredTotal(current, 'interactions') === null ? 'unavailable' : 'imported',
+      clicks: notImported('clicks') || measuredTotal(current, 'clicks') === null ? 'unavailable' : 'imported',
       followers: notImported('followers') ? 'unavailable' : 'imported'
     };
     const noDailySeries =
@@ -3681,7 +3687,11 @@ export function registerProductionCoreRoutes(
         connected: true,
         network,
         networkLabel: targetConn.label,
-        accountHandle: targetConn.accountHandle,
+        accountHandle: accountFilter && accountFilter !== targetConn.accountId
+          ? accountsInWindow.find((a) => a.accountId === accountFilter)?.handle ?? null
+          : targetConn.accountHandle,
+        deliveryUnit: current.deliveryUnit,
+        deliveryTotals: current.deliveryTotals,
         connectionActive: Boolean(targetConn.connected || network === 'web'),
         accounts: accountsInWindow,
         accountFilter: (q.accountId || '').trim() || null,
@@ -3692,8 +3702,9 @@ export function registerProductionCoreRoutes(
         kpis: [
           {
             id: 'impressions',
-            label: `${targetConn.label} Impressions`,
-            value: notImported('impressions') ? '—' : current.impressions,
+            label: `${targetConn.label} ${deliveryLabel}`,
+            unit: current.deliveryUnit,
+            value: notImported('impressions') ? '—' : measuredTotal(current, 'impressions') ?? '—',
             deltaText: notImported('impressions')
               ? notImportedText
               : hasCustomRange
@@ -3716,19 +3727,19 @@ export function registerProductionCoreRoutes(
             value: notImported('reach')
               ? '—'
               : network === 'web' && current.webUniqueVisitors
-                ? current.webUniqueVisitors.value
+                ? current.webUniqueVisitors.value ?? '—'
                 : current.providerPeriodReach
                   ? current.providerPeriodReach.value
-                  : current.reach,
+                  : measuredTotal(current, 'reach') ?? '—',
             deltaText: notImported('reach')
               ? notImportedText
               : network === 'web'
                 ? current.webUniqueVisitors?.basis === 'period_distinct'
                   ? `Distinct visitors over the whole period · ${targetConn.accountHandle ?? 'website'}`
-                  : `Sum of daily visitor counts (raw events no longer cover the period) · ${targetConn.accountHandle ?? 'website'}`
+                  : `Daily visitors on ${webCov?.visitorDates.length ?? 0} measured days (full-period identities unavailable) · ${targetConn.accountHandle ?? 'website'}`
                 : current.providerPeriodReach
-                  ? `Provider period-unique reach (${current.providerPeriodReach.since} to ${current.providerPeriodReach.until}; ${current.providerPeriodReach.metric}) · summed daily reach: ${current.reach.toLocaleString('en-US')}`
-                  : `Sum of daily reach; not unique people for the period · ${targetConn.accountHandle ?? (accountsInWindow.map(describeAccount).join(', ') || 'stored history')}`
+                  ? `Provider period-unique reach (${current.providerPeriodReach.since} to ${current.providerPeriodReach.until}; ${current.providerPeriodReach.metric}) · summed daily reach: ${measuredTotal(current, 'reach')?.toLocaleString('en-US') ?? 'unavailable'}`
+                  : `Sum of daily reach on ${current.series.filter(pt => pt.measuredFields?.includes('reach')).length} of ${rangeDays} days (not unique people) · ${accountsInWindow.map(describeAccount).join(', ') || accountFilter || targetConn.accountHandle || 'stored history'}`
           },
           {
             id: 'followers',
@@ -3768,13 +3779,16 @@ export function registerProductionCoreRoutes(
         webCoverage: current.webCoverage,
         webUniqueVisitors: current.webUniqueVisitors,
         metricAvailability,
-        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice, webHistoryNotice, webDropNotice].filter(Boolean).join(' ') || null,
+        analyticsNotice: [channelGap ? channelGap.reason : null, historyNotice, webHistoryNotice, webDropNotice,
+          network === 'instagram' && (!accountFilter || accountFilter === targetConn.accountId)
+            ? instagramCoverageNotice(workspace.metricSnapshots?.[String(brand.blogId)]?.instagram)
+            : null].filter(Boolean).join(' ') || null,
         webCollection,
         topPostsBasis: 'published_in_window' as const,
         topPostsCoverage: channelPostCoverage,
         topPostsNotice: postInventoryNotice(brand, channelPostCoverage),
         topPosts: presentPostRows(
-          selectPostsPublishedInWindow(workspace, brand, network as NetworkKey, dateFrom, dateTo, postInventory),
+          selectPostsPublishedInWindow(workspace, brand, network as NetworkKey, dateFrom, dateTo, postInventory, accountFilter),
           brand.engagementRatioMode
         )
       }
@@ -3835,7 +3849,7 @@ export function registerProductionCoreRoutes(
       compareRange = { dateFrom: interval.prevDateFrom, dateTo: interval.prevDateTo };
     }
 
-    const rawDeepInventory = await repo.listPostInventory(brand.blogId, { network, limit: 2000 });
+    const rawDeepInventory = await readPostWindow(repo, brand, interval.dateFrom, interval.dateTo, network, compareRange);
     const postInventory = premergePostInventory(workspace.topPosts ?? [], rawDeepInventory);
     const data = await buildEvolutionDeepDive({
       repo,
@@ -3861,7 +3875,7 @@ export function registerProductionCoreRoutes(
       return { error: access.error };
     }
     // Figures are recomputed on every read, against the tracker's own network (#148).
-    const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+    const postInventory = await repo.listPostInventory(access.brand.blogId, { allPages: true });
     const tagIndex = indexTaggedPublications(access.owner.workspace, access.brand, postInventory);
     return {
       data: access.owner.workspace.hashtags
@@ -3908,7 +3922,7 @@ export function registerProductionCoreRoutes(
     };
     access.owner.workspace.hashtags.unshift(created);
     await repo.saveUser(access.owner);
-    const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+    const postInventory = await repo.listPostInventory(access.brand.blogId, { allPages: true });
     return { data: presentHashtagTracker(created, indexTaggedPublications(access.owner.workspace, access.brand, postInventory)) };
   });
 
@@ -4052,8 +4066,10 @@ export function registerProductionCoreRoutes(
       createdAt: new Date().toISOString(),
       status: 'READY',
       summaryMetrics: {
-        impressions: metrics.impressions,
-        reach: metrics.reach,
+        impressions: measuredTotal(metrics, 'impressions'),
+        deliveryUnit: metrics.deliveryUnit,
+        deliveryTotals: metrics.deliveryTotals,
+        reach: measuredTotal(metrics, 'reach'),
         followersDelta: metrics.followersDeltaAvailable ? metrics.followersDelta : null,
         postsPublished: metrics.postsPublished
       },
@@ -4158,6 +4174,7 @@ export function registerProductionCoreRoutes(
       brandName: brand.name,
       network,
       series: metrics.series,
+      deliveryUnit: metrics.deliveryUnit,
       accounts: network === 'brandSummary' || network === 'web' ? undefined : metrics.accounts,
       // A single provider-day channel follows the provider's calendar; everything else the brand's.
       dayTimeZone:

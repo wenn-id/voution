@@ -99,7 +99,7 @@ describe('#127 audience is one carried-forward stock for the KPI, the chart, the
     });
     const pdfText = pdf.rawPayload.toString('latin1');
     expect(pdfText).toContain('(+10)');
-    expect(pdfText).toContain(`(${TO}) Tj 120 0 Td (0) Tj 110 0 Td (0) Tj 100 0 Td (300) Tj`);
+    expect(pdfText).toContain(`(${TO}) Tj 120 0 Td (n/a) Tj 110 0 Td (n/a) Tj 100 0 Td (300) Tj`);
   });
 
   it('a known 100 before the window with no later change is an audience of 100, not 0', async () => {

@@ -46,6 +46,24 @@ const makeMeasuredPost = (
 
 describe('#138 dedicated post_inventory table survives workspace JSON trimming without cross-brand eviction', () => {
   for (const [label, makeRepo] of REPOS) {
+    it(`keeps the account archive start outside the report window (${label})`, async () => {
+      setToday(TODAY);
+      const repo = makeRepo();
+      const h = await createBrandHarness(`archive-${label.toLowerCase()}@example.com`, repo);
+      await h.mutate((_ws, brand) => {
+        brand.timezone = 'America/Los_Angeles';
+        brand.connections.instagram.connected = true;
+        brand.connections.instagram.accountId = 'ig-acct-1';
+      });
+      await repo.upsertPostInventory(h.userId, [
+        { ...makeMeasuredPost(h.blogId, 'old', '2026-09-01T12:00:00.000Z', 10, 1), accountId: 'other', contentKind: 'story' },
+        { ...makeMeasuredPost(h.blogId, 'mine', '2026-11-02T01:00:00.000Z', 10, 1), contentKind: 'story' }
+      ]);
+      const res = await h.get(`/api/v2/evolution/deep-dive?blogId=${h.blogId}&network=instagram&days=7&compare=none`);
+      expect(res.json().data.contentGroups.stories).toMatchObject({ archivedSince: '2026-11-01', summary: { count: 0 } });
+      await h.app.close();
+    });
+
     it(`persists synced rows, survives workspace.topPosts trimming, and preserves counts (${label})`, async () => {
       setToday(TODAY);
       const repo = makeRepo();
@@ -89,6 +107,10 @@ describe('#138 dedicated post_inventory table survives workspace JSON trimming w
       const tableRows = await repo.listPostInventory(h.blogId, { network: 'instagram' });
       expect(tableRows).toHaveLength(80);
       expect(tableRows.some((r) => r.providerPostId === 'ig-75')).toBe(true);
+
+      const empty = (await h.summary('network=instagram&dateFrom=2026-11-01&dateTo=2026-11-01&compare=none')).json().data;
+      expect(empty.topPosts).toEqual([]);
+      expect(empty.topPostsCoverage).toEqual([{ network: 'instagram', status: 'complete', coveredFrom: null }]);
 
       // Evolution summary reads from post_inventory: ig-75 is ranked and coverage is complete.
       const summary = (await h.summary('network=instagram&days=30')).json().data;

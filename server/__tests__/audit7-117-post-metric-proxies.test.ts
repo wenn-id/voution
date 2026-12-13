@@ -138,8 +138,8 @@ describe('audit #117: post metrics are measured or null, never proxies', () => {
     const series = await h.series();
     expect(series.reduce((s, r) => s + r.impressions, 0)).toBe(0);
     expect(series.reduce((s, r) => s + r.reach, 0)).toBe(0);
-    expect(await h.kpi('impressions')).toBe(0);
-    expect(await h.kpi('reach')).toBe(0);
+    expect(await h.kpi('impressions')).toBe('—');
+    expect(await h.kpi('reach')).toBe('—');
     await h.app.close();
   });
 

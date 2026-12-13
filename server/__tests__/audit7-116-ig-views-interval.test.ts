@@ -48,7 +48,7 @@ describe('audit #116: Instagram range views are never spread across days by reac
   });
 
   it('reach 100/100 with views 1,000 stores the range total as a snapshot and no invented 500/500 split', async () => {
-    setToday('2026-12-03T10:00:00.000Z');
+    setToday('2026-12-04T10:00:00.000Z');
     const h = await createSyncHarness('a116-a@beeloft.id', 'instagram');
     // The provider only returns the range total; per-day totals are not available in this scenario.
     await h.sync(instagram({ reach: { '2026-12-02': 100, '2026-12-03': 100 }, rangeTotal: 1000, dayViews: {} }));
@@ -61,7 +61,7 @@ describe('audit #116: Instagram range views are never spread across days by reac
   });
 
   it('uses the exact total_value of each provider day (unequal views, equal reach)', async () => {
-    setToday('2026-12-03T10:00:00.000Z');
+    setToday('2026-12-04T10:00:00.000Z');
     const h = await createSyncHarness('a116-b@beeloft.id', 'instagram');
     await h.sync(
       instagram({
@@ -81,15 +81,39 @@ describe('audit #116: Instagram range views are never spread across days by reac
   });
 
   it('without reach buckets the range total is not dumped on today', async () => {
-    setToday('2026-12-03T10:00:00.000Z');
+    setToday('2026-12-04T10:00:00.000Z');
     const h = await createSyncHarness('a116-c@beeloft.id', 'instagram');
     await h.sync(instagram({ reach: {}, rangeTotal: 1000, dayViews: {} }));
     expect(sumField(await h.series(), 'impressions')).toBe(0);
+    const dates = ['2026-12-03', '2026-12-02'];
+    for (const day of dates) {
+      expect(h.seenUrls.some(url => url.includes('metric=views') && url.includes(`until=${dayEnd(day)}`))).toBe(true);
+    }
+    expect((await h.snapshot())?.instagramDaily).toMatchObject({ pendingViews: dates, pendingInteractions: dates });
     await h.app.close();
   });
 
-  it('pages historical days across invocations and never re-requests a stored day', async () => {
-    setToday('2026-12-10T10:00:00.000Z');
+  it('ignores both combined and standalone completions from a disconnected account', async () => {
+    setToday('2026-12-04T10:00:00.000Z');
+    const h = await createSyncHarness('a116-switch@beeloft.id', 'instagram');
+    await h.sync(instagram({ reach: {}, rangeTotal: 100, dayViews: { '2026-12-03': 100 } }));
+    const user = (await h.repo.getUserById(h.userId))!;
+    user.workspace.brands.find(b => b.blogId === h.blogId)!.connections.instagram.accountId = 'new';
+    const ledger = user.workspace.metricSnapshots![String(h.blogId)].instagram!.totals;
+    const old = { ...ledger['day:2026-12-03'], accountId: 'old' };
+    ledger['day:2026-12-03'] = { ...old, metric: 'insights.views,total_interactions (total_value)' };
+    ledger['day:2026-12-02'] = { ...old, accountId: undefined };
+    ledger['interactions:2026-12-02'] = { ...old, metric: 'insights.total_interactions', unit: 'interactions' };
+    await h.repo.saveUser(user);
+    h.cred.accountId = 'new';
+    await h.sync(instagram({ reach: {}, rangeTotal: 0, dayViews: {} }));
+    const dates = ['2026-12-03', '2026-12-02'];
+    expect((await h.snapshot())?.instagramDaily).toMatchObject({ pendingViews: dates, pendingInteractions: dates });
+    await h.app.close();
+  });
+
+  it('pages historical days while refreshing recent views and retrying missing interactions', async () => {
+    setToday('2026-12-11T10:00:00.000Z');
     const h = await createSyncHarness('a116-d@beeloft.id', 'instagram');
     const reach: Record<string, number> = {};
     const dayViews: Record<string, number> = {};
@@ -112,15 +136,18 @@ describe('audit #116: Instagram range views are never spread across days by reac
     expect(rows.find((r) => r.date === '2026-12-10')?.impressions).toBe(100);
     expect(rows.find((r) => r.date === '2026-12-04')?.impressions).toBe(0); // not fetched yet, not invented
     expect(sumField(rows, 'impressions')).toBe(50 + 60 + 70 + 80 + 90 + 100);
-    expect((await h.snapshot())?.coverage).toMatchObject({ objectsObserved: 10, objectsCovered: 6 });
+    expect((await h.snapshot())?.coverage).toMatchObject({ objectsObserved: 10, objectsCovered: 0 });
 
     await h.sync(fixture);
-    expect(perDayCalls()).toBe(10); // remaining four days, nothing re-requested
+    expect(perDayCalls()).toBe(12); // remaining four days plus two recent refreshes
+    const progress = (await h.snapshot())?.instagramDaily;
+    expect(progress?.pendingInteractions).toHaveLength(10);
+    expect(progress?.pendingViews).toHaveLength(0);
     rows = await h.series();
     expect(sumField(rows, 'impressions')).toBe(550);
 
     await h.sync(fixture);
-    expect(perDayCalls()).toBe(10);
+    expect(perDayCalls()).toBe(18);
     expect(sumField(await h.series(), 'impressions')).toBe(550);
     await h.app.close();
   });

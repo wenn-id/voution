@@ -1,3 +1,5 @@
+import { fieldMeasured, importsMetric } from './metricCoverage.js';
+import { chooseUnit, peerEvidence, score } from './postEvidence.js';
 import {
   fetchWithTimeout,
   sanitizePublicHttpsUrl,
@@ -17,7 +19,7 @@ import { sendTransactionalEmail } from './mailer.js';
 import { connectedAccountKey, rowAccountKey } from './metricAccounts.js';
 import { selectPostsPublishedInWindow } from './postInventory.js';
 import { presentPostRows } from './postMetrics.js';
-import { localDateOf, shiftIsoDate } from './reportingDay.js';
+import { META_REPORTING_TIME_ZONE, localDateOf, shiftIsoDate } from './reportingDay.js';
 
 const ORGANIC_SOCIAL_NETWORKS: NetworkKey[] = [
   'instagram',
@@ -173,13 +175,6 @@ function isoWeekKey(dateStr: string): string {
   return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
 }
 
-function medianOf(values: number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-}
-
 function shortCaption(title: string | undefined): string {
   const clean = (title || '').replace(/\s+/g, ' ').trim();
   if (!clean) return 'your recent post';
@@ -219,38 +214,28 @@ export function evaluateBrandAlerts(params: {
       );
       if (channelRows.length < VIRAL_MIN_BASELINE_POSTS) continue;
 
-      const reachRows = channelRows.filter((r) => typeof r.reach === 'number' && r.reach > 0);
-      const viewRows = channelRows.filter((r) => typeof r.impressions === 'number' && r.impressions > 0);
-      const unit: 'reach' | 'views' | 'interactions' =
-        reachRows.length >= VIRAL_MIN_BASELINE_POSTS
-          ? 'reach'
-          : viewRows.length >= VIRAL_MIN_BASELINE_POSTS
-            ? 'views'
-            : 'interactions';
-      const readScore = (r: EvolutionPostRow): number | null =>
-        unit === 'reach' ? r.reach : unit === 'views' ? r.impressions : (r.interactions ?? null);
-
-      const scores = channelRows.map(readScore).filter((v): v is number => typeof v === 'number' && v > 0);
-      if (scores.length < VIRAL_MIN_BASELINE_POSTS) continue;
-      const median = medianOf(scores);
-      if (median === null || median < VIRAL_MIN_MEDIAN) continue;
-
+      const unit = chooseUnit(channelRows);
+      const { peers } = peerEvidence(channelRows, unit);
       for (const row of channelRows) {
-        const pubMs = Date.parse(row.publishedTime || `${row.publishedAt.slice(0, 10)}T12:00:00Z`);
-        if (!Number.isFinite(pubMs) || pubMs < cutoffMs) continue;
-        const score = readScore(row);
-        if (score === null || score < median * config.viralMultiplier) continue;
+        const pubMs = Date.parse(row.publishedTime ?? '');
+        const observed = Date.parse(row.observedAt ?? '');
+        if (!Number.isFinite(pubMs) || pubMs < cutoffMs || pubMs > nowMs || observed > nowMs) continue;
+        const base = peers.get(row);
+        if (!base || base.count < VIRAL_MIN_BASELINE_POSTS || base.median < VIRAL_MIN_MEDIAN) continue;
+        const median = base.median;
+        const value = score(row, unit);
+        if (value === null || value < median * config.viralMultiplier) continue;
         const dedupeKey = `viral:${row.id}`;
         if (ledger[dedupeKey]) continue;
 
-        const mult = Number((score / median).toFixed(1));
+        const mult = Number((value / median).toFixed(1));
         const label = brand.connections[net]?.label ?? net;
         out.push({
           dedupeKey,
           category: 'viral',
           network: net,
           title: `Breakout ${label} post (${mult}x median)`,
-          body: `"${shortCaption(row.title)}" hit ${score.toLocaleString('en-US')} ${unit} (${mult}x your ${Math.round(median).toLocaleString('en-US')} median). Reply to comments/DMs quickly or consider boosting while momentum is hot.`
+          body: `"${shortCaption(row.title)}" hit ${value.toLocaleString('en-US')} ${unit} (${mult}x your ${Math.round(median).toLocaleString('en-US')} median across ${base.count} comparable posts). Reply to comments/DMs quickly or consider boosting while momentum is hot.`
         });
       }
     }
@@ -260,31 +245,35 @@ export function evaluateBrandAlerts(params: {
   if (config.reachDrop && connectedSocial.length > 0) {
     const blogKey = String(brand.blogId);
     for (const net of connectedSocial) {
-      const dedupeKey = `drop:${net}:${weekKey}`;
-      if (ledger[dedupeKey]) continue;
-
       const currentAcct = connectedAccountKey(brand, net);
+      if (!currentAcct || !importsMetric(net, 'reach', currentAcct)) continue;
+      const calendar = ['instagram', 'facebook', 'threads'].includes(net) ? META_REPORTING_TIME_ZONE : timeZone;
+      const lastDay = shiftIsoDate(localDateOf(nowMs, calendar), -1);
       const rawSeries = workspace.metricsSeries?.[blogKey]?.[net] ?? [];
-      const measuredDays = rawSeries
-        .filter((pt) => {
-          if (currentAcct && rowAccountKey(pt, currentAcct, net) !== currentAcct) return false;
-          if (pt.invalid?.includes('reach')) return false;
-          if (pt.measured === false) return false;
-          return typeof pt.reach === 'number' && Number.isFinite(pt.reach);
-        })
-        .sort((a, b) => a.date.localeCompare(b.date));
-
-      if (measuredDays.length < 8) continue;
+      const byDate = new Map(rawSeries.filter(pt => rowAccountKey(pt, currentAcct, net) === currentAcct
+        && pt.date <= lastDay && fieldMeasured(pt, 'reach')).map(pt => [pt.date, pt]));
+      const measuredDays = Array.from({ length: 10 }, (_, i) => byDate.get(shiftIsoDate(lastDay, i - 9)))
+        .filter((pt): pt is NonNullable<typeof pt> => !!pt);
+      if (measuredDays.length !== 10) {
+        const latest = [...byDate.keys()].sort().at(-1);
+        const key = `health:reach:${net}:${currentAcct}:${latest ?? 'none'}`;
+        if (config.syncHealth && byDate.size >= 7 && !ledger[key]) out.push({
+          dedupeKey: key, category: 'sync_health', network: net,
+          title: `${brand.connections[net].label} reach data is incomplete`,
+          body: `Reach was measured on ${measuredDays.length} of 10 completed days through ${lastDay}. Check the account sync before comparing performance.`
+        });
+        continue;
+      }
+      const dedupeKey = `drop:${net}:${currentAcct}:${lastDay}`;
+      if (ledger[dedupeKey]) continue;
       const recent3 = measuredDays.slice(-3);
-      const prior7 = measuredDays.slice(-10, -3);
-      if (prior7.length < 5) continue;
-
+      const prior7 = measuredDays.slice(0, 7);
       const recentAvg = recent3.reduce((acc, p) => acc + p.reach, 0) / recent3.length;
       const priorAvg = prior7.reduce((acc, p) => acc + p.reach, 0) / prior7.length;
       if (priorAvg < REACH_DROP_MIN_BASELINE_AVG) continue;
 
       const dropPct = Math.round(((priorAvg - recentAvg) / priorAvg) * 100);
-      if (dropPct >= 50) {
+      if (recentAvg <= priorAvg / 2) {
         const label = brand.connections[net]?.label ?? net;
         out.push({
           dedupeKey,
