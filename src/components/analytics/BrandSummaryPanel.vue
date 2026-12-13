@@ -81,7 +81,7 @@
               <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
             </svg>
           </span>
-          <span class="bs-metric__label" :title="kpi.label">{{ shortKpiLabel(kpi) }}</span>
+          <button type="button" class="bs-metric__label" style="background:none;border:none;padding:0;cursor:pointer;text-decoration:underline dotted;text-underline-offset:4px" :title="'Inspect '+kpi.label" @click="emit('inspect',kpi.id)">{{ shortKpiLabel(kpi) }}</button>
         </dt>
         <dd class="bs-metric__value tabular-nums">
           <AnimatedNumber :value="kpi.value" />
@@ -412,6 +412,7 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  inspect: [field:string];
   retry: [];
   openPlanning: [];
   openAds: [];

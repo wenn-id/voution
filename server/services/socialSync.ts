@@ -1,3 +1,6 @@
+import { importGoogleCampaigns } from './sync/googleCampaigns.js';
+import { importTikTokCampaigns } from './sync/tiktokCampaigns.js';
+import { IncompleteImport } from './sync/adCampaignImport.js';
 import { requestPublicHttps, readBoundedBody } from '../security/publicHttps.js';
 import {
   applyStoredPostInsights,
@@ -25,7 +28,6 @@ import {
   resolveProviderCredentials,
   resolveTikTokAdsCredentials,
   returnedNumber,
-  runGoogleAdsSearchStream,
   upsertDailyPoint,
   upsertTopPosts,
   type ChannelSyncSummary,
@@ -131,7 +133,13 @@ function ensureAccountAudience(
   return snap.audience;
 }
 
-export async function syncSingleChannel(params: {
+// OAuth setup consumes a human-readable detail. Channel refreshes also need the outcome.
+export async function syncSingleChannel(params: Parameters<typeof runChannelImport>[0]): Promise<string | null> {
+  const outcome = await runChannelImport(params);
+  return outcome && typeof outcome === 'object' ? outcome.failed : outcome;
+}
+
+async function runChannelImport(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
   workspace: BeeloftDatabase;
@@ -140,7 +148,8 @@ export async function syncSingleChannel(params: {
   cred: OAuthCredentialRow;
   skipHistoricalBackfill?: boolean;
   rebackfill?: boolean;
-}): Promise<string | null> {
+  retryDates?: string[];
+}): Promise<string | {failed:string} | null> {
   const { workspace, brand, network } = params;
   const currentAccountId = connectedAccountKey(brand, network);
   const cred = await ensureFreshOAuthCredential({
@@ -165,6 +174,71 @@ export async function syncSingleChannel(params: {
   try {
     if (network === 'instagram' && (cred.accessToken.startsWith('igdirect:') || cred.accountId)) {
       const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
+
+      let dayMetricList = 'views,total_interactions';
+      const fetchDayTotal = async (d: string, requested = dayMetricList) => {
+        const bounds = resolveLocalDayBounds(d, d, META_REPORTING_TIME_ZONE);
+        const range = `since=${Date.parse(bounds.sinceIso) / 1000}&until=${Date.parse(bounds.untilExclusiveIso) / 1000}`;
+        const call = (metrics: string) =>
+          fetchWithTimeout(
+            `${graphBase}/${targetNode}/insights?metric=${metrics}&period=day&metric_type=total_value&${range}&access_token=${encodeURIComponent(rawToken)}`
+          ).catch(() => null);
+        let res = await call(requested);
+        if (res && !res.ok && requested === 'views,total_interactions') {
+          // Some accounts/API versions reject the combination; views alone is always permitted.
+          dayMetricList = 'views';
+          res = await call('views');
+        }
+        if (!res?.ok) return null;
+        const dj = (await res.json().catch(() => ({}))) as {
+          data?: Array<{ name: string; total_value?: { value?: number } }>;
+        };
+        if(!dj || typeof dj !== 'object' || 'error' in dj || !Array.isArray(dj.data) || dj.data.some(m=>!m || typeof m.name !== 'string')) return null;
+        const pick = (name: string) => {
+          const value = (dj.data ?? []).find((m) => m.name === name)?.total_value?.value;
+          return returnedNumber(value) ?? null;
+        };
+        return { d, bounds, views: pick('views'), interactions: pick('total_interactions') };
+      };
+      if (params.retryDates) {
+        const snap = getNetworkSnapshot(workspace,brand.blogId,network);
+        const pending = snap.instagramDaily;
+        if (!pending || currentAccountId !== cred.accountId) return {failed:'Pending account changed. Refresh import health.'};
+        const selected = params.retryDates.filter(d=>pending.pendingViews.includes(d)||pending.pendingInteractions.includes(d));
+        let recovered = 0;
+        for (const d of selected) {
+          const requested = [pending.pendingViews.includes(d)?'views':'',pending.pendingInteractions.includes(d)?'total_interactions':''].filter(Boolean).join(',');
+          const item = await fetchDayTotal(d,requested);
+          if (!item) continue;
+          const bounds = { kind:'range_total' as const, intervalStart:item.bounds.sinceIso,
+            intervalEnd:item.bounds.untilExclusiveIso, accountId:currentAccountId, observedAt:nowIso };
+          // Never overwrite already covered fields on a targeted retry.
+          if (item.views !== null && pending.pendingViews.includes(d)) {
+            upsertDailyPoint(workspace,brand.blogId,network,d,{impressions:item.views});
+            recordMetricTotal(snap,'day:'+d,{...bounds,metric:'insights.views',unit:'views',value:item.views});
+            pending.pendingViews=pending.pendingViews.filter(day=>day!==d);
+            recovered++;
+          }
+          if (item.interactions !== null && pending.pendingInteractions.includes(d)) {
+            upsertDailyPoint(workspace,brand.blogId,network,d,{interactions:item.interactions});
+            recordMetricTotal(snap,'interactions:'+d,{...bounds,metric:'insights.total_interactions',unit:'interactions',value:item.interactions});
+            pending.pendingInteractions=pending.pendingInteractions.filter(day=>day!==d);
+            recovered++;
+          }
+        }
+        pending.pendingDays=new Set([...pending.pendingViews,...pending.pendingInteractions]).size;
+        const missing=(snap.lastSync?.unavailable ?? []).filter(name=>!['daily views','daily interactions'].includes(name));
+        if (pending.pendingViews.length) missing.push('daily views');
+        if (pending.pendingInteractions.length) missing.push('daily interactions');
+        if (snap.coverage?.objectsObserved != null) snap.coverage.objectsCovered = Math.max(0,snap.coverage.objectsObserved-pending.pendingDays);
+        const previousFailure = snap.failureReason;
+        recordSyncStatus(snap,nowIso,missing);
+        if (!recovered) {
+          snap.failureReason = previousFailure || 'No pending fields restored';
+          return {failed: snap.failureReason};
+        }
+        return recovered+' fields restored, '+pending.pendingDays+' pending';
+      }
 
       const profRes = await fetchWithTimeout(
         `${graphBase}/${targetNode}?fields=followers_count,username,follows_count&access_token=${encodeURIComponent(rawToken)}`
@@ -353,34 +427,9 @@ export async function syncSingleChannel(params: {
       const backlog = candidates.filter(d => !recent.includes(d) && missing(d))
         .sort((a,b) => (igSnap.instagramDaily?.attempts?.[a] ?? '').localeCompare(igSnap.instagramDaily?.attempts?.[b] ?? ''));
       const pendingDays = [...recent, ...backlog].slice(0, IG_DAY_TOTAL_BUDGET);
-      let dayMetricList = 'views,total_interactions';
-      const fetchDayTotal = async (d: string) => {
-        const bounds = resolveLocalDayBounds(d, d, META_REPORTING_TIME_ZONE);
-        const range = `since=${Date.parse(bounds.sinceIso) / 1000}&until=${Date.parse(bounds.untilExclusiveIso) / 1000}`;
-        const call = (metrics: string) =>
-          fetchWithTimeout(
-            `${graphBase}/${targetNode}/insights?metric=${metrics}&period=day&metric_type=total_value&${range}&access_token=${encodeURIComponent(rawToken)}`
-          ).catch(() => null);
-        const requested = dayMetricList;
-        let res = await call(requested);
-        if (res && !res.ok && requested !== 'views') {
-          // Some accounts/API versions reject the combination; views alone is always permitted.
-          dayMetricList = 'views';
-          res = await call('views');
-        }
-        if (!res?.ok) return null;
-        const dj = (await res.json().catch(() => ({}))) as {
-          data?: Array<{ name: string; total_value?: { value?: number } }>;
-        };
-        const pick = (name: string) => {
-          const value = (dj.data ?? []).find((m) => m.name === name)?.total_value?.value;
-          return returnedNumber(value) ?? null;
-        };
-        return { d, bounds, views: pick('views'), interactions: pick('total_interactions') };
-      };
       // The first day settles which metric list the account accepts; the rest run in parallel.
       const dayResults = pendingDays.length > 0 ? [await fetchDayTotal(pendingDays[0])] : [];
-      dayResults.push(...(await Promise.all(pendingDays.slice(1).map(fetchDayTotal))));
+      dayResults.push(...(await Promise.all(pendingDays.slice(1).map(day => fetchDayTotal(day)))));
       let daysMeasured = 0;
       if (dayResults.some((row) => !row || row.views === null)) unavailable.push('daily views');
       if (dayResults.some(row => !row || row.interactions === null)) unavailable.push('daily interactions');
@@ -409,6 +458,8 @@ export async function syncSingleChannel(params: {
       const daysPending = candidates.filter(missing).length;
       const attempts = Object.fromEntries(candidates.filter(missing).map(d =>
         [d, pendingDays.includes(d) ? nowIso : igSnap.instagramDaily?.attempts?.[d] ?? '']));
+      if (!igSnap.lastCompleteAt && igSnap.lastSync?.status === 'complete' && !igSnap.instagramDaily?.pendingDays)
+        igSnap.lastCompleteAt = igSnap.lastSync.at;
       igSnap.instagramDaily = { pendingViews: candidates.filter(d => !views(d)),
         pendingInteractions: candidates.filter(d => !interactions(d)), pendingDays: daysPending, attempts };
       recordCoverage(
@@ -486,7 +537,7 @@ export async function syncSingleChannel(params: {
           'instagram',
           new Set(mediaItems.map((m) => m.id)),
           IG_MEDIA_INSIGHT_SOURCE,
-          nowIso,
+          new Date().toISOString(),
           'ext-ig-',
           igTablePosts
         );
@@ -497,6 +548,7 @@ export async function syncSingleChannel(params: {
           IG_MEDIA_INSIGHT_BUDGET
         );
         type IgMediaInsightValues = {
+          observedAt: string;
           reach: number | null;
           views: number | null;
           saved: number | null;
@@ -535,6 +587,7 @@ export async function syncSingleChannel(params: {
               const avgMs = pick('ig_reels_avg_watch_time');
               const totalMs = pick('ig_reels_video_view_total_time');
               mediaInsights.set(m.rowId, {
+                observedAt: new Date().toISOString(),
                 reach: pick('reach'),
                 views: pick('views'),
                 saved: pick('saved'),
@@ -603,7 +656,7 @@ export async function syncSingleChannel(params: {
               interactionKinds,
               followersAtSync: followers ?? null,
               source: fresh || carried ? IG_MEDIA_INSIGHT_SOURCE : 'instagram:/media (public counts only)',
-              observedAt: fresh ? nowIso : (carried?.observedAt ?? nowIso)
+              observedAt: fresh ? fresh.observedAt : (carried?.observedAt ?? nowIso)
             }
           );
         });
@@ -628,7 +681,7 @@ export async function syncSingleChannel(params: {
               ...(fresh.totalWatchTimeSec !== null ? { totalWatchTimeSec: fresh.totalWatchTimeSec } : {})
             },
             IG_MEDIA_INSIGHT_SOURCE,
-            nowIso,
+            fresh.observedAt,
             igTablePosts
           );
           if (updated) igInsightUpdates.push(updated);
@@ -735,7 +788,7 @@ export async function syncSingleChannel(params: {
                   interactionKinds: repliesVal !== null && repliesVal !== undefined ? ['replies'] : [],
                   followersAtSync: followers ?? null,
                   source: si || carriedSt ? IG_STORY_INSIGHT_SOURCE : 'instagram:/stories',
-                  observedAt: si ? nowIso : (carriedSt?.observedAt ?? nowIso)
+                  observedAt: si ? new Date().toISOString() : (carriedSt?.observedAt ?? nowIso)
                 }
               );
             });
@@ -1192,7 +1245,7 @@ export async function syncSingleChannel(params: {
                 : [],
               followersAtSync: followers ?? null,
               source: hasReactionsOrComments ? 'facebook:/{page-id}/posts' : 'facebook:/{page-id}/posts (no post insights)',
-              observedAt: nowIso
+              observedAt: new Date().toISOString()
             }
           );
         });
@@ -1289,7 +1342,7 @@ export async function syncSingleChannel(params: {
                 durationSec: typeof r.length === 'number' && Number.isFinite(r.length) ? r.length : null,
                 followersAtSync: followers ?? null,
                 source: 'facebook:/{page-id}/video_reels',
-                observedAt: nowIso
+                observedAt: new Date().toISOString()
               }
             )
           );
@@ -1429,14 +1482,16 @@ export async function syncSingleChannel(params: {
 
     if (network === 'metaAds' && cred.accountId) {
       let accountCurrency = '';
+      let reportingTimeZone:string | undefined;
       const accMetaRes = await fetchWithTimeout(
         metaGraphUrl(
-          `${encodeURIComponent(cred.accountId)}?fields=id,name,currency&access_token=${encodeURIComponent(cred.accessToken)}`,
+          `${encodeURIComponent(cred.accountId)}?fields=id,name,currency,timezone_name&access_token=${encodeURIComponent(cred.accessToken)}`,
           params.env
         )
       ).catch(() => null);
       if (accMetaRes?.ok) {
-        const accMeta = (await accMetaRes.json().catch(() => ({}))) as { currency?: string };
+        const accMeta = (await accMetaRes.json().catch(() => ({}))) as { currency?: string; timezone_name?:string };
+        reportingTimeZone=accMeta.timezone_name;
         if (typeof accMeta.currency === 'string' && accMeta.currency.trim()) {
           accountCurrency = accMeta.currency.trim().toUpperCase();
         }
@@ -1472,7 +1527,8 @@ export async function syncSingleChannel(params: {
       let insightPage: MetaAccountInsightsPage | null = (await insRes.json().catch(() => null)) as MetaAccountInsightsPage | null;
       while (insightPage) {
         insightPages += 1;
-        for (const row of insightPage.data ?? []) {
+        if (!Array.isArray(insightPage.data) || 'error' in insightPage) break;
+        for (const row of insightPage.data) {
           if (!accountCurrency && row.account_currency) {
             accountCurrency = row.account_currency.trim().toUpperCase();
           }
@@ -1543,22 +1599,35 @@ export async function syncSingleChannel(params: {
       const MAX_META_CAMPAIGN_PAGES = 10;
       // One import generation = one pass over every campaign page with one metrics window. A cursor
       // left by another day belongs to a different rolling window, so that import restarts.
+      const previousCampaigns=workspace.adCampaigns.slice();
       const storedCursor = brand.metaAdsSyncCursor ?? null;
       const cursorIsResumable = Boolean(
-        (storedCursor?.nextUrl || storedCursor?.after) &&
+        (storedCursor?.dailyUrl || storedCursor?.nextUrl || storedCursor?.after) &&
           storedCursor?.generationId &&
           storedCursor.startedAt?.slice(0, 10) === nowIso.slice(0, 10)
       );
       const savedCursor = cursorIsResumable ? storedCursor : null;
-      const generationId = savedCursor?.generationId ?? `metaads-${brand.blogId}-${nowIso}`;
+      const generationId = savedCursor?.generationId ?? randomToken("metaads", 10);
       const generationStartedAt = savedCursor?.startedAt ?? nowIso;
       if (!cursorIsResumable) brand.metaAdsStaging = [];
       const staging = (brand.metaAdsStaging ??= []);
-      const resumedFromCursor = Boolean(savedCursor?.nextUrl || savedCursor?.after);
+      const resumedFromCursor = Boolean(savedCursor);
       const campaignsSyncedPrior = resumedFromCursor ? Number(savedCursor?.syncedSoFar || 0) : 0;
       const baseCampaignsPath = `${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend,account_currency,actions,action_values}&limit=50&access_token=${encodeURIComponent(cred.accessToken)}`;
-      let nextCampUrl: string | null = savedCursor?.nextUrl
-        ? savedCursor.nextUrl
+      // Graph paging links can include the bearer token. Keep only public query parameters
+      // in the persisted cursor and bind the current credential when resuming.
+      const campaignPageUrl = (raw: string, resume = false) => {
+        const url = new URL(raw);
+        if (url.origin !== new URL(metaGraphUrl(baseCampaignsPath, params.env)).origin) {
+          throw new Error('Unexpected campaign pagination origin');
+        }
+        url.searchParams.delete('access_token');
+        url.searchParams.delete('appsecret_proof');
+        if (resume) url.searchParams.set('access_token', cred.accessToken);
+        return url.href;
+      };
+      let nextCampUrl: string | null = savedCursor?.dailyUrl ? null : savedCursor?.nextUrl
+        ? campaignPageUrl(savedCursor.nextUrl, true)
         : savedCursor?.after
           ? metaGraphUrl(`${baseCampaignsPath}&after=${encodeURIComponent(savedCursor.after)}`, params.env)
           : metaGraphUrl(baseCampaignsPath, params.env);
@@ -1611,7 +1680,11 @@ export async function syncSingleChannel(params: {
           };
         };
 
-        for (const c of cj.data ?? []) {
+        if(!Array.isArray(cj.data) || 'error' in cj || cj.data.some(c=>!c?.id)){
+          campaignsError='Invalid campaign page '+(campaignPages+1);
+          break;
+        }
+        for (const c of cj.data) {
           const stats = c.insights?.data?.[0];
           // Require provider-returned currency on Meta imports; never fabricate from brand settings
           // or default to USD when the provider omits currency.
@@ -1677,6 +1750,8 @@ export async function syncSingleChannel(params: {
                 : {}),
             blogId: brand.blogId,
             platform: 'metaAds' as const,
+            providerAccountId:currentAccountId,
+            reportingTimeZone,
             name: c.name,
             objective: c.objective || 'AWARENESS',
             status: (c.status === 'ACTIVE' ? 'ACTIVE' : 'PAUSED') as 'ACTIVE' | 'PAUSED',
@@ -1686,7 +1761,8 @@ export async function syncSingleChannel(params: {
             clicks,
             conversions,
             revenue,
-            ...(conversionDefinition ? { conversionDefinition } : {}),
+            conversionDefinition: conversionDefinition || undefined,
+            dailyCoverage: undefined,
             // The interval these figures cover, as returned by the provider with the insights row.
             metricsWindow: {
               since: stats?.date_start ?? null,
@@ -1715,7 +1791,7 @@ export async function syncSingleChannel(params: {
         const nextUrlCandidate = cj.paging?.next?.trim() || null;
         const nextAfterCursor = cj.paging?.cursors?.after?.trim() || null;
         if (nextUrlCandidate) {
-          nextCampUrl = nextUrlCandidate;
+          nextCampUrl = campaignPageUrl(nextUrlCandidate, true);
           nextAfterToken = nextAfterCursor;
         } else if (nextAfterCursor && (cj.data?.length ?? 0) > 0) {
           nextCampUrl = metaGraphUrl(
@@ -1738,14 +1814,15 @@ export async function syncSingleChannel(params: {
           ? `, ${unverifiedCurrencyCount} with unverified account currency`
           : '';
 
-      recordSyncStatus(metaSnap, nowIso, [
+      if(campaignsError || hasMoreCampaigns)recordSyncStatus(metaSnap, nowIso, [
         ...unavailable,
         ...(campaignsError ? ['campaigns'] : hasMoreCampaigns && nextCampUrl ? ['campaigns (more pages remaining)'] : [])
       ]);
       if (campaignsError) {
+        metaSnap.failureReason='Campaign page '+(campaignPages+1)+' failed';
         brand.metaAdsSyncCursor = nextCampUrl
           ? {
-              nextUrl: nextCampUrl,
+              nextUrl: campaignPageUrl(nextCampUrl),
               after: nextAfterToken ?? undefined,
               syncedSoFar: totalSyncedAcrossBatches,
               updatedAt: nowIso,
@@ -1753,11 +1830,11 @@ export async function syncSingleChannel(params: {
               startedAt: generationStartedAt
             }
           : null;
-        return `${totalImpr.toLocaleString()} ad impressions (30d: ${insightNote}), ${campaignsSynced} campaigns synced (partial: campaign sync failed with ${campaignsError}${currencyNote})`;
+        return {failed: `${insightNote}, partial: campaign sync failed with ${campaignsError}${currencyNote}`};
       }
       if (hasMoreCampaigns && nextCampUrl) {
         brand.metaAdsSyncCursor = {
-          nextUrl: nextCampUrl,
+          nextUrl: campaignPageUrl(nextCampUrl),
           after: nextAfterToken ?? undefined,
           syncedSoFar: totalSyncedAcrossBatches,
           updatedAt: nowIso,
@@ -1804,13 +1881,20 @@ export async function syncSingleChannel(params: {
         `${encodeURIComponent(cred.accountId)}/insights?level=campaign&fields=campaign_id,date_start,impressions,clicks,spend,actions,action_values,account_currency&time_increment=1&date_preset=last_30d&limit=500&access_token=${encodeURIComponent(cred.accessToken)}`,
         params.env
       );
+      if (savedCursor?.dailyUrl) {
+        campDailyUrl = campaignPageUrl(savedCursor.dailyUrl, true);
+        for (const r of generationRows) {
+          if (r.externalId && r.dailyMetrics?.length)
+            dailyByCampaign.set(r.externalId, new Map(r.dailyMetrics.map(p=>[p.date,p])));
+        }
+      }
       let campDailyPages = 0;
       let campDailySucceeded = false;
       while (campDailyUrl && campDailyPages < 4) {
         const cdRes = await fetchWithTimeout(campDailyUrl).catch(() => null);
         if (!cdRes?.ok) break;
         const cdJson = (await cdRes.json().catch(() => null)) as MetaCampaignDailyPage | null;
-        if (!cdJson || !Array.isArray(cdJson.data)) break;
+        if (!cdJson || 'error' in cdJson || !Array.isArray(cdJson.data)) break;
         campDailySucceeded = true;
         for (const row of cdJson.data) {
           const cid = row.campaign_id?.trim();
@@ -1843,9 +1927,35 @@ export async function syncSingleChannel(params: {
           });
         }
         campDailyPages += 1;
-        campDailyUrl = cdJson.paging?.next?.trim() || null;
+        const nextDaily = cdJson.paging?.next?.trim();
+        try {
+          campDailyUrl = nextDaily ? campaignPageUrl(nextDaily, true) : null;
+        } catch {
+          campDailySucceeded = false;
+          break;
+        }
       }
-      if (campDailySucceeded && dailyByCampaign.size > 0) {
+      if (campDailySucceeded && campDailyUrl && campDailyPages === 4 && insightsComplete) {
+        const dailyUrl = campaignPageUrl(campDailyUrl);
+        brand.metaAdsStaging = generationRows.map(r => ({
+          ...r, dailyMetrics: [...(dailyByCampaign.get(r.externalId ?? '')?.values() ?? [])]
+        }));
+        brand.metaAdsSyncCursor = { dailyUrl, generationId, startedAt:generationStartedAt,
+          updatedAt:nowIso, syncedSoFar:totalSyncedAcrossBatches };
+        workspace.adCampaigns = previousCampaigns;
+        recordSyncStatus(metaSnap, nowIso, [...unavailable, 'campaign daily pages remaining']);
+        return insightNote + ' - campaign daily continuation pending';
+      }
+      if (!campDailySucceeded || campDailyUrl || !insightsComplete) {
+        workspace.adCampaigns=previousCampaigns;
+        brand.metaAdsSyncCursor=null;
+        brand.metaAdsStaging=[];
+        recordSyncStatus(metaSnap,nowIso,[...unavailable,'campaigns']);
+        metaSnap.failureReason=!insightsComplete?'Account insights incomplete':'Campaign daily page '+(campDailyPages+1)+' incomplete';
+        return {failed: insightNote+' - '+metaSnap.failureReason};
+      }
+      recordSyncStatus(metaSnap,nowIso,unavailable);
+      if (dailyByCampaign.size > 0) {
         for (const r of generationRows) {
           if (!r.externalId) continue;
           const freshDays = dailyByCampaign.get(r.externalId);
@@ -1871,6 +1981,10 @@ export async function syncSingleChannel(params: {
         for (const r of generationRows) {
           if (!r.metricsWindow?.since || !r.metricsWindow?.until) {
             r.metricsWindow = { since: genSince, until: genUntil, preset: 'last_30d' };
+            if (genSince && genUntil && !r.spend && !r.clicks && !r.impressions && !dailyByCampaign.has(r.externalId ?? '')) {
+              r.dailyCoverage = [{ since:genSince, until:genUntil }];
+              r.dailyMetrics = [];
+            }
           }
         }
       }
@@ -1927,267 +2041,13 @@ export async function syncSingleChannel(params: {
         brand.connections.googleAds.accountHandle = nextHandle;
       }
 
-      const untilDate = today;
-      const sinceDate = shiftIsoDate(today, -29);
-      const microsToAmount = (raw: string | number | undefined): number => {
-        const n = returnedNumber(raw);
-        if (n === undefined) return 0;
-        return Number((n / 1_000_000).toFixed(2));
-      };
-
-      type GoogleAdsCustomerDailyRow = {
-        customer?: {
-          id?: string | number;
-          descriptiveName?: string;
-          descriptive_name?: string;
-          currencyCode?: string;
-          currency_code?: string;
-        };
-        segments?: { date?: string };
-        metrics?: {
-          impressions?: string | number;
-          clicks?: string | number;
-          interactions?: string | number;
-          costMicros?: string | number;
-          cost_micros?: string | number;
-          conversions?: string | number;
-          conversionsValue?: string | number;
-          conversions_value?: string | number;
-        };
-      };
-
-      const dailyQuery =
-        `SELECT customer.id, customer.descriptive_name, customer.currency_code, segments.date, ` +
-        `metrics.impressions, metrics.clicks, metrics.interactions, metrics.cost_micros ` +
-        `FROM customer WHERE segments.date BETWEEN '${sinceDate}' AND '${untilDate}' ORDER BY segments.date ASC`;
-
-      const dailyRes = await runGoogleAdsSearchStream<GoogleAdsCustomerDailyRow>({
-        customerId,
-        query: dailyQuery,
-        accessToken: cred.accessToken,
-        developerToken: devToken,
-        loginCustomerId: loginCustomerId || undefined,
-        env: params.env
+      const detail = await importGoogleCampaigns({
+        workspace, brand, accountId: customerId, currency: accountCurrency, now: nowIso,
+        since: shiftIsoDate(today, -29), until: today, accessToken: cred.accessToken,
+        developerToken: devToken, loginCustomerId: loginCustomerId || undefined, env: params.env
       });
-
-      if (!dailyRes.ok) {
-        if (dailyRes.status === 401 || dailyRes.status === 403) {
-          recordSyncStatus(gadsSnap, nowIso, ['impressions', 'clicks', 'interactions', 'campaigns']);
-          return `Google Ads API denied access (${dailyRes.message}; check developer token, MCC login-customer-id, or reconnect Google Ads)`;
-        }
-        return null;
-      }
-
-      let totalImpr = 0;
-      let totalClicks = 0;
-      let insightDays = 0;
-      for (const row of dailyRes.rows) {
-        const curCode = (row.customer?.currencyCode || row.customer?.currency_code || '').trim().toUpperCase();
-        if (!accountCurrency && curCode) accountCurrency = curCode;
-        const name = (row.customer?.descriptiveName || row.customer?.descriptive_name || '').trim();
-        if (name && (!brand.connections.googleAds.accountHandle || brand.connections.googleAds.accountHandle.includes('@'))) {
-          brand.connections.googleAds.accountHandle = name;
-        }
-        const date = row.segments?.date?.slice(0, 10);
-        if (!date) continue;
-        const impr = returnedNumber(row.metrics?.impressions);
-        const clicks = returnedNumber(row.metrics?.clicks);
-        const inter = returnedNumber(row.metrics?.interactions) ?? clicks;
-        const patch: { impressions?: number; clicks?: number; interactions?: number } = {};
-        if (impr !== undefined) patch.impressions = impr;
-        if (clicks !== undefined) patch.clicks = clicks;
-        if (inter !== undefined) patch.interactions = inter;
-        totalImpr += impr ?? 0;
-        totalClicks += clicks ?? 0;
-        insightDays += 1;
-        upsertDailyPoint(workspace, brand.blogId, 'googleAds', date, patch);
-      }
-
-      type GoogleAdsCampaignMetaRow = {
-        campaign?: {
-          id?: string | number;
-          name?: string;
-          status?: string;
-          advertisingChannelType?: string;
-          advertising_channel_type?: string;
-        };
-        campaignBudget?: { amountMicros?: string | number; amount_micros?: string | number };
-        campaign_budget?: { amountMicros?: string | number; amount_micros?: string | number };
-        customer?: { currencyCode?: string; currency_code?: string };
-      };
-      type GoogleAdsCampaignDailyRow = {
-        campaign?: { id?: string | number };
-        segments?: { date?: string };
-        metrics?: {
-          impressions?: string | number;
-          clicks?: string | number;
-          costMicros?: string | number;
-          cost_micros?: string | number;
-          conversions?: string | number;
-          conversionsValue?: string | number;
-          conversions_value?: string | number;
-        };
-      };
-
-      const [campMetaRes, campDailyRes] = await Promise.all([
-        runGoogleAdsSearchStream<GoogleAdsCampaignMetaRow>({
-          customerId,
-          query:
-            `SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type, ` +
-            `campaign_budget.amount_micros, customer.currency_code ` +
-            `FROM campaign WHERE campaign.status IN ('ENABLED', 'PAUSED') ORDER BY campaign.id ASC LIMIT 250`,
-          accessToken: cred.accessToken,
-          developerToken: devToken,
-          loginCustomerId: loginCustomerId || undefined,
-          env: params.env
-        }),
-        runGoogleAdsSearchStream<GoogleAdsCampaignDailyRow>({
-          customerId,
-          query:
-            `SELECT campaign.id, segments.date, metrics.impressions, metrics.clicks, ` +
-            `metrics.cost_micros, metrics.conversions, metrics.conversions_value ` +
-            `FROM campaign WHERE campaign.status IN ('ENABLED', 'PAUSED') ` +
-            `AND segments.date BETWEEN '${sinceDate}' AND '${untilDate}' ORDER BY segments.date ASC`,
-          accessToken: cred.accessToken,
-          developerToken: devToken,
-          loginCustomerId: loginCustomerId || undefined,
-          env: params.env
-        })
-      ]);
-
-      if (!campMetaRes.ok) {
-        unavailable.push('campaigns');
-        recordSyncStatus(gadsSnap, nowIso, unavailable);
-        return `${totalImpr.toLocaleString('en-US')} ad impressions (${insightDays} days, ${totalClicks.toLocaleString('en-US')} clicks); campaign sync failed (${campMetaRes.message})${partialNote(unavailable)}`;
-      }
-
-      const dailyByCampaign = new Map<
-        string,
-        Map<string, { date: string; spend: number; impressions: number; clicks: number; conversions: number; revenue: number }>
-      >();
-      if (campDailyRes.ok) {
-        for (const row of campDailyRes.rows) {
-          const cid = row.campaign?.id !== undefined ? String(row.campaign.id) : '';
-          const date = row.segments?.date?.slice(0, 10) || '';
-          if (!cid || !date) continue;
-          let byDate = dailyByCampaign.get(cid);
-          if (!byDate) {
-            byDate = new Map();
-            dailyByCampaign.set(cid, byDate);
-          }
-          const spend = microsToAmount(row.metrics?.costMicros ?? row.metrics?.cost_micros);
-          const impressions = returnedNumber(row.metrics?.impressions) ?? 0;
-          const clicks = returnedNumber(row.metrics?.clicks) ?? 0;
-          const conversions = Number((returnedNumber(row.metrics?.conversions) ?? 0).toFixed(2));
-          const revenue = Number(
-            (returnedNumber(row.metrics?.conversionsValue ?? row.metrics?.conversions_value) ?? 0).toFixed(2)
-          );
-          const prev = byDate.get(date);
-          if (prev) {
-            prev.spend = Number((prev.spend + spend).toFixed(2));
-            prev.impressions += impressions;
-            prev.clicks += clicks;
-            prev.conversions = Number((prev.conversions + conversions).toFixed(2));
-            prev.revenue = Number((prev.revenue + revenue).toFixed(2));
-          } else {
-            byDate.set(date, { date, spend, impressions, clicks, conversions, revenue });
-          }
-        }
-      } else {
-        unavailable.push('campaign daily breakdown');
-      }
-
-      const generationId = randomToken('gads', 6);
-      const seenCampaignIds = new Set<string>();
-      let campaignsSynced = 0;
-
-      for (const row of campMetaRes.rows) {
-        const c = row.campaign;
-        if (!c?.id) continue;
-        const extId = String(c.id);
-        if (seenCampaignIds.has(extId)) continue;
-        seenCampaignIds.add(extId);
-
-        const rowCurrency =
-          (row.customer?.currencyCode || row.customer?.currency_code || accountCurrency || '').trim().toUpperCase();
-        if (!accountCurrency && rowCurrency) accountCurrency = rowCurrency;
-
-        const budgetMicros =
-          row.campaignBudget?.amountMicros ??
-          row.campaignBudget?.amount_micros ??
-          row.campaign_budget?.amountMicros ??
-          row.campaign_budget?.amount_micros;
-        const dailyBudget = microsToAmount(budgetMicros);
-        const dailyMap = dailyByCampaign.get(extId);
-        const freshDaily = dailyMap
-          ? Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date))
-          : [];
-
-        const spend = Number(freshDaily.reduce((s, pt) => s + pt.spend, 0).toFixed(2));
-        const impressions = freshDaily.reduce((s, pt) => s + pt.impressions, 0);
-        const clicks = freshDaily.reduce((s, pt) => s + pt.clicks, 0);
-        const conversions = Number(freshDaily.reduce((s, pt) => s + pt.conversions, 0).toFixed(2));
-        const revenue = Number(freshDaily.reduce((s, pt) => s + pt.revenue, 0).toFixed(2));
-
-        const id = `google-${brand.blogId}-${extId}`;
-        const idx = workspace.adCampaigns.findIndex(
-          (a) =>
-            a.blogId === brand.blogId &&
-            a.platform === 'googleAds' &&
-            (a.id === id || a.externalId === extId)
-        );
-        const existing = idx >= 0 ? workspace.adCampaigns[idx] : undefined;
-
-        const mergedDaily = new Map<string, NonNullable<typeof existing>['dailyMetrics'] extends Array<infer T> | undefined ? T : never>();
-        for (const pt of existing?.dailyMetrics ?? []) mergedDaily.set(pt.date, pt);
-        for (const pt of freshDaily) mergedDaily.set(pt.date, pt);
-        const dailyMetrics = Array.from(mergedDaily.values())
-          .sort((a, b) => a.date.localeCompare(b.date))
-          .slice(-90);
-
-        const record = {
-          id,
-          externalId: extId,
-          source: 'imported' as const,
-          providerManageUrl: 'https://ads.google.com/',
-          ...(rowCurrency ? { currency: rowCurrency } : existing?.currency ? { currency: existing.currency } : {}),
-          blogId: brand.blogId,
-          platform: 'googleAds' as const,
-          name: (c.name || `Campaign ${extId}`).trim(),
-          objective: (c.advertisingChannelType || c.advertising_channel_type || 'SEARCH').trim(),
-          status: (c.status === 'ENABLED' ? 'ACTIVE' : 'PAUSED') as 'ACTIVE' | 'PAUSED',
-          dailyBudget,
-          spend,
-          impressions,
-          clicks,
-          conversions,
-          revenue,
-          conversionDefinition: 'google_ads:metrics.conversions',
-          metricsWindow: {
-            since: sinceDate,
-            until: untilDate,
-            preset: 'last_30d' as const
-          },
-          metricsAsOf: nowIso,
-          importGeneration: generationId,
-          dailyMetrics
-        };
-
-        if (idx >= 0) workspace.adCampaigns[idx] = { ...existing, ...record };
-        else workspace.adCampaigns.unshift(record);
-        campaignsSynced += 1;
-      }
-
-      brand.googleAdsImport = {
-        generationId,
-        completedAt: nowIso,
-        since: sinceDate,
-        until: untilDate,
-        preset: 'last_30d',
-        campaigns: campaignsSynced
-      };
-      recordSyncStatus(gadsSnap, nowIso, unavailable);
-      return `${totalImpr.toLocaleString('en-US')} ad impressions (${insightDays} days, ${totalClicks.toLocaleString('en-US')} clicks), ${campaignsSynced} Google Ads campaigns synced${partialNote(unavailable)}`;
+      recordSyncStatus(gadsSnap, nowIso, []);
+      return detail;
     }
 
     if (network === 'youtube') {
@@ -2270,7 +2130,7 @@ export async function syncSingleChannel(params: {
                 }>;
               };
               const posts: EvolutionPostRow[] = (vj.items ?? []).map((v) => {
-                const views = Number(v.statistics?.viewCount || 0);
+                const views = returnedNumber(v.statistics?.viewCount) ?? null;
                 const likes = Number(v.statistics?.likeCount || 0);
                 const comments = Number(v.statistics?.commentCount || 0);
                 const inter = likes + comments;
@@ -2294,7 +2154,7 @@ export async function syncSingleChannel(params: {
                   interactionKinds: ['likes', 'comments'],
                   followersAtSync: subscribers ?? null,
                   source: 'youtube:videos.statistics',
-                  observedAt: nowIso
+                  observedAt: new Date().toISOString()
                 });
               });
               syncedVideos = posts.length;
@@ -2488,7 +2348,7 @@ export async function syncSingleChannel(params: {
             interactionKinds: ['likes', 'reposts', 'replies'],
             followersAtSync: followers ?? null,
             source: 'bluesky:app.bsky.feed.getAuthorFeed',
-            observedAt: nowIso
+            observedAt: new Date().toISOString()
           });
         });
         postCount = posts.length;
@@ -2599,7 +2459,7 @@ export async function syncSingleChannel(params: {
               interactionKinds: ['likes', 'retweets', 'replies'],
               followersAtSync: followers ?? null,
               source: 'x:tweets.public_metrics',
-              observedAt: nowIso
+              observedAt: new Date().toISOString()
             });
           });
           postCount = xFirstPage.length;
@@ -2733,7 +2593,7 @@ export async function syncSingleChannel(params: {
             interactionKinds: ['likes', 'comments', 'shares'],
             followersAtSync: followers ?? null,
             source: 'tiktok:video.list',
-            observedAt: nowIso
+            observedAt: new Date().toISOString()
           });
         });
         postCount = ttFirstPage.length;
@@ -2789,17 +2649,17 @@ export async function syncSingleChannel(params: {
         'threads',
         new Set(thItems.map((p) => p.id)),
         TH_INSIGHT_SOURCE,
-        nowIso,
+        new Date().toISOString(),
         'ext-th-',
         thTablePosts
       );
       const thTargets = pickInsightTargets(
         [...thItems, ...thStoredOnly],
-        (rowId) => findStoredPost(workspace, brand.blogId, 'threads', rowId),
+        (rowId) => findStoredPost(workspace, brand.blogId, 'threads', rowId) ?? thTablePosts.find(p=>p.id===rowId),
         TH_INSIGHT_SOURCE,
         TH_INSIGHT_BUDGET
       );
-      const thInsights = new Map<string, { views: number | null; interactions: number | null }>();
+      const thInsights = new Map<string, { observedAt:string; views: number | null; interactions: number | null }>();
       await Promise.all(
         [...thItems, ...thStoredOnly]
           .filter((p) => thTargets.has(p.rowId))
@@ -2818,6 +2678,7 @@ export async function syncSingleChannel(params: {
             };
             const parts = ['likes', 'replies', 'reposts', 'quotes'].map(pick);
             thInsights.set(p.rowId, {
+              observedAt: new Date().toISOString(),
               views: pick('views'),
               interactions: parts.every((v) => v !== null) ? parts.reduce<number>((sum, v) => sum + (v ?? 0), 0) : null
             });
@@ -2845,7 +2706,7 @@ export async function syncSingleChannel(params: {
             interactions: fresh ? fresh.interactions : (carried?.interactions ?? null),
             interactionKinds: ['likes', 'replies', 'reposts', 'quotes'],
             source: fresh || carried ? TH_INSIGHT_SOURCE : 'threads:/me/threads (no insights yet)',
-            observedAt: fresh ? nowIso : (carried?.observedAt ?? nowIso)
+            observedAt: fresh ? fresh.observedAt : (carried?.observedAt ?? nowIso)
           }
         );
       });
@@ -2861,7 +2722,7 @@ export async function syncSingleChannel(params: {
           stored.id,
           { impressions: fresh.views, impressionsUnit: fresh.views === null ? null : 'views', interactions: fresh.interactions },
           TH_INSIGHT_SOURCE,
-          nowIso,
+          fresh.observedAt,
           thTablePosts
         );
         if (updated) thInsightUpdates.push(updated);
@@ -3060,7 +2921,7 @@ export async function syncSingleChannel(params: {
               impressionsUnit: 'views',
               followersAtSync: followers ?? null,
               source: 'twitch:helix/videos',
-              observedAt: nowIso
+              observedAt: new Date().toISOString()
             }
           );
         });
@@ -3238,205 +3099,12 @@ export async function syncSingleChannel(params: {
           : 'TikTok Ads analytics unavailable (configure TIKTOK_ADS_APP_ID + TIKTOK_ADS_APP_SECRET in Cloudflare secrets and reconnect TikTok Ads)';
       }
 
-      const headers = { 'Access-Token': cred.accessToken };
-      const untilDate = today;
-      const sinceDate = shiftIsoDate(today, -29);
-      let accountCurrency = '';
-
-      const advRes = await fetchWithTimeout(
-        `https://business-api.tiktok.com/open_api/v1.3/advertiser/info/?advertiser_ids=${encodeURIComponent(JSON.stringify([advertiserId]))}`,
-        { headers }
-      ).catch(() => null);
-      if (advRes?.ok) {
-        const advJson = (await advRes.json().catch(() => ({}))) as {
-          data?: { list?: Array<{ currency?: string; name?: string }> };
-        };
-        const adv = advJson.data?.list?.[0];
-        if (adv?.currency) accountCurrency = adv.currency.trim().toUpperCase();
-        if (adv?.name) brand.connections.tiktokAds.accountHandle = adv.name;
-      }
-
-      const dailyUrl = new URL('https://business-api.tiktok.com/open_api/v1.3/report/integrated/get/');
-      dailyUrl.searchParams.set('advertiser_id', advertiserId);
-      dailyUrl.searchParams.set('report_type', 'BASIC');
-      dailyUrl.searchParams.set('data_level', 'AUCTION_ADVERTISER');
-      dailyUrl.searchParams.set('dimensions', JSON.stringify(['stat_time_day']));
-      dailyUrl.searchParams.set('metrics', JSON.stringify(['impressions', 'reach', 'clicks', 'spend', 'conversion']));
-      dailyUrl.searchParams.set('start_date', sinceDate);
-      dailyUrl.searchParams.set('end_date', untilDate);
-      dailyUrl.searchParams.set('page_size', '100');
-
-      const dailyRes = await fetchWithTimeout(dailyUrl.toString(), { headers });
-      if (!dailyRes.ok) return null;
-      const dailyJson = (await dailyRes.json().catch(() => ({}))) as {
-        code?: number;
-        message?: string;
-        data?: {
-          list?: Array<{
-            dimensions?: { stat_time_day?: string };
-            metrics?: { impressions?: string; reach?: string; clicks?: string; spend?: string; conversion?: string };
-          }>;
-        };
-      };
-      if (dailyJson.code && dailyJson.code !== 0) {
-        recordSyncStatus(ttAdsSnap, nowIso, ['impressions', 'reach', 'clicks', 'interactions', 'campaigns']);
-        return `TikTok Marketing API rejected request (${dailyJson.message || `code ${dailyJson.code}`})`;
-      }
-
-      let totalImpr = 0;
-      let insightDays = 0;
-      for (const row of dailyJson.data?.list ?? []) {
-        const date = row.dimensions?.stat_time_day?.slice(0, 10);
-        if (!date) continue;
-        const impr = returnedNumber(row.metrics?.impressions);
-        const reach = returnedNumber(row.metrics?.reach);
-        const clicks = returnedNumber(row.metrics?.clicks);
-        const patch: { impressions?: number; reach?: number; clicks?: number; interactions?: number } = {};
-        if (impr !== undefined) patch.impressions = impr;
-        if (reach !== undefined) patch.reach = reach;
-        if (clicks !== undefined) {
-          patch.clicks = clicks;
-          patch.interactions = clicks;
-        }
-        totalImpr += impr ?? 0;
-        insightDays += 1;
-        upsertDailyPoint(workspace, brand.blogId, 'tiktokAds', date, patch);
-      }
-
-      const campListUrl = new URL('https://business-api.tiktok.com/open_api/v1.3/campaign/get/');
-      campListUrl.searchParams.set('advertiser_id', advertiserId);
-      campListUrl.searchParams.set('page_size', '100');
-
-      const campDailyUrl = new URL('https://business-api.tiktok.com/open_api/v1.3/report/integrated/get/');
-      campDailyUrl.searchParams.set('advertiser_id', advertiserId);
-      campDailyUrl.searchParams.set('report_type', 'BASIC');
-      campDailyUrl.searchParams.set('data_level', 'AUCTION_CAMPAIGN');
-      campDailyUrl.searchParams.set('dimensions', JSON.stringify(['campaign_id', 'stat_time_day']));
-      campDailyUrl.searchParams.set(
-        'metrics',
-        JSON.stringify(['spend', 'impressions', 'clicks', 'conversion', 'total_complete_payment_value'])
-      );
-      campDailyUrl.searchParams.set('start_date', sinceDate);
-      campDailyUrl.searchParams.set('end_date', untilDate);
-      campDailyUrl.searchParams.set('page_size', '1000');
-
-      const [campRes, campDailyRes] = await Promise.all([
-        fetchWithTimeout(campListUrl.toString(), { headers }).catch(() => null),
-        fetchWithTimeout(campDailyUrl.toString(), { headers }).catch(() => null)
-      ]);
-
-      let campaignsSynced = 0;
-      if (campRes?.ok) {
-        const campJson = (await campRes.json().catch(() => ({}))) as {
-          code?: number;
-          data?: {
-            list?: Array<{
-              campaign_id?: string;
-              campaign_name?: string;
-              objective_type?: string;
-              operation_status?: string;
-              budget?: number | string;
-            }>;
-          };
-        };
-        const dailyByCamp = new Map<
-          string,
-          Map<string, { date: string; spend: number; impressions: number; clicks: number; conversions: number; revenue: number }>
-        >();
-        if (campDailyRes?.ok) {
-          const cdJson = (await campDailyRes.json().catch(() => ({}))) as {
-            data?: {
-              list?: Array<{
-                dimensions?: { campaign_id?: string; stat_time_day?: string };
-                metrics?: {
-                  spend?: string;
-                  impressions?: string;
-                  clicks?: string;
-                  conversion?: string;
-                  total_complete_payment_value?: string;
-                };
-              }>;
-            };
-          };
-          for (const row of cdJson.data?.list ?? []) {
-            const cid = row.dimensions?.campaign_id ? String(row.dimensions.campaign_id) : '';
-            const date = row.dimensions?.stat_time_day?.slice(0, 10) || '';
-            if (!cid || !date) continue;
-            const map = dailyByCamp.get(cid) ?? new Map();
-            dailyByCamp.set(cid, map);
-            map.set(date, {
-              date,
-              spend: Number((returnedNumber(row.metrics?.spend) ?? 0).toFixed(2)),
-              impressions: returnedNumber(row.metrics?.impressions) ?? 0,
-              clicks: returnedNumber(row.metrics?.clicks) ?? 0,
-              conversions: Number((returnedNumber(row.metrics?.conversion) ?? 0).toFixed(2)),
-              revenue: Number((returnedNumber(row.metrics?.total_complete_payment_value) ?? 0).toFixed(2))
-            });
-          }
-        } else {
-          unavailable.push('campaign daily breakdown');
-        }
-
-        const generationId = randomToken('ttads', 6);
-        for (const c of campJson.data?.list ?? []) {
-          if (!c.campaign_id) continue;
-          const extId = String(c.campaign_id);
-          const freshDaily = Array.from(dailyByCamp.get(extId)?.values() ?? []).sort((a, b) =>
-            a.date.localeCompare(b.date)
-          );
-          const spend = Number(freshDaily.reduce((s, p) => s + p.spend, 0).toFixed(2));
-          const impressions = freshDaily.reduce((s, p) => s + p.impressions, 0);
-          const clicks = freshDaily.reduce((s, p) => s + p.clicks, 0);
-          const conversions = Number(freshDaily.reduce((s, p) => s + p.conversions, 0).toFixed(2));
-          const revenue = Number(freshDaily.reduce((s, p) => s + p.revenue, 0).toFixed(2));
-          const id = `tiktok-${brand.blogId}-${extId}`;
-          const idx = workspace.adCampaigns.findIndex(
-            (a) => a.blogId === brand.blogId && a.platform === 'tiktokAds' && (a.id === id || a.externalId === extId)
-          );
-          const existing = idx >= 0 ? workspace.adCampaigns[idx] : undefined;
-          const mergedDaily = new Map<string, { date: string; spend: number; impressions: number; clicks: number; conversions: number | null; revenue: number | null }>();
-          for (const pt of existing?.dailyMetrics ?? []) mergedDaily.set(pt.date, pt);
-          for (const pt of freshDaily) mergedDaily.set(pt.date, pt);
-          const record = {
-            id,
-            externalId: extId,
-            source: 'imported' as const,
-            providerManageUrl: 'https://ads.tiktok.com/',
-            ...(accountCurrency ? { currency: accountCurrency } : existing?.currency ? { currency: existing.currency } : {}),
-            blogId: brand.blogId,
-            platform: 'tiktokAds' as const,
-            name: (c.campaign_name || `Campaign ${extId}`).trim(),
-            objective: (c.objective_type || 'TRAFFIC').trim(),
-            status: (c.operation_status === 'ENABLE' ? 'ACTIVE' : 'PAUSED') as 'ACTIVE' | 'PAUSED',
-            dailyBudget: Number((returnedNumber(c.budget) ?? 0).toFixed(2)),
-            spend,
-            impressions,
-            clicks,
-            conversions,
-            revenue,
-            conversionDefinition: 'tiktok_ads:conversion',
-            metricsWindow: { since: sinceDate, until: untilDate, preset: 'last_30d' as const },
-            metricsAsOf: nowIso,
-            importGeneration: generationId,
-            dailyMetrics: Array.from(mergedDaily.values()).sort((a, b) => a.date.localeCompare(b.date)).slice(-90)
-          };
-          if (idx >= 0) workspace.adCampaigns[idx] = { ...existing, ...record };
-          else workspace.adCampaigns.unshift(record);
-          campaignsSynced += 1;
-        }
-        brand.tiktokAdsImport = {
-          generationId,
-          completedAt: nowIso,
-          since: sinceDate,
-          until: untilDate,
-          preset: 'last_30d',
-          campaigns: campaignsSynced
-        };
-      } else {
-        unavailable.push('campaigns');
-      }
-      recordSyncStatus(ttAdsSnap, nowIso, unavailable);
-      return `${totalImpr.toLocaleString('en-US')} TikTok ad impressions (${insightDays} days), ${campaignsSynced} campaigns synced${partialNote(unavailable)}`;
+      const detail = await importTikTokCampaigns({
+        workspace, brand, accountId: advertiserId, now: nowIso,
+        since: shiftIsoDate(today, -29), until: today
+      }, cred.accessToken);
+      recordSyncStatus(ttAdsSnap, nowIso, []);
+      return detail;
     }
 
     if (network === 'linkedin') {
@@ -3550,7 +3218,15 @@ export async function syncSingleChannel(params: {
       recordSyncStatus(liSnap, nowIso, liUnavailable);
       return `LinkedIn profile verified; analytics unavailable (${analyticsImportReason('linkedin')})`;
     }
-  } catch {
+  } catch (err) {
+    if (network === 'googleAds' || network === 'tiktokAds') {
+      const missing = ['campaigns', 'impressions', 'clicks', 'interactions'];
+      if (network === 'tiktokAds') missing.push('reach');
+      recordSyncStatus(getNetworkSnapshot(workspace, brand.blogId, network), nowIso, missing);
+      const reason = err instanceof IncompleteImport ? err.message : 'Invalid response or network failure';
+      getNetworkSnapshot(workspace, brand.blogId, network).failureReason = reason;
+      return { failed: reason + partialNote(missing) };
+    }
     return null;
   }
 
@@ -3572,6 +3248,7 @@ export async function syncBrandChannelMetrics(params: {
   brand: Brand;
   onlyNetwork?: NetworkKey;
   rebackfill?: boolean;
+  retryDates?: string[];
 }): Promise<ChannelSyncSummary> {
   const syncedNetworks: string[] = [];
   const skippedNetworks: string[] = [];
@@ -3612,6 +3289,9 @@ export async function syncBrandChannelMetrics(params: {
 
     const stored = await params.repo.getOAuthCredential(params.brand.blogId, conn.network);
     if (!stored?.accessToken) {
+      if (conn.network === 'googleAds' || conn.network === 'tiktokAds') {
+        recordSyncStatus(getNetworkSnapshot(params.workspace, params.brand.blogId, conn.network), nowIso, ['campaigns']);
+      }
       conn.verified = false;
       conn.authMode = 'unverified';
       skippedNetworks.push(conn.network);
@@ -3619,7 +3299,7 @@ export async function syncBrandChannelMetrics(params: {
       continue;
     }
 
-    const resultDetail = await syncSingleChannel({
+    const resultDetail = await runChannelImport({
       repo: params.repo,
       env: params.env,
       workspace: params.workspace,
@@ -3627,10 +3307,21 @@ export async function syncBrandChannelMetrics(params: {
       network: conn.network,
       cred: stored,
       skipHistoricalBackfill,
+      retryDates: params.retryDates,
       rebackfill: params.rebackfill
     });
 
-    if (resultDetail) {
+    if (resultDetail && typeof resultDetail === 'object') {
+      skippedNetworks.push(conn.network);
+      details[conn.network] = resultDetail.failed;
+    } else if (resultDetail) {
+      const snapshot = params.workspace.metricSnapshots?.[String(params.brand.blogId)]?.[conn.network];
+      if ((conn.network === 'googleAds' || conn.network === 'tiktokAds') && snapshot?.lastSync?.status === 'partial') {
+        skippedNetworks.push(conn.network);
+        partialNetworks.push(conn.network);
+        details[conn.network] = resultDetail;
+        continue;
+      }
       conn.verified = true;
       conn.lastSync = nowIso;
       syncedNetworks.push(conn.network);
@@ -3639,6 +3330,9 @@ export async function syncBrandChannelMetrics(params: {
       if (status && status.at >= nowIso && status.status === 'partial') partialNetworks.push(conn.network);
     } else {
       skippedNetworks.push(conn.network);
+      const failed = getNetworkSnapshot(params.workspace,params.brand.blogId,conn.network);
+      recordSyncStatus(failed,nowIso,['provider']);
+      failed.failureReason='Provider request failed. Check account access.';
       details[conn.network] = 'Upstream API did not return stats (check token scope or expiry).';
     }
   }

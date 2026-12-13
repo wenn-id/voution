@@ -88,6 +88,7 @@ export function beginMetricAccount(
 
   stampUnattributedRows(workspace, brand.blogId, network, prev || UNATTRIBUTED_ACCOUNT);
   if (prev && prev !== next) {
+    resetImportState(brand, network);
     const prevRecord = list.find((a) => a.accountId === prev);
     if (prevRecord) {
       if (!prevRecord.endedAt) prevRecord.endedAt = nowIso;
@@ -101,6 +102,8 @@ export function beginMetricAccount(
       delete snap.instagramDaily;
       delete snap.coverage;
       delete snap.lastSync;
+      delete snap.lastCompleteAt;
+      delete snap.failureReason;
       delete snap.audience;
       delete snap.postInventory;
     }
@@ -123,6 +126,9 @@ export function endMetricAccount(workspace: BeeloftDatabase, brand: Brand, netwo
   const conn = brand.connections[network];
   const prev = typeof conn?.accountId === 'string' ? conn.accountId.trim() : '';
   stampUnattributedRows(workspace, brand.blogId, network, prev || UNATTRIBUTED_ACCOUNT);
+  const snapshots = workspace.metricSnapshots?.[String(brand.blogId)];
+  if (snapshots) delete snapshots[network];
+  resetImportState(brand, network);
   if (!prev) return;
   const list = accountList(workspace, brand.blogId, network);
   const record = list.find((a) => a.accountId === prev);
@@ -132,4 +138,14 @@ export function endMetricAccount(workspace: BeeloftDatabase, brand: Brand, netwo
   } else {
     list.push({ accountId: prev, handle: conn?.accountHandle ?? null, firstSeenAt: nowIso, endedAt: nowIso });
   }
+}
+
+function resetImportState(brand: Brand, network: NetworkKey): void {
+  if (network === 'metaAds') {
+    delete brand.metaAdsStaging;
+    delete brand.metaAdsSyncCursor;
+    delete brand.metaAdsImport;
+  }
+  if (network === 'googleAds') delete brand.googleAdsImport;
+  if (network === 'tiktokAds') delete brand.tiktokAdsImport;
 }

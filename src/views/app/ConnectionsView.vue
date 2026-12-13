@@ -603,7 +603,10 @@ async function syncConnectedNow(): Promise<void> {
     if (synced.length > 0) {
       const notes = synced.map((n) => (res.data.details?.[n] ? `${n} (${res.data.details[n]})` : n)).join(', ');
       savedBanner.value = `Synced live metrics for: ${notes}.`;
-    } else {
+    }
+    if (res.data.skippedNetworks.length) {
+      errBanner.value = res.data.skippedNetworks.map(n => n + ' - ' + (res.data.details?.[n] || 'No data imported')).join(' / ');
+    } else if (!synced.length) {
       errBanner.value =
         'No verified real accounts synced yet. Authenticate a social channel with OAuth2/API credentials or verify your website tracker first.';
     }

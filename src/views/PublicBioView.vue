@@ -83,6 +83,19 @@ async function fetchBio(): Promise<void> {
     const res = await apiRequest<{ data: SmartLink; tracking?: { visitorId: string; sessionId: string } }>(
       `/api/v2/public/smart-links/${encodeURIComponent(slug)}${qs ? `?${qs}` : ''}`
     );
+    // A merchant opts into the handoff by setting voution_session=auto on an HTTPS destination.
+    // No identifier is added to ordinary links and the visitor ID never leaves this site.
+    if(res.tracking?.sessionId){
+      for(const button of res.data.buttons){
+        try{
+          const url=new URL(button.url);
+          if(url.protocol==='https:' && url.searchParams.get('voution_session')==='auto'){
+            url.searchParams.set('voution_session',res.tracking.sessionId);
+            button.url=url.toString();
+          }
+        }catch{ /* SmartLinkBio already disables malformed links. */ }
+      }
+    }
     smartLink.value = res.data;
     if (res.tracking) {
       visit.value.visitorId = res.tracking.visitorId;
@@ -105,6 +118,7 @@ function recordButtonClick(btn: SmartLinkButton): void {
       visitorId: visit.value.visitorId,
       sessionId: visit.value.sessionId,
       utmSource: visit.value.utmSource,
+      utmContent:new URLSearchParams(window.location.search).get('utm_content'),
       utmMedium: visit.value.utmMedium,
       referrer: visit.value.referrer
     }),

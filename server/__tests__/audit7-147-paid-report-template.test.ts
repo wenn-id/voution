@@ -205,7 +205,9 @@ describe('Analytics audit #34 (#147): the paid report template delivers paid met
       const pdf = await pdfText(h, monthly.id);
       expect(pdf).toContain('Executive Performance Summary');
       expect(pdf).toContain('9876');
-      expect(pdf).toContain('Not included in this report: Top Performing Posts, Channel Breakdown.');
+      expect(pdf).toContain('Channel Breakdown');
+      expect(pdf).toContain('Metric coverage');
+      expect(pdf).toContain('Not included in this report: Top Performing Posts.');
     });
   }
 });

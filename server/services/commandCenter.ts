@@ -1,3 +1,4 @@
+import { resolveSafeTimeZone } from './timezone.js';
 import type {
   ActionBriefItem,
   BeeloftDatabase,
@@ -11,6 +12,7 @@ import type {
   PlatformRepository
 } from '../types.js';
 import { computeCanonicalBrandMetrics, measuredTotal } from './analyticsMetrics.js';
+import { validateSlot } from './analyticsEvidence.js';
 import { peerEvidence } from './postEvidence.js';
 import { inferContentKind, postingSlots, resolveLocalDayAndHour } from './contentInsights.js';
 import { readPostWindow, selectPostsPublishedInWindow } from './postInventory.js';
@@ -228,7 +230,7 @@ export async function buildBrandCommandCenter(params: {
 }): Promise<BrandCommandCenter> {
   const { repo, workspace, brand } = params;
   const nowMs = params.nowMs ?? Date.now();
-  const timeZone = brand.timezone || 'UTC';
+  const timeZone = resolveSafeTimeZone(brand.timezone);
   const bounds = computeMonthBounds(timeZone, nowMs);
   const goals = normalizeMonthlyGoals(brand.monthlyGoals);
   const lookbackStart = shiftIsoDate(bounds.today, -29);
@@ -330,6 +332,7 @@ export async function buildBrandCommandCenter(params: {
   );
 
   const { bestSlot, bestCell, scoredItems, scoreUnit } = postingSlots(recentRows, timeZone);
+  let validation:ReturnType<typeof validateSlot> | undefined;
   let nextBestSlot: BrandCommandCenter['nextBestSlot'] = null;
   if (bestSlot && bestCell) {
     const { dayOfWeek: day, hourBlock: block } = bestCell;
@@ -340,10 +343,11 @@ export async function buildBrandCommandCenter(params: {
       counts.set(row.network, (counts.get(row.network) ?? 0) + 1);
     }
     const [network, n] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0] ?? [preferredComposerNetwork(brand), 0];
+    validation=validateSlot(recentRows.filter(r=>r.network===network),scoreUnit,timeZone,day,block);
     nextBestSlot = {
       network, dayLabel: bestSlot.dayLabel, hourRange: bestSlot.hourRange, sampleCount: bestSlot.count,
       avgScore: bestSlot.avgScore, scoreUnit,
-      localDateTime: n >= 3 && bestSlot.avgScore > 0 ? computeNextUpcomingLocalSlot(day, block, timeZone, nowMs) : null
+      localDateTime: validation.supported && n >= 3 && bestSlot.avgScore > 0 ? computeNextUpcomingLocalSlot(day, block, timeZone, nowMs) : null
     };
   }
 
@@ -384,12 +388,12 @@ export async function buildBrandCommandCenter(params: {
       category: 'winner',
       title: `Repeat your ${multiplier}x winning ${formatName.toLowerCase()} angle`,
       detail: `"${hook}" reached ${bestItem.score.toLocaleString('en-US')} ${scoreUnit} on ${brand.connections[bestItem.row.network]?.label ?? bestItem.row.network}. Turn this topic into a fresh sequel.`,
-      evidence: `${multiplier}x median of ${bestItem.count} comparable posts`,
+      evidence: `${multiplier}x median of ${bestItem.count} comparable posts. Observed results may not repeat.`,
       cta: {
         kind: 'planner',
         label: 'Remix in Planner',
         network: composerNet,
-        suggestedLocalTime: nextBestSlot?.localDateTime ?? undefined,
+        suggestedLocalTime: nextBestSlot?.network === composerNet ? nextBestSlot.localDateTime ?? undefined : undefined,
         aiPrompt: `Create a fresh ${formatName} follow-up for ${composerNet} inspired by our top performing post: "${hook}". Keep a strong opening hook and clear call to action.`,
         sourcePostId: bestItem.row.id
       }
@@ -420,14 +424,14 @@ export async function buildBrandCommandCenter(params: {
   }
 
   // 4. Best posting slot opportunity
-  if (nextBestSlot?.localDateTime && actionBrief.length < 4) {
+  if (validation?.supported && nextBestSlot?.localDateTime && actionBrief.length < 4) {
     actionBrief.push({
       id: `timing-${nextBestSlot.dayLabel}-${nextBestSlot.hourRange}`,
       priority: 'medium',
       category: 'timing',
       title: `Queue your next post for ${nextBestSlot.dayLabel} ${nextBestSlot.hourRange}`,
       detail: `Posts published in this window averaged ${nextBestSlot.avgScore.toLocaleString('en-US')} ${nextBestSlot.scoreUnit} (${timeZone}).`,
-      evidence: `n=${nextBestSlot.sampleCount} ${nextBestSlot.sampleCount === 1 ? 'post' : 'posts'}${nextBestSlot.sampleCount < 3 ? ' · small sample' : ''}`,
+      evidence: `Later weeks, n=${validation.sample}. Median lift ${validation.lift?.toFixed(1)}% over other slots. Range ${validation.spread?.map(n=>n.toFixed(1)+'%').join(' to ')}. Observational only.`,
       cta: {
         kind: 'planner',
         label: `Book ${nextBestSlot.dayLabel} slot`,
@@ -448,12 +452,12 @@ export async function buildBrandCommandCenter(params: {
       category: 'consistency',
       title: 'No social posts published in the last 7 days',
       detail: 'Keep your audience warm by queuing at least 1 post or reel for this week.',
-      evidence: '0 posts in last 7d',
+      evidence: '0 posts seen in 7 days. A partial sync can hide posts.',
       cta: {
         kind: 'planner',
         label: 'Create post now',
         network: defaultNet,
-        suggestedLocalTime: nextBestSlot?.localDateTime ?? undefined,
+        suggestedLocalTime: nextBestSlot?.network === defaultNet ? nextBestSlot.localDateTime ?? undefined : undefined,
         aiPrompt: `Create a quick, engaging ${defaultNet} update for ${brand.name} to re-engage followers this week.`
       }
     });

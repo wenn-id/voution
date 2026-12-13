@@ -298,6 +298,7 @@ export interface CanonicalBrandMetrics {
   /** Accounts contributing to `latestFollowers`, and how many of them have a known baseline. */
   followersAccounts: number;
   followersDeltaAccounts: number;
+  deltaEvidence?: {account:string; dates:string[]}[];
   /**
    * Engagement by explicit metric set. Organic social, paid and website are never mixed: each ratio
    * pairs its own interactions with its own denominator. A set is null when no such network is selected.
@@ -377,6 +378,7 @@ export interface CanonicalBrandMetrics {
    * Ensures like-for-like period comparisons never pair two different accounts on the same channel.
    */
   impressionsByAccountDay: Record<string, Record<string, number>>;
+  webDays?: DailyMetricPoint[];
 }
 
 /**
@@ -699,6 +701,7 @@ export async function computeCanonicalBrandMetrics(params: {
   let latestFollowers = 0;
   let followersAsOf: string | null = null;
   let followersAccounts = 0;
+  const deltaEvidence: {account:string; dates:string[]}[] = [];
   let followersDeltaAccounts = 0;
   let webVisitorsLatestDay: { date: string; visitors: number } | null = null;
   // Carried-forward audience stock per account: observations (date ascending) and the last day the
@@ -838,6 +841,7 @@ export async function computeCanonicalBrandMetrics(params: {
         followersDelta += last.value - baseline.value;
         followersDeltaAvailable = true;
         followersDeltaAccounts += 1;
+        deltaEvidence.push({account:net+'/'+accountKey,dates:inWindowObs.map(p=>p.date)});
       }
     }
     cleanChannelPts.sort((a, b) => a.date.localeCompare(b.date));
@@ -1045,7 +1049,7 @@ export async function computeCanonicalBrandMetrics(params: {
     followersObserved,
     followersDeltaAvailable,
     followersAccounts,
-    followersDeltaAccounts,
+    followersDeltaAccounts, deltaEvidence,
     engagement: {
       mode: engagementMode,
       organicSocial:
@@ -1079,6 +1083,7 @@ export async function computeCanonicalBrandMetrics(params: {
     dayConvention: describeDayConvention(brand, selectedNetworks),
     webCoverage: liveWeb.coverage,
     impressionsByNetworkDay,
+    webDays: liveWebSeries,
     impressionsByAccountDay
   };
 }

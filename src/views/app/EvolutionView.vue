@@ -549,7 +549,11 @@
             <button type="button" class="bm-sync-banner__close" aria-label="Dismiss error" @click="errorMsg = ''">✕</button>
           </div>
 
+          <AnalyticsReview v-if="store.activeBlogId" ref="review" :key="[store.activeBlogId,activeSection,days].join('-')"
+            :blog-id="store.activeBlogId" :network="activeSection" :days="days" @refresh="loadSummary" />
+
           <EvolutionDeepDive
+            @inspect="review?.inspect($event)"
             v-if="deepDive"
             :key="store.activeBlogId + ':' + activeSection"
             :data="deepDive"
@@ -616,6 +620,7 @@
           />
 
           <BrandSummaryPanel
+            @inspect="review?.inspect($event)"
             v-else-if="summary"
             :summary="summary"
             :connected-channels="isBrandSummary ? connectedChannels : []"
@@ -655,6 +660,7 @@ import BrandSummaryPanel from '@/components/analytics/BrandSummaryPanel.vue';
 import EvolutionDeepDive from '@/components/analytics/EvolutionDeepDive.vue';
 import TiltSurface from '@/components/common/motion/TiltSurface.vue';
 import { useAppStore } from '@/stores/appStore';
+import AnalyticsReview from '@/components/analytics/AnalyticsReview.vue';
 import { apiRequest } from '@/services/api';
 import { createLatestRequestGuard } from '@/utils/latestRequest';
 
@@ -701,6 +707,7 @@ const socialChannels: NetworkKey[] = [
 
 const adChannels: NetworkKey[] = ['metaAds', 'googleAds', 'tiktokAds'];
 
+const review = ref<InstanceType<typeof AnalyticsReview>>();
 const days = ref(30);
 const compare = ref<'previous' | 'none'>('previous');
 const loading = ref(true);

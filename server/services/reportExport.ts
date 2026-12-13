@@ -115,7 +115,7 @@ function buildToUnicodeCMap(codeUnits: Set<number>): string {
   ].join('\n');
 }
 
-/** Number of most recent daily rows a report document renders (and therefore archives). */
+/** Number of rows in the first-page preview. The archive keeps every day. */
 export const REPORT_DAILY_ROW_LIMIT = 12;
 
 /**
@@ -123,7 +123,7 @@ export const REPORT_DAILY_ROW_LIMIT = 12;
  * the archived document can never combine two database states.
  */
 export function snapshotReportDailyRows(series: DailyMetricPoint[]): ReportArchiveDailyRow[] {
-  return series.slice(-REPORT_DAILY_ROW_LIMIT).map((pt) => ({
+  return series.map((pt) => ({
     date: pt.date,
     impressions: fieldMeasured(pt, 'impressions') ? pt.impressions : null,
     reach: fieldMeasured(pt, 'reach') ? pt.reach : null,
@@ -220,7 +220,11 @@ export function buildReportPdfBytes(params: {
   // generation). The brand KPI box and the brand daily table are not drawn under a paid template:
   // they mix organic channels into a campaign review.
   const sections = report.sections;
-  if (isPaidLayout(sections)) {
+  if (report.templateId==='reconciliation') {
+    lines.push(drawTextLine({font:'F2',size:14,x:48,y:600,text:'Provider comparison'}));
+    lines.push(drawTextLine({font:'F1',size:10,x:48,y:574,text:'See the dated comparison and reasons on the following pages.'}));
+    if(report.originalReportId)lines.push(drawTextLine({font:'F1',size:10,x:48,y:550,text:'Original report '+report.originalReportId}));
+  } else if (isPaidLayout(sections)) {
     let y = 612;
     const text = (font: 'F1' | 'F2', size: number, x: number, value: string) =>
       lines.push(drawTextLine({ font, size, x, y, text: value }));
@@ -363,7 +367,7 @@ export function buildReportPdfBytes(params: {
     const archivedRows = Array.isArray(report.dailyRows) ? report.dailyRows : null;
     const series = (archivedRows ?? []).slice(-REPORT_DAILY_ROW_LIMIT);
     lines.push('0.094 0.086 0.082 rg');
-    lines.push(drawTextLine({ font: 'F2', size: 12, x: 48, y: 492, text: 'Recent Daily Telemetry Breakdown' }));
+    lines.push(drawTextLine({ font: 'F2', size: 12, x: 48, y: 492, text: archivedRows && archivedRows.length>REPORT_DAILY_ROW_LIMIT ? (sections?.some(s=>s.name===SECTION_DAILY) && report.calculationVersion ? 'Daily excerpt (last 12 days). Full interval follows.' : 'Daily excerpt (last 12 days)') : 'Recent Daily Telemetry Breakdown' }));
     lines.push('0.898 0.875 0.839 RG 0.8 w');
     lines.push('48 484 m 564 484 l S');
 
@@ -426,6 +430,38 @@ export function buildReportPdfBytes(params: {
   lines.push(drawTextLine({ font: 'F1', size: 9, x: 48, y: 50, text: footerNote }));
   lines.push(drawTextLine({ font: 'F1', size: 9, x: 460, y: 50, text: `Report ID: ${report.id}` }));
 
+  // Prepare all page streams before the fonts so the Unicode map covers every appendix.
+  const appendices:string[]=[];
+  const append=(title:string, rows:string[])=>{
+    let page:string[]=[];
+    let y=0;
+    const finish=()=>{if(page.length)appendices.push(page.join('\n')+'\n');};
+    for(const row of rows){
+      const parts=row.replace(/[\r\n\t]/g,' ').match(/.{1,76}/gu) ?? [''];
+      for (const part of parts){
+        if(y<58){
+          finish();
+          page=[drawTextLine({font:'F2',size:14,x:44,y:740,text:title}),
+            drawTextLine({font:'F1',size:9,x:44,y:716,text:report.dateFrom+' to '+report.dateTo+'  |  Calculation '+report.calculationVersion+'  |  Page '+(appendices.length+2)})];
+          y=680;
+        }
+        page.push(drawTextLine({font:'F1',size:8,x:44,y,text:part}));
+        y-=13;
+      }
+      y-=5;
+    }
+    finish();
+  };
+  if(report.calculationVersion){
+    if((report.dailyRows?.length??0)>REPORT_DAILY_ROW_LIMIT && sections?.some(s=>s.name===SECTION_DAILY)){
+      append('Full daily interval',report.dailyRows!.map(r=>
+        `${r.date} | ${unit} ${r.impressions??'n/a'} | reach ${r.reach??'n/a'} | followers ${r.followers??'n/a'} | clicks ${r.clicks??'n/a'}`));
+    }
+    for(const section of sections??[]){
+      if(section.status!=='included'||!section.rows.length)continue;
+      append(section.name,[...(section.reason?[section.reason]:[]),...section.rows.map(row=>row.label+' | '+row.value)]);
+    }
+  }
   const streamContent = lines.join('\n') + '\n';
   const enc = new TextEncoder();
   const streamByteLen = enc.encode(streamContent).byteLength;
@@ -487,7 +523,13 @@ export function buildReportPdfBytes(params: {
   const infoId = addObj(`<< /Title ${infoTitle} /Author ${infoAuthor} /Creator (Voution) >>`);
 
   objects[0] = '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n';
-  objects[1] = '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n';
+  const pageRefs=['3 0 R'];
+  for(const stream of appendices){
+    const data=addObj(`<< /Length ${enc.encode(stream).byteLength} >>\nstream\n${stream}endstream`);
+    const page=addObj(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << ${fontResourceEntries.join(' ')} >> >> /Contents ${data} 0 R >>`);
+    pageRefs.push(page+' 0 R');
+  }
+  objects[1] = `2 0 obj\n<< /Type /Pages /Kids [${pageRefs.join(' ')}] /Count ${pageRefs.length} >>\nendobj\n`;
   objects[2] = `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << ${fontResourceEntries.join(' ')} >> >> /Contents ${contentId} 0 R >>\nendobj\n`;
 
   const chunks: string[] = ['%PDF-1.4\n%\xE2\xE3\xCF\xD3\n'];
@@ -523,6 +565,7 @@ function escapeCsvCell(val: string | number): string {
 }
 
 export function buildMetricsCsv(params: {
+  definitions?:string;
   brandName: string;
   network: string;
   series: DailyMetricPoint[];
@@ -535,7 +578,7 @@ export function buildMetricsCsv(params: {
   const unit = params.deliveryUnit ?? 'impressions';
   const extra = DELIVERY_UNITS.filter((key) => key !== unit && params.series.some((pt) => pt.deliveries?.[key] != null));
   const rows = [
-    ['date', 'brand', 'channel', unit, 'reach', 'followers', 'interactions', 'clicks', 'account', 'followers_as_of', 'web_visitors', 'date_timezone', 'web_source', ...extra].join(',')
+    ['date', 'brand', 'channel', unit, 'reach', 'followers', 'interactions', 'clicks', 'account', 'followers_as_of', 'web_visitors', 'date_timezone', 'web_source', ...extra,...(params.definitions?['metric_definitions']:[])].join(',')
   ];
   const blocks: Array<{ account: string; series: DailyMetricPoint[] }> = params.accounts
     ? params.accounts.map((a) => ({
@@ -574,7 +617,8 @@ export function buildMetricsCsv(params: {
         escapeCsvCell(params.dayTimeZone ?? ''),
         // raw | finalized | partial | legacy_snapshot; visitors are blank where identities are not retained.
         escapeCsvCell(pt.webSource ?? ''),
-        ...extra.map((key) => pt.deliveries?.[key] ?? '')
+        ...extra.map((key) => pt.deliveries?.[key] ?? ''),
+        ...(params.definitions?[escapeCsvCell(rows.length===1?params.definitions:'')]:[])
       ].join(',')
     );
   }

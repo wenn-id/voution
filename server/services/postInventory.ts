@@ -1,3 +1,4 @@
+import { checkpoint, dueCheckpoint } from './analyticsEvidence.js';
 import type { PostInventoryDepth, PlatformRepository, BeeloftDatabase, Brand, EvolutionPostRow, NetworkKey, PostDeliveryResult, PostInventoryState } from '../types.js';
 import { connectedAccountKey, UNATTRIBUTED_ACCOUNT } from './metricAccounts.js';
 import { getNetworkSnapshot } from './metricSnapshots.js';
@@ -243,6 +244,14 @@ export function mergePostRowPair(prev: EvolutionPostRow, incoming: EvolutionPost
     ? prev
     : incoming;
   const merged: EvolutionPostRow = { ...base };
+  if(prev.checkpoints || incoming.checkpoints) {
+    merged.checkpoints = {...prev.checkpoints};
+    for (const key of ['24h','7d'] as const) {
+      const candidate=incoming.checkpoints?.[key];
+      const old=merged.checkpoints[key];
+      if(candidate && (!old || candidate.observedAt<old.observedAt)) merged.checkpoints[key]=candidate;
+    }
+  }
   for (const [field, value] of Object.entries(carried)) {
     if (value !== undefined) (merged as unknown as Record<string, unknown>)[field] = value;
   }
@@ -583,7 +592,7 @@ export function storedPostsAwaitingInsights(
   const allRows = mergePostInventoryRows(workspace.topPosts, extraPosts);
   for (const row of allRows) {
     if (row.blogId !== blogId || row.network !== network) continue;
-    if (row.metricsSource === insightSource) continue;
+    if (row.metricsSource === insightSource && !dueCheckpoint(row, Date.parse(nowIso))) continue;
     const pid = providerPostIdOf(row);
     if (!pid || fetchedProviderIds.has(pid)) continue;
     if (postInstant(row) < boundary) continue;
@@ -621,13 +630,14 @@ export function applyStoredPostInsights(
   );
   if (row) {
     Object.assign(row, patch, { metricsSource: insightSource, observedAt: nowIso });
+    Object.assign(row,checkpoint(row));
     return row;
   }
   const tableRow = extraPosts?.find(
     (r) => r.blogId === blogId && r.network === network && providerPostIdOf(r) === providerPostId
   );
   if (!tableRow) return null;
-  return { ...tableRow, ...patch, metricsSource: insightSource, observedAt: nowIso };
+  return checkpoint({ ...tableRow, ...patch, metricsSource: insightSource, observedAt: nowIso });
 }
 
 /** Continuation of a Meta-style `paging` object, reduced to its pagination parameters (no token). */
@@ -839,8 +849,7 @@ export function countPublicationsInRange(
         if (r.status !== 'PUBLISHED') continue;
         if (!inRange(brandDayOfTimestamp(r.attemptedAt, timeZone))) continue;
         const candidates = [
-          ...(r.providerPostId ? [`${r.network}|pid:${r.providerPostId}`] : []),
-          `${r.network}|at:${r.attemptedAt}`,
+          r.providerPostId ? `${r.network}|pid:${r.providerPostId}` : `${r.network}|at:${r.attemptedAt}`,
           `${r.network}|planner:${p.id}`
         ];
         if (resolve(candidates).isNew) {

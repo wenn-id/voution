@@ -1,3 +1,4 @@
+import { campaignWarnings, readCampaign, revenueBasis } from './adCampaignMetrics.js';
 import { isImportedAdCampaign } from './socialSync.js';
 import type { AdCampaign, BeeloftDatabase, Brand, ReportSectionSnapshot, ReportTemplate } from '../types.js';
 
@@ -12,16 +13,14 @@ export const SECTION_DAILY = 'Daily Evolution Curve';
 export const SECTION_CAMPAIGN_SPEND = 'Campaign Spend & ROAS';
 
 /** Sections the document can render from stored, same-window facts. */
-const SUPPORTED_SECTIONS = new Set([SECTION_BRAND_KPIS, SECTION_DAILY, SECTION_CAMPAIGN_SPEND]);
+const SUPPORTED_SECTIONS = new Set([SECTION_BRAND_KPIS, SECTION_DAILY, SECTION_CAMPAIGN_SPEND,'Top Performing Posts','Top Posts','Channel Breakdown','Metric coverage']);
 
 /** Why a section the catalogue names cannot be part of the document. */
 const UNSUPPORTED_REASONS: Record<string, string> = {
   'Ad Groups & Keywords': 'ad group figures are stored without a date window or currency',
   'SmartLink Clicks': 'no per-SmartLink click total is stored for a date window',
   'Web Attribution': 'no UTM session attribution total is stored for a date window',
-  'Top Performing Posts': 'post rankings are not rendered in the PDF yet',
-  'Top Posts': 'post rankings are not rendered in the PDF yet',
-  'Channel Breakdown': 'per-channel totals are not rendered in the PDF yet'
+
 };
 
 export function sectionSupport(name: string): { name: string; supported: boolean; reason: string | null } {
@@ -49,13 +48,7 @@ function plural(n: number, one: string, many: string): string {
   return `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
 }
 
-/**
- * Spend, clicks, revenue and ROAS of the campaigns whose own reporting window is exactly the
- * report's window. Campaign figures are provider totals of one fixed window (there are no daily
- * campaign rows), so a campaign measured over other dates cannot be re-cut to the report's dates:
- * it is left out and counted, never added in. Amounts are grouped per currency and never summed
- * across currencies; ROAS only covers campaigns whose purchase value was reported.
- */
+// Reports and the Advertising table must use the same validated, date-scoped rows.
 export function resolveCampaignSpendSection(params: {
   workspace: BeeloftDatabase;
   brand: Brand;
@@ -78,25 +71,17 @@ export function resolveCampaignSpendSection(params: {
       windowUnknown += 1;
       continue;
     }
-    // Only rows of the completed import are current (rows of a running or superseded one are not).
-    if (c.platform === 'metaAds' && c.importGeneration !== brand.metaAdsImport?.generationId) {
-      notCurrent += 1;
-      continue;
-    }
-    if (c.platform === 'googleAds' && c.importGeneration !== brand.googleAdsImport?.generationId) {
-      notCurrent += 1;
-      continue;
-    }
-    if (c.platform === 'tiktokAds' && c.importGeneration !== brand.tiktokAdsImport?.generationId) {
-      notCurrent += 1;
-      continue;
-    }
-    if (c.metricsWindow.since !== dateFrom || c.metricsWindow.until !== dateTo) {
+    const measured = readCampaign(workspace, brand, c, { dateFrom, dateTo, preset: 'custom' });
+    if (measured.metricsStatus === 'window_mismatch') {
       const key = `${c.metricsWindow.since} to ${c.metricsWindow.until}`;
       otherWindows.set(key, (otherWindows.get(key) ?? 0) + 1);
       continue;
     }
-    eligible.push(c);
+    if (measured.metricsStatus !== 'current') {
+      notCurrent += 1;
+      continue;
+    }
+    eligible.push(measured);
   }
 
   const excluded: string[] = [];
@@ -106,14 +91,15 @@ export function resolveCampaignSpendSection(params: {
   if (windowUnknown > 0) excluded.push(`${plural(windowUnknown, 'campaign has', 'campaigns have')} no known date window`);
   if (notCurrent > 0) excluded.push(`${plural(notCurrent, 'campaign is', 'campaigns are')} from an unfinished or superseded import`);
   if (local > 0) excluded.push(`${plural(local, 'locally created campaign has', 'locally created campaigns have')} no measured figures`);
-  const excludedNote = excluded.length > 0 ? `Left out: ${excluded.join('; ')}.` : null;
+  const warnings = campaignWarnings(workspace, brand);
+  const excludedNote = [...warnings, ...(excluded.length ? [`Left out: ${excluded.join('; ')}.`] : [])].join(' ') || null;
 
   if (eligible.length === 0) {
     return {
       name: SECTION_CAMPAIGN_SPEND,
       status: 'unavailable',
       reason:
-        campaigns.length === 0
+        campaigns.length === 0 && !warnings.length
           ? 'No ad campaigns are stored for this brand.'
           : `No campaign was measured over ${dateFrom} to ${dateTo}. ${excludedNote ?? ''}`.trim(),
       rows: [],
@@ -132,6 +118,7 @@ export function resolveCampaignSpendSection(params: {
       conversions: number;
       conversionCampaigns: number;
       revenue: number;
+      bases: Set<string>;
       revenueSpend: number;
       revenueCampaigns: number;
       campaigns: number;
@@ -147,6 +134,7 @@ export function resolveCampaignSpendSection(params: {
       conversions: 0,
       conversionCampaigns: 0,
       revenue: 0,
+      bases: new Set<string>(),
       revenueSpend: 0,
       revenueCampaigns: 0,
       campaigns: 0
@@ -162,6 +150,7 @@ export function resolveCampaignSpendSection(params: {
       bucket.conversionCampaigns += 1;
     }
     if (conversionsMeasured && c.revenue !== null) {
+      bucket.bases.add(revenueBasis(c));
       bucket.revenue += c.revenue;
       bucket.revenueSpend += c.spend;
       bucket.revenueCampaigns += 1;
@@ -178,7 +167,7 @@ export function resolveCampaignSpendSection(params: {
       clicks: b.clicks,
       conversions: b.conversionCampaigns > 0 ? b.conversions : null,
       revenue: b.revenueCampaigns > 0 ? b.revenue : null,
-      roas: b.revenueCampaigns > 0 && b.revenueSpend > 0 ? b.revenue / b.revenueSpend : null,
+      roas: b.bases.size === 1 && b.currency && b.revenueSpend > 0 ? b.revenue / b.revenueSpend : null,
       campaigns: b.campaigns,
       revenueCampaigns: b.revenueCampaigns
     }));
@@ -194,7 +183,7 @@ export function resolveCampaignSpendSection(params: {
       label: `ROAS${scope}`,
       value:
         b.roas === null
-          ? 'n/a (no purchase value reported)'
+          ? b.revenueCampaigns ? 'n/a (check currency, spend and attribution windows)' : 'n/a (no purchase value reported)'
           : `${b.roas.toFixed(2)}x${b.revenueCampaigns < b.campaigns ? ` (${b.revenueCampaigns} of ${b.campaigns} campaigns report revenue)` : ''}`
     });
   }
@@ -214,13 +203,21 @@ export function resolveCampaignSpendSection(params: {
  * document prints; the others carry the reason they are missing.
  */
 export function resolveReportSections(params: {
+  evidence?:ReturnType<typeof import("./analyticsReview.js").reportEvidence>;
   template: Pick<ReportTemplate, 'sections'>;
   workspace: BeeloftDatabase;
   brand: Brand;
   dateFrom: string;
   dateTo: string;
 }): ReportSectionSnapshot[] {
-  return params.template.sections.map((name) => {
+  const names=[...params.template.sections];
+  if(params.evidence && !names.includes(SECTION_CAMPAIGN_SPEND) && !names.includes('Metric coverage'))names.push('Metric coverage');
+  return names.map((name) => {
+    const rows=name==='Channel Breakdown'?params.evidence?.channels:
+      name==='Top Performing Posts'||name==='Top Posts'?params.evidence?.top:
+      name==='Metric coverage'?params.evidence?.coverage:undefined;
+    if(rows)return {name,status:rows.length?'included' as const:'unavailable' as const,
+      reason:!rows.length?'No measured rows for this period':name.startsWith('Top ')?'Up to ten posts ranked by measured reach':null,rows};
     if (name === SECTION_CAMPAIGN_SPEND) return resolveCampaignSpendSection(params);
     const support = sectionSupport(name);
     return support.supported

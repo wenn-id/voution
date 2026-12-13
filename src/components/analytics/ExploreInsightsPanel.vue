@@ -58,13 +58,18 @@
                 <template v-if="(data.bestSlot.count ?? 0) < 3"> · Small sample</template>
               </span>
             </div>
+            <p v-if="data.timingEvidence?.sample" class="dd-muted">
+              Later weeks, {{ data.timingEvidence.sample }} posts. Median lift {{ data.timingEvidence.lift?.toFixed(1) }}%
+              against other slots at 24 hours. Range {{ data.timingEvidence.spread?.map(n=>n.toFixed(1)+'%').join(' to ') }}.
+            </p>
+            <p v-else class="dd-muted">Scheduling advice needs comparable posts in later weeks.</p>
             <strong>{{ data.bestSlot.dayLabel }} {{ data.bestSlot.hourRange }}</strong>
             <div class="dd-insights__best-foot">
               <span class="dd-muted">
                 Avg. {{ data.scoreUnit }} {{ metric(data.bestSlot.avgScore) }} based on {{ metric(data.bestSlot.count) }} {{ data.bestSlot.count === 1 ? 'post' : 'posts' }}
               </span>
               <button
-                v-if="blogId && data.bestSlot.count >= 3 && data.bestSlot.avgScore > 0"
+                v-if="blogId && data.timingEvidence?.supported && data.bestSlot.count >= 3 && data.bestSlot.avgScore > 0"
                 type="button"
                 class="dd-insights__action-btn"
                 @click="scheduleBestSlot"

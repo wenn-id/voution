@@ -1,3 +1,5 @@
+import { metricFacts, comparisons, CALCULATION_VERSION } from './analyticsReview.js';
+import { readCampaign, campaignWarnings } from './adCampaignMetrics.js';
 import { validDailyBudget } from '../security/brandAccess.js';
 import { enforceRateLimit, type AuthContext } from '../security/authGuard.js';
 import {
@@ -1003,6 +1005,9 @@ export async function handleMcpJsonRpc(params: {
           paidSeparate: current.paid ?? null,
           comparison,
           unavailableChannels: current.unavailable,
+          metricDefinitions:metricFacts(current,access.owner.workspace,access.brand,'brandSummary'),
+          calculationVersion:CALCULATION_VERSION,
+          comparisons:comparisons(current,previous,'brandSummary'),
           postsInWindow: presentedPosts.length,
           topPostsCoverage: describePostInventoryCoverage(
             access.owner.workspace, access.brand, POST_INVENTORY_NETWORKS, interval.dateFrom, postInventory
@@ -1216,15 +1221,23 @@ export async function handleMcpJsonRpc(params: {
       const platformFilter = typeof args.platform === 'string' ? args.platform.trim() : '';
       const campaigns = access.owner.workspace.adCampaigns
         .filter((c) => c.blogId === access.brand.blogId && (!platformFilter || c.platform === platformFilter))
+        .map(c => readCampaign(access.owner.workspace, access.brand, c))
         .map((c) => ({
           id: c.id,
           blogId: c.blogId,
           platform: c.platform,
+          metricsStatus: c.metricsStatus,
+          metricsAsOf: c.metricsAsOf,
+          metricsWindow: c.metricsWindow,
+          conversionValue: c.conversionValue,
+          conversionDefinition: c.conversionDefinition,
+          revenueDefinition: c.revenueDefinition,
+          attributionWindow: c.attributionWindow,
           name: c.name,
           objective: c.objective,
           status: c.status,
           source: c.source || 'local',
-          currency: c.currency || access.brand.currency,
+          currency: c.currency || null,
           dailyBudget: c.dailyBudget,
           spend: c.spend,
           impressions: c.impressions,
@@ -1243,7 +1256,7 @@ export async function handleMcpJsonRpc(params: {
         authMethod: auth.authMethod,
         detail: `Returned ${campaigns.length} ad campaign(s)`
       });
-      return rpcResult(req.id, toolOk({ ok: true, blogId: access.brand.blogId, count: campaigns.length, campaigns }), negotiatedProto);
+      return rpcResult(req.id, toolOk({ ok: true, blogId: access.brand.blogId, count: campaigns.length, campaigns, warnings: campaignWarnings(access.owner.workspace, access.brand, platformFilter) }), negotiatedProto);
     }
 
     if (toolName === 'list_reports') {

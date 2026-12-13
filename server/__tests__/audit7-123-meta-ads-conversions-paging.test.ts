@@ -9,6 +9,7 @@ function metaAds(opts: {
   pageTwo?: Array<{ date_start: string; impressions?: string }> | 'fail';
 }): FixtureHandler {
   return (url) => {
+    if (url.includes('/insights?level=campaign')) return { data: [] };
     if (url.includes('/campaigns?fields=')) return { data: opts.campaigns };
     if (url.includes('insights-page-2')) {
       if (opts.pageTwo === 'fail') return jsonResponse({ error: { message: 'temporarily unavailable' } }, 500);

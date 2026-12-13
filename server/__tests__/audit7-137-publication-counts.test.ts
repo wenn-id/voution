@@ -210,6 +210,12 @@ describe('audit #137: published posts are counted from receipts and the dated pr
       plannerDeliveries: 1,
       importedOnly: 0
     });
+    fresh.workspace.plannerPosts.push({
+      ...base, id: 'p2', deliveryResults: [{ ...receipt, providerPostId: 'ig-56' }]
+    });
+    expect(countPublicationsInRange(fresh.workspace, blogId, '2026-12-01', '2026-12-01', 'UTC')).toEqual({
+      publications: 2, plannerPosts: 2, plannerDeliveries: 2, importedOnly: 0
+    });
     expect(countPublicationsInRange(fresh.workspace, blogId, '2026-11-01', '2026-11-30', 'UTC').publications).toBe(0);
     await app.close();
   });

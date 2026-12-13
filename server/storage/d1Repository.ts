@@ -113,6 +113,7 @@ interface HydratedChunkState {
     plannerPosts: string[];
     deletedPosts: string[];
     inboxThreads: string[];
+    reportsHistory: string[];
   };
   threadMessages?: Map<string, string[]>;
 }
@@ -133,7 +134,7 @@ function resolveRequestedCollections(options?: UserHydrationOptions): Set<Chunke
   const mode = options?.chunks ?? 'all';
   if (mode === 'none') return new Set();
   if (mode === 'all') {
-    return new Set(['plannerPosts', 'deletedPosts', 'inboxThreads', 'threadMessages']);
+    return new Set(['plannerPosts', 'deletedPosts', 'inboxThreads', 'reportsHistory', 'threadMessages']);
   }
   const set = new Set<ChunkedCollectionKey>(mode);
   if (set.has('threadMessages')) {
@@ -317,6 +318,7 @@ const SCHEMA_STATEMENTS = [
     event_name TEXT NOT NULL,
     utm_source TEXT,
     utm_medium TEXT,
+    utm_content TEXT,
     referrer TEXT,
     country_code TEXT,
     country_name TEXT,
@@ -1047,10 +1049,15 @@ export class D1PlatformRepository implements PlatformRepository {
       const schemaCheck = await this.db
         .prepare(
           `SELECT COUNT(*) AS cnt,
+           (SELECT COUNT(*) FROM pragma_table_info('web_events') WHERE name='utm_content') AS content_column,
+           (SELECT COUNT(*) FROM pragma_table_info('web_events')) AS event_columns,
            (SELECT pk FROM pragma_table_info('scheduled_posts') WHERE name = 'user_id') AS scope_pk
            FROM sqlite_master WHERE type = 'table' AND name IN (${tableListSql})`
         )
-        .first<{ cnt: number; scope_pk: number | null }>();
+        .first<{ cnt: number; scope_pk: number | null; content_column:number; event_columns:number }>();
+      if(schemaCheck?.event_columns && !schemaCheck.content_column) {
+        await this.db.prepare('ALTER TABLE web_events ADD COLUMN utm_content TEXT').run();
+      }
       if (Number(schemaCheck?.cnt ?? 0) < REQUIRED_SCHEMA_TABLES.length) {
         await this.db.batch(SCHEMA_STATEMENTS.map((sql) => this.db.prepare(sql)));
       }
@@ -1128,28 +1135,29 @@ export class D1PlatformRepository implements PlatformRepository {
         HYDRATED_CHUNK_STATE.set(user, {
           wasChunked: true,
           hydratedCollections: new Set(),
-          collections: { plannerPosts: [], deletedPosts: [], inboxThreads: [] },
+          collections: { plannerPosts: [], deletedPosts: [], inboxThreads: [], reportsHistory: [] },
           threadMessages: undefined
         });
       } else {
         HYDRATED_CHUNK_STATE.set(user, {
           wasChunked: false,
-          hydratedCollections: new Set(['plannerPosts', 'deletedPosts', 'inboxThreads', 'threadMessages']),
-          collections: { plannerPosts: [], deletedPosts: [], inboxThreads: [] },
+          hydratedCollections: new Set(['plannerPosts', 'deletedPosts', 'inboxThreads', 'reportsHistory', 'threadMessages']),
+          collections: { plannerPosts: [], deletedPosts: [], inboxThreads: [], reportsHistory: [] },
           threadMessages: undefined
         });
       }
       return user;
     }
 
-    const collectionTargets = (['plannerPosts', 'deletedPosts', 'inboxThreads'] as const).filter((col) =>
+    const collectionTargets = (['plannerPosts', 'deletedPosts', 'inboxThreads', 'reportsHistory'] as const).filter((col) =>
       requested.has(col)
     );
     const byCollection = new Map<string, unknown[]>();
     const rawCollectionChunks: HydratedChunkState['collections'] = {
       plannerPosts: [],
       deletedPosts: [],
-      inboxThreads: []
+      inboxThreads: [],
+      reportsHistory: []
     };
     let lastCollection = '';
     let lastChunkIndex = -1;
@@ -1157,7 +1165,7 @@ export class D1PlatformRepository implements PlatformRepository {
 
     if (collectionTargets.length > 0) {
       const colFilterSql =
-        collectionTargets.length === 3
+        collectionTargets.length === 4
           ? ''
           : `AND collection IN (${collectionTargets.map((c) => `'${c}'`).join(', ')})`;
 
@@ -1186,7 +1194,8 @@ export class D1PlatformRepository implements PlatformRepository {
           if (
             lastCollection === 'plannerPosts' ||
             lastCollection === 'deletedPosts' ||
-            lastCollection === 'inboxThreads'
+            lastCollection === 'inboxThreads' ||
+            lastCollection === 'reportsHistory'
           ) {
             rawCollectionChunks[lastCollection].push(rawJson);
           }
@@ -1214,6 +1223,11 @@ export class D1PlatformRepository implements PlatformRepository {
         threadMessages: undefined
       });
       return user;
+    }
+
+    // Older workspaces retain inline archives until the first fully hydrated save.
+    if (requested.has('reportsHistory') && byCollection.has('reportsHistory')) {
+      user.workspace.reportsHistory = byCollection.get('reportsHistory') as UserAccountRow['workspace']['reportsHistory'];
     }
 
     if (requested.has('plannerPosts')) {
@@ -2639,7 +2653,7 @@ export class D1PlatformRepository implements PlatformRepository {
         if (collection[i]?.blogId === blogId) collection.splice(i, 1);
       }
     }
-    for (const map of [ws.metricsSeries, ws.metricSnapshots, ws.metricAccounts, ws.aiReplyConfigs]) {
+    for (const map of [ws.metricsSeries, ws.metricSnapshots, ws.conversionOrders, ws.metricAccounts, ws.aiReplyConfigs]) {
       if (map) delete map[String(blogId)];
     }
     ws.teamMembers = ws.teamMembers.filter(member => {
@@ -2782,6 +2796,7 @@ export class D1PlatformRepository implements PlatformRepository {
     const emailLower = user.email.trim().toLowerCase();
     const prevChunkState = HYDRATED_CHUNK_STATE.get(user);
     const fullChunkSync = !prevChunkState || !prevChunkState.wasChunked;
+    const manageReports = fullChunkSync || prevChunkState.hydratedCollections.has('reportsHistory');
     const managePlannerPosts = fullChunkSync || prevChunkState.hydratedCollections.has('plannerPosts');
     const manageDeletedPosts = fullChunkSync || prevChunkState.hydratedCollections.has('deletedPosts');
     const manageInboxThreads = fullChunkSync || prevChunkState.hydratedCollections.has('inboxThreads');
@@ -2789,6 +2804,7 @@ export class D1PlatformRepository implements PlatformRepository {
 
     // Offload unbounded growing collections (plannerPosts, deletedPosts, inboxThreads headers,
     // and ordered per-thread message pages) into bounded child rows, packing only hydrated collections.
+    const reportChunks = manageReports ? packCollectionChunks(user.workspace.reportsHistory ?? []) : [];
     const plannerChunks = managePlannerPosts ? packCollectionChunks(user.workspace.plannerPosts ?? []) : [];
     const deletedPostChunks = manageDeletedPosts ? packCollectionChunks(user.workspace.deletedPosts ?? []) : [];
     const threadHeaders = manageInboxThreads
@@ -2827,6 +2843,7 @@ export class D1PlatformRepository implements PlatformRepository {
       plannerPosts: [],
       deletedPosts: [],
       inboxThreads: [],
+      reportsHistory: manageReports ? [] : user.workspace.reportsHistory,
       _chunkedCollections: true
     };
     const workspaceJson = JSON.stringify(workspaceForUserRow);
@@ -3046,7 +3063,7 @@ export class D1PlatformRepository implements PlatformRepository {
       );
     }
     const writeCollectionChunksDelta = (
-      collection: 'plannerPosts' | 'deletedPosts' | 'inboxThreads',
+      collection: keyof HydratedChunkState['collections'],
       chunks: string[]
     ) => {
       const prevChunks = fullChunkSync ? null : prevChunkState?.collections[collection] ?? [];
@@ -3076,6 +3093,7 @@ export class D1PlatformRepository implements PlatformRepository {
         );
       }
     };
+    if (manageReports) writeCollectionChunksDelta('reportsHistory', reportChunks);
     if (managePlannerPosts) writeCollectionChunksDelta('plannerPosts', plannerChunks);
     if (manageDeletedPosts) writeCollectionChunksDelta('deletedPosts', deletedPostChunks);
     if (manageInboxThreads) writeCollectionChunksDelta('inboxThreads', inboxChunks);
@@ -3319,9 +3337,10 @@ export class D1PlatformRepository implements PlatformRepository {
     HYDRATED_CHUNK_STATE.set(user, {
       wasChunked: true,
       hydratedCollections: fullChunkSync
-        ? new Set(['plannerPosts', 'deletedPosts', 'inboxThreads', 'threadMessages'])
+        ? new Set(['plannerPosts', 'deletedPosts', 'inboxThreads', 'reportsHistory', 'threadMessages'])
         : new Set(prevChunkState.hydratedCollections),
       collections: {
+        reportsHistory: manageReports ? reportChunks : prevChunkState?.collections.reportsHistory ?? [],
         plannerPosts: managePlannerPosts ? plannerChunks : prevChunkState?.collections.plannerPosts ?? [],
         deletedPosts: manageDeletedPosts ? deletedPostChunks : prevChunkState?.collections.deletedPosts ?? [],
         inboxThreads: manageInboxThreads ? inboxChunks : prevChunkState?.collections.inboxThreads ?? []
@@ -3648,8 +3667,8 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare(
         `INSERT INTO web_events (
           id, blog_id, visitor_id, session_id, event_type, path, event_name,
-          utm_source, utm_medium, referrer, country_code, country_name, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          utm_source, utm_medium, utm_content, referrer, country_code, country_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         ev.id,
@@ -3661,6 +3680,7 @@ export class D1PlatformRepository implements PlatformRepository {
         ev.eventName,
         ev.utmSource,
         ev.utmMedium,
+        ev.utmContent ?? null,
         ev.referrer,
         ev.countryCode,
         ev.countryName,
@@ -3675,8 +3695,8 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare(
         `INSERT INTO web_events (
           id, blog_id, visitor_id, session_id, event_type, path, event_name,
-          utm_source, utm_medium, referrer, country_code, country_name, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          utm_source, utm_medium, utm_content, referrer, country_code, country_name, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO NOTHING
         RETURNING id`
       )
@@ -3690,6 +3710,7 @@ export class D1PlatformRepository implements PlatformRepository {
         ev.eventName,
         ev.utmSource,
         ev.utmMedium,
+        ev.utmContent ?? null,
         ev.referrer,
         ev.countryCode,
         ev.countryName,
@@ -3713,13 +3734,13 @@ export class D1PlatformRepository implements PlatformRepository {
     return Boolean(row?.hit);
   }
 
-  async listWebEventsSince(blogId: number, sinceIso: string, limit = 500): Promise<WebEventRow[]> {
+  async listWebEventsSince(blogId: number, sinceIso: string, limit = 500, untilExclusive = "9999-12-31T23:59:59.999Z"): Promise<WebEventRow[]> {
     await this.ensureReady();
     const res = await this.db
       .prepare(
-        `SELECT * FROM web_events WHERE blog_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT ?`
+        `SELECT * FROM web_events WHERE blog_id = ? AND created_at >= ? AND created_at < ? ORDER BY created_at DESC LIMIT ?`
       )
-      .bind(blogId, sinceIso, limit)
+      .bind(blogId, sinceIso, untilExclusive, limit)
       .all<Record<string, unknown>>();
     return res.results.map(mapWebEventRow);
   }
@@ -5964,6 +5985,7 @@ function mapWebEventRow(r: Record<string, unknown>): WebEventRow {
     path: String(r.path),
     eventName: String(r.event_name),
     utmSource: r.utm_source ? String(r.utm_source) : null,
+    utmContent: r.utm_content ? String(r.utm_content) : null,
     utmMedium: r.utm_medium ? String(r.utm_medium) : null,
     referrer: r.referrer ? String(r.referrer) : null,
     countryCode: r.country_code ? String(r.country_code) : null,

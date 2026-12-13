@@ -96,23 +96,34 @@
       <template v-else>
         <dl class="bm-scorecard" aria-label="Advertising performance">
           <div class="bm-kpi-card">
-            <dt class="bm-kpi-card__label">Total Spend</dt>
+            <dt class="bm-kpi-card__label"><button type="button" aria-controls="ad-method" :aria-expanded="inspecting==='Total Spend'" @click="inspecting=inspecting==='Total Spend'?'':'Total Spend'">Total Spend</button></dt>
             <dd class="bm-kpi-card__value tabular-nums">{{ totalSpendDisplay }}</dd>
           </div>
           <div class="bm-kpi-card">
-            <dt class="bm-kpi-card__label">Impressions</dt>
-            <dd class="bm-kpi-card__value tabular-nums">{{ totals.impressions.toLocaleString() }}</dd>
+            <dt class="bm-kpi-card__label"><button type="button" aria-controls="ad-method" :aria-expanded="inspecting==='Impressions'" @click="inspecting=inspecting==='Impressions'?'':'Impressions'">Impressions</button></dt>
+            <dd class="bm-kpi-card__value tabular-nums">{{ adTotals?.available === false ? '—' : totals.impressions.toLocaleString() }}</dd>
           </div>
           <div class="bm-kpi-card">
-            <dt class="bm-kpi-card__label">Average CPC</dt>
+            <dt class="bm-kpi-card__label"><button type="button" aria-controls="ad-method" :aria-expanded="inspecting==='Average CPC'" @click="inspecting=inspecting==='Average CPC'?'':'Average CPC'">Average CPC</button></dt>
             <dd class="bm-kpi-card__value tabular-nums">{{ avgCpcDisplay }}</dd>
           </div>
           <div class="bm-kpi-card">
-            <dt class="bm-kpi-card__label">Blended ROAS</dt>
+            <dt class="bm-kpi-card__label"><button type="button" aria-controls="ad-method" :aria-expanded="inspecting==='Blended ROAS'" @click="inspecting=inspecting==='Blended ROAS'?'':'Blended ROAS'">Blended ROAS</button></dt>
             <dd class="bm-kpi-card__value tabular-nums">{{ blendedRoas }}</dd>
           </div>
         </dl>
-        <p v-for="note in metricsWindowNotes" :key="note" class="bm-obj-text">{{ note }}</p>
+        <section v-if="inspecting && adTotals" id="ad-method" class="bm-card" style="padding:16px">
+          <strong>{{ inspecting }} inputs</strong>
+          <p v-if="inspecting==='Impressions'">Sum of impressions for included campaigns. Repeated displays count separately.</p>
+          <p v-else-if="inspecting==='Total Spend'">Sum of included campaign costs in each original currency.</p>
+          <p v-else-if="inspecting==='Average CPC'">Spend divided by measured clicks in the same currency and window.</p>
+          <p v-else>Purchase revenue divided by spend on campaigns reporting purchase values. A missing value excludes that campaign from both totals.</p>
+          <p v-for="r in adTotals.spendByCurrency" :key="r.currency||'unknown'">{{r.currency||'Unknown currency'}} / Spend {{r.spend}} / Clicks {{r.clicks}} / Revenue {{r.revenue??'unavailable'}} / Covered spend {{r.revenueSpend??'unavailable'}} / {{r.revenueCampaigns}} of {{r.campaigns}} campaigns with purchase values</p>
+          <details><summary>Campaign sources and exclusions</summary>
+            <p v-for="c in campaigns" :key="c.id">{{c.name}} / {{c.platform}} / {{c.providerAccountId||'Account unknown'}} / {{c.reportingTimeZone||'Ad account calendar'}} / {{c.metricsStatus}} / Last read {{fmtDay(c.metricsAsOf??null)}} / {{c.dailyMetrics?.filter(d=> d.date >= (c.metricsWindow?.since||'') && d.date <= (c.metricsWindow?.until||'9999')).length??0}} stored days / {{c.attributionWindow||'Attribution window unknown'}}</p>
+          </details>
+        </section>
+        <p v-for="note in metricsWindowNotes"  :key="note" class="bm-obj-text">{{ note }}</p>
 
         <!-- Tab 1: Campaigns -->
         <template v-if="activeTab === 'campaigns'">
@@ -120,8 +131,8 @@
             v-if="campaigns.length === 0"
             kind="empty"
             badge-text="No campaigns"
-            title="Ad account connected, zero campaigns logged yet"
-            description="Create a campaign entry to monitor daily budget, spend, and ROAS."
+            :title="adTotals?.warnings?.length ? 'Campaign data unavailable' : 'Ad account connected, zero campaigns logged yet'"
+            :description="adTotals?.warnings?.length ? 'Retry the account sync to load campaign data.' : 'Create a campaign entry to monitor daily budget, spend, and ROAS.'"
             action-label="+ New campaign"
             @action="modalOpen = true"
           />
@@ -158,10 +169,10 @@
                     </BmBadge>
                   </td>
                   <td class="tabular-nums">{{ formatCampaignMoney(c.dailyBudget, c.currency) }}</td>
-                  <td class="tabular-nums">{{ formatCampaignMoney(c.spend, c.currency) }}</td>
-                  <td class="tabular-nums">{{ c.clicks.toLocaleString() }}</td>
+                  <td class="tabular-nums">{{ c.spend == null ? '—' : formatCampaignMoney(c.spend, c.currency) }}</td>
+                  <td class="tabular-nums">{{ c.clicks?.toLocaleString() ?? '—' }}</td>
                   <td class="tabular-nums" :title="c.conversionDefinition || undefined">{{ c.conversions ?? '—' }}</td>
-                  <td class="tabular-nums">{{ formatRoas(c.roas) }}</td>
+                  <td class="tabular-nums" :title="[c.revenueDefinition, c.attributionWindow].filter(Boolean).join(' · ')">{{ formatRoas(c.roas) }}</td>
                   <td>
                     <a
                       v-if="isImportedCampaign(c) && c.platform !== 'metaAds'"
@@ -565,6 +576,7 @@ const kwForm = ref({
   targetCpc: 0.45
 });
 
+const inspecting=ref('');
 const adTotals = ref<AdCampaignTotals | null>(null);
 
 const totals = computed(() => ({
@@ -598,7 +610,8 @@ function formatCampaignMoney(amount: number, currency?: string | null): string {
 }
 
 const totalSpendDisplay = computed(() => {
-  const rows = adTotals.value?.spendByCurrency ?? [];
+  if (!adTotals.value || adTotals.value.available === false) return '—';
+  const rows = adTotals.value.spendByCurrency;
   if (rows.length === 0) return formatAdMoney(0, defaultBrandCurrency.value);
   return rows.map((r) => formatCampaignMoney(r.spend, r.currency)).join(' + ');
 });
@@ -649,9 +662,10 @@ const metricsWindowNotes = computed(() => {
       (w.since && w.until ? ` (${w.since} to ${w.until})` : '') +
       `, read ${fmtDay(w.asOf)}.`
   );
+  notes.unshift(...(t.warnings ?? []));
   if ((t.excluded.windowMismatch ?? 0) > 0) {
     notes.push(
-      `${t.excluded.windowMismatch} campaign(s) lack daily rows for this window and are excluded until the next sync imports daily insights.`
+      `${t.excluded.windowMismatch} campaign(s) lack verified coverage for this window and are excluded.`
     );
   }
   if (t.windowUnknownCampaigns > 0) {
@@ -663,7 +677,7 @@ const metricsWindowNotes = computed(() => {
     notes.push(`${t.excluded.pending} campaign(s) from an import still in progress are not in the totals.`);
   }
   if (t.excluded.stale > 0) {
-    notes.push(`${t.excluded.stale} campaign(s) were not returned by the latest completed import and are not in the totals.`);
+    notes.push(`${t.excluded.stale} campaign(s) have stale data and are excluded from totals.`);
   }
   if (t.avgCpcNote) notes.push(`Average CPC: ${t.avgCpcNote}`);
   if (t.blendedRoasNote) notes.push(`Blended ROAS: ${t.blendedRoasNote}`);
@@ -672,7 +686,7 @@ const metricsWindowNotes = computed(() => {
 
 function campaignWindowLabel(c: AdCampaign): string {
   if (c.metricsStatus === 'pending') return 'Import in progress';
-  if (c.metricsStatus === 'stale') return 'Not in latest import';
+  if (c.metricsStatus === 'stale') return 'Stale · last read ' + fmtDay(c.metricsAsOf ?? null);
   if (c.metricsStatus === 'window_unknown') return 'Date window unknown';
   if (c.metricsStatus === 'window_mismatch') return 'No daily rows for window';
   if (c.metricsStatus === 'current' && c.metricsWindow?.since && c.metricsWindow.until) {

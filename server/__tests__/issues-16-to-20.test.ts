@@ -609,7 +609,8 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       }
       expect(csvImpr).toBe(100699);
       expect(csvRes.body.split('\r\n')[0]).toContain('channel,views,reach');
-      expect(csvLines.map((line) => Number(line.split(',').at(-1)))).toEqual([5, 7]);
+      const column=csvRes.body.split('\r\n')[0].split(',').indexOf('pageviews');
+      expect(csvLines.map((line) => Number(line.split(',')[column]))).toEqual([5, 7]);
       expect(csvReach).toBe(89343);
 
       // 3. Report generation matches canonical metrics and date-filtered postsPublished

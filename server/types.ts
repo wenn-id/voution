@@ -257,7 +257,9 @@ export interface Brand {
   postPillarOverrides?: Record<string, string>;
   alertConfig?: BrandAlertConfig;
   alertLedger?: Record<string, string>;
+  alertHistory?: Array<{id:string; at:string; state:'triggered'|'dismissed'|'suppressed'; reason:string; key:string}>;
   metaAdsSyncCursor?: {
+    dailyUrl?: string;
     nextUrl?: string;
     after?: string;
     syncedSoFar?: number;
@@ -471,6 +473,8 @@ export interface NetworkMetricSnapshot {
   providerDay?: { timeZone: string; label: 'period_covered'; relabelledAt: string; rowsMoved: number };
   /** Outcome of the most recent sync, kept apart from the measured values it could not refresh. */
   lastSync?: ChannelSyncStatus;
+  lastCompleteAt?: string;
+  failureReason?: string;
   /** Depth of the imported post inventory (ranking coverage). */
   postInventory?: PostInventoryState;
   /** Audience profile snapshots (following count, demographics, daily follower balance & profile activity). */
@@ -512,7 +516,15 @@ export interface ChannelSyncStatus {
   unavailable: string[];
 }
 
+export interface PostCheckpoint {
+  observedAt:string;
+  reach:number|null;
+  views:number|null;
+  impressions:number|null;
+}
+
 export interface EvolutionPostRow {
+  checkpoints?: Partial<Record<'24h'|'7d',PostCheckpoint>>;
   id: string;
   blogId: number;
   network: NetworkKey;
@@ -754,6 +766,7 @@ export interface EvolutionInsightOutlier {
 }
 
 export interface EvolutionExploreInsights {
+  timingEvidence?: {supported:boolean;sample:number;lift:number|null;baseline:number|null;spread:number[]|null};
   sampleSize: number;
   scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   medianScore: number | null;
@@ -934,6 +947,8 @@ export interface ReportArchiveItem {
    * each section delivered (its printed rows) or why it is missing. Download renders these and
    * never re-reads live data. Absent on reports archived before sections were resolved.
    */
+  calculationVersion?: string;
+  originalReportId?: string;
   sections?: ReportSectionSnapshot[];
 }
 
@@ -1422,6 +1437,8 @@ export interface SmartLink {
 }
 
 export interface AdCampaignDailyPoint {
+  /** All conversion value, including leads. Never used as purchase revenue. */
+  conversionValue?: number | null;
   date: string;
   spend: number;
   impressions: number;
@@ -1441,7 +1458,14 @@ export interface AdCampaign {
   spend: number;
   impressions: number;
   clicks: number;
-  /** Purchases under `conversionDefinition`; null = the provider did not report conversions. */
+  /** Proven daily intervals, including days with no delivery, scoped to a provider account. */
+  dailyCoverage?: Array<{ since: string; until: string }>;
+  providerAccountId?: string;
+  reportingTimeZone?: string;
+  conversionValue?: number | null;
+  revenueDefinition?: string;
+  attributionWindow?: string;
+  /** Conversions under `conversionDefinition`; null = the provider did not report conversions. */
   conversions: number | null;
   /** Purchase value in the campaign currency's major units; null = not reported. */
   revenue: number | null;
@@ -1634,6 +1658,7 @@ export interface BeeloftDatabase {
   brands: Brand[];
   metricsSeries: Record<string, Record<string, DailyMetricPoint[]>>;
   /** Per brand (blogId) and network: lifetime/rolling provider values kept apart from the daily series. */
+  conversionOrders?: Record<string, Array<{transactionId:string; sessionId:string; at:string; amount:number; currency:string}>>;
   metricSnapshots?: Record<string, Record<string, NetworkMetricSnapshot>>;
   /** Per brand (blogId) and network: every provider account that has stored daily observations. */
   metricAccounts?: Record<string, Record<string, MetricAccountRecord[]>>;
@@ -1919,6 +1944,7 @@ export interface BrandIndexRow {
 }
 
 export interface WebEventRow {
+  utmContent?: string | null;
   id: string;
   blogId: number;
   visitorId: string;
@@ -2138,6 +2164,7 @@ export type ChunkedCollectionKey =
   | 'plannerPosts'
   | 'deletedPosts'
   | 'inboxThreads'
+  | 'reportsHistory'
   | 'threadMessages';
 
 export interface UserHydrationOptions {
@@ -2200,7 +2227,7 @@ export interface PlatformRepository {
    */
   insertWebEventOnce(ev: WebEventRow): Promise<boolean>;
   hasBrandWebEvents(blogId: number): Promise<boolean>;
-  listWebEventsSince(blogId: number, sinceIso: string, limit?: number): Promise<WebEventRow[]>;
+  listWebEventsSince(blogId: number, sinceIso: string, limit?: number, untilExclusive?: string): Promise<WebEventRow[]>;
   /**
    * Number of production website / SmartLink events of a brand since `sinceIso`: one filtered count
    * with the same producer predicate as every other brand aggregate, never a capped sample.

@@ -181,6 +181,13 @@ function shortCaption(title: string | undefined): string {
   return clean.length > 64 ? `${clean.slice(0, 61)}...` : clean;
 }
 
+function logAlert(brand:Brand,key:string,state:'triggered'|'suppressed',reason:string,at:string) {
+  const history=brand.alertHistory ??= [];
+  if(state==='suppressed' && history.some(item=>item.key===key && item.state===state && item.reason===reason)) return;
+  history.unshift({id:at+'-'+key+'-'+state,key,state,reason,at});
+  brand.alertHistory=history.slice(0,200);
+}
+
 export function evaluateBrandAlerts(params: {
   workspace: BeeloftDatabase;
   brand: Brand;
@@ -197,6 +204,7 @@ export function evaluateBrandAlerts(params: {
   const today = localDateOf(nowMs, timeZone);
   const weekKey = isoWeekKey(today);
   const ledger = brand.alertLedger ?? {};
+  const suppress=(key:string,reason:string)=>logAlert(brand,key,'suppressed',reason,new Date(nowMs).toISOString());
   const out: GeneratedAlert[] = [];
 
   const connectedSocial = ORGANIC_SOCIAL_NETWORKS.filter((net) => brand.connections[net]?.connected);
@@ -212,7 +220,10 @@ export function evaluateBrandAlerts(params: {
         ),
         brand.engagementRatioMode
       );
-      if (channelRows.length < VIRAL_MIN_BASELINE_POSTS) continue;
+      if (channelRows.length <= VIRAL_MIN_BASELINE_POSTS) {
+        suppress('viral:'+net+':'+today,'Fewer than three peer posts');
+        continue;
+      }
 
       const unit = chooseUnit(channelRows);
       const { peers } = peerEvidence(channelRows, unit);
@@ -226,7 +237,7 @@ export function evaluateBrandAlerts(params: {
         const value = score(row, unit);
         if (value === null || value < median * config.viralMultiplier) continue;
         const dedupeKey = `viral:${row.id}`;
-        if (ledger[dedupeKey]) continue;
+        if (ledger[dedupeKey]) { suppress(dedupeKey,'Already sent for this observation'); continue; }
 
         const mult = Number((value / median).toFixed(1));
         const label = brand.connections[net]?.label ?? net;
@@ -255,6 +266,7 @@ export function evaluateBrandAlerts(params: {
       const measuredDays = Array.from({ length: 10 }, (_, i) => byDate.get(shiftIsoDate(lastDay, i - 9)))
         .filter((pt): pt is NonNullable<typeof pt> => !!pt);
       if (measuredDays.length !== 10) {
+        suppress('drop:'+net+':'+currentAcct+':'+lastDay,measuredDays.length+' of 10 completed days measured');
         const latest = [...byDate.keys()].sort().at(-1);
         const key = `health:reach:${net}:${currentAcct}:${latest ?? 'none'}`;
         if (config.syncHealth && byDate.size >= 7 && !ledger[key]) out.push({
@@ -265,7 +277,6 @@ export function evaluateBrandAlerts(params: {
         continue;
       }
       const dedupeKey = `drop:${net}:${currentAcct}:${lastDay}`;
-      if (ledger[dedupeKey]) continue;
       const recent3 = measuredDays.slice(-3);
       const prior7 = measuredDays.slice(0, 7);
       const recentAvg = recent3.reduce((acc, p) => acc + p.reach, 0) / recent3.length;
@@ -274,6 +285,7 @@ export function evaluateBrandAlerts(params: {
 
       const dropPct = Math.round(((priorAvg - recentAvg) / priorAvg) * 100);
       if (recentAvg <= priorAvg / 2) {
+        if (ledger[dedupeKey]) { suppress(dedupeKey,'Already sent for this observation'); continue; }
         const label = brand.connections[net]?.label ?? net;
         out.push({
           dedupeKey,
@@ -295,9 +307,8 @@ export function evaluateBrandAlerts(params: {
     for (const conn of Object.values(brand.connections)) {
       if (!conn.connected || conn.network === 'web') continue;
       const dedupeKey = `health:${conn.network}:${today}`;
-      if (ledger[dedupeKey]) continue;
-
       if (conn.verified === false) {
+        if (ledger[dedupeKey]) { suppress(dedupeKey,'Already sent for this observation'); continue; }
         out.push({
           dedupeKey,
           category: 'sync_health',
@@ -312,6 +323,7 @@ export function evaluateBrandAlerts(params: {
       if (cred?.expiresAt) {
         const expMs = Date.parse(cred.expiresAt);
         if (Number.isFinite(expMs) && expMs - nowMs <= TOKEN_EXPIRY_WARNING_MS) {
+        if (ledger[dedupeKey]) { suppress(dedupeKey,'Already sent for this observation'); continue; }
           const expired = expMs <= nowMs;
           const hoursLeft = Math.max(1, Math.round((expMs - nowMs) / 3600000));
           out.push({
@@ -366,6 +378,7 @@ export function recordAlertsInWorkspace(
   for (const alert of alerts) {
     if (alert.category !== 'test' && brand.alertLedger[alert.dedupeKey]) continue;
     if (alert.category !== 'test') {
+      logAlert(brand,alert.dedupeKey,'triggered',alert.title+' '+alert.body,nowIso);
       brand.alertLedger[alert.dedupeKey] = nowIso;
     }
     workspace.notifications.unshift({

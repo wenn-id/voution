@@ -1121,7 +1121,7 @@ export async function exchangeOAuthCallback(params: {
       // A reconnect or deletion during the network calls supersedes these metrics.
       if (
         brand.deleted || conn.connectAttemptId !== connectAttemptId ||
-        (conn.accountId || '').trim() !== (savedCred.accountId || '').trim()
+        (conn.accountId || '').trim() !== (accountId || '').trim()
       ) {
         return { save: false, value: null };
       }
@@ -1671,6 +1671,7 @@ export async function verifyAndConnectRealChannel(params: {
   conn.connected = true;
   conn.verified = true;
   conn.authMode = authMode;
+  conn.connectAttemptId = randomToken('conn', 12);
   conn.accountId = verifiedAccountId;
   conn.accountHandle = verifiedHandle;
   conn.lastSync = nowIso;
