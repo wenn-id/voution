@@ -38,7 +38,45 @@ A custom-cover post with an unverifiable older delivery receipt is held before p
 
 SQLite WAL mode requires consistent online snapshots rather than raw `cp` of the `.db` file while `voution-api.service` is writing.
 
-1. **Daily online backup:** Provision `/var/backups/voution` owned by the backup/service account with mode `0700` first (`sudo install -d -o <service-user> -g <service-group> -m 0700 /var/backups/voution`), then schedule a systemd timer (referencing the API service `EnvironmentFile`, e.g. `/etc/voution-api.env`) or cron job that loads the environment and validates the database path before running SQLite: `set -euo pipefail; set -a; source /etc/voution-api.env; set +a; : "${SQLITE_DB_PATH:?SQLITE_DB_PATH must be set}"; test -f "$SQLITE_DB_PATH"; umask 077; sqlite3 "$SQLITE_DB_PATH" ".backup '/var/backups/voution/voution-$(date -u +%Y%m%dT%H%M%SZ).sqlite'"`.
+1. **Daily online backup:** Provision `/var/backups/voution` owned by the backup/service account with mode `0700` first (`sudo install -d -o <service-user> -g <service-group> -m 0700 /var/backups/voution`), install a dedicated Bash backup script at `/usr/local/bin/voution-backup.sh` (`chmod 0750`), and trigger it via a systemd `oneshot` service + timer with `EnvironmentFile=/etc/voution-api.env` (never `source` a systemd `EnvironmentFile` from a shell, because systemd preserves unquoted spaces in values, and never put unescaped `%` date formats directly in a crontab entry):
+
+   ```bash
+   # /usr/local/bin/voution-backup.sh
+   #!/usr/bin/env bash
+   set -euo pipefail
+   : "${SQLITE_DB_PATH:?SQLITE_DB_PATH must be set}"
+   test -f "$SQLITE_DB_PATH"
+   umask 077
+   sqlite3 "$SQLITE_DB_PATH" ".backup '/var/backups/voution/voution-$(date -u +%Y%m%dT%H%M%SZ).sqlite'"
+   ```
+
+   ```ini
+   # /etc/systemd/system/voution-backup.service
+   [Unit]
+   Description=Daily online SQLite backup for Voution
+
+   [Service]
+   Type=oneshot
+   User=<service-user>
+   Group=<service-group>
+   EnvironmentFile=/etc/voution-api.env
+   ExecStart=/usr/local/bin/voution-backup.sh
+   ```
+
+   ```ini
+   # /etc/systemd/system/voution-backup.timer
+   [Unit]
+   Description=Run Voution SQLite backup daily
+
+   [Timer]
+   OnCalendar=daily
+   Persistent=true
+
+   [Install]
+   WantedBy=timers.target
+   ```
+
+   Enable with `sudo systemctl daemon-reload && sudo systemctl enable --now voution-backup.timer` (or, if scheduling via cron instead of systemd, load a dedicated shell-compatible environment file inside `/usr/local/bin/voution-backup.sh` and schedule `/usr/local/bin/voution-backup.sh` in crontab so cron never parses `%` characters).
 2. **Off-host encrypted copy:** Sync the snapshot to encrypted off-host object storage (keeping `APP_ENCRYPTION_KEY` in a separate secret manager, never alongside the database dump). Retain at least 14 daily and 4 weekly snapshots.
 3. **Monthly restore drill:** Restore the latest snapshot into an isolated staging path (for example `/tmp/voution-restore-drill.sqlite`), verify `sqlite3 /tmp/voution-restore-drill.sqlite "PRAGMA integrity_check;"` returns `ok`, load the backup's matching `APP_ENCRYPTION_KEY` (and `APP_ENCRYPTION_KEY_PREVIOUS` if credentials in that snapshot were encrypted under a previous key), and run `SQLITE_DB_PATH=/tmp/voution-restore-drill.sqlite npx tsx scripts/vps-reencrypt-credentials.ts --verify-readable` against the restored copy (never production) before confirming user/brand/order row counts match expectations. (Use `--verify-only` instead when confirming key retirement so only the primary key is accepted.)
 4. **Standby Worker safety:** Keep `ENABLE_WORKER_CRON` unset (or `false`) on the standby Cloudflare Worker while `voution-api.service` is active so only one scheduler processes due posts. Optionally set a dedicated `MEDIA_UPLOAD_TOKEN_SECRET` (>= 24 chars) on both API and media services to isolate upload token signing from `MEDIA_SERVER_SECRET`.

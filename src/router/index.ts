@@ -283,8 +283,6 @@ setUnauthorizedHandler((url, err) => {
   if (
     url.startsWith('/api/v2/auth/') ||
     url === '/api/admin/userstatus' ||
-    url === '/api/v2/settings/users/profile' ||
-    url === '/api/v2/settings/users/tokens/regenerate' ||
     err.data?.code === 'STEP_UP_AUTH_REQUIRED'
   ) {
     return;

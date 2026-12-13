@@ -322,6 +322,12 @@ export interface UserProfile {
   emailEverVerified?: boolean;
   /** Expiry timestamp (ISO 8601) for the current pending email verification token (LOW-06). */
   verificationTokenExpiresAt?: string | null;
+  /** Stored hash of the last verification token confirmed delivered so overlapping failed resends preserve it. */
+  lastDeliveredVerificationToken?: string | null;
+  /** Expiry timestamp (ISO 8601) for lastDeliveredVerificationToken. */
+  lastDeliveredVerificationExpiresAt?: string | null;
+  /** True while the current verificationToken has been saved but email delivery has not yet succeeded. */
+  verificationTokenDeliveryPending?: boolean;
   role?: 'ADMIN' | 'USER';
   validUntil: string;
   brandLimit: number;
@@ -2025,6 +2031,17 @@ export interface PlatformGlobalMeta {
   aiProviderConfig?: AiProviderAdminConfig;
   /** Bounded map of Stripe payment_intent ID -> orderId for refund and dispute reconciliation. */
   stripePaymentIntentOrders?: Record<string, string>;
+  /** App-scoped Meta user ID -> granted brand/network credentials for accurate Meta data-deletion resolution. */
+  metaGrantorLinks?: Record<
+    string,
+    Array<{
+      userId: number;
+      blogId: number;
+      network: NetworkKey;
+      accountId: string;
+      updatedAt: string;
+    }>
+  >;
   /** Outstanding Meta data-deletion requests (never evicted while PENDING). */
   metaDataDeletionPending?: Record<
     string,
@@ -2034,6 +2051,12 @@ export interface PlatformGlobalMeta {
       status: 'PENDING';
       requestedAt: string;
       updatedAt: string;
+      /** Persisted before credential deletion so workspace disconnect cleanup survives transient save failures. */
+      pendingDisconnects?: Array<{
+        userId: number;
+        blogId: number;
+        network: NetworkKey;
+      }>;
     }
   >;
   /** Bounded archive of resolved Meta data-deletion requests (and legacy map). */
@@ -2086,7 +2109,7 @@ export interface ScheduledPostIndexRow {
   userId: number;
   blogId: number;
   scheduledAt: string;
-  status: 'SCHEDULED' | 'PUBLISHING' | 'PUBLISHED' | 'FAILED';
+  status: 'SCHEDULED' | 'PUBLISHING' | 'PUBLISHED' | 'FAILED' | 'RECONCILE_HOLD';
   claimedAt: string | null;
 }
 
@@ -2308,10 +2331,10 @@ export interface PlatformRepository {
   finalizeScheduledPost(
     postId: string,
     claimToken: string,
-    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
+    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED' | 'RECONCILE_HOLD',
     rescheduleAtIso?: string,
     expectedWorkspaceVersion?: number
-  ): Promise<void | boolean>;
+  ): Promise<boolean>;
   /**
    * Gives a claim back when no workspace-versioned release could be made. The row's outcome is
    * taken from the post as committed at the moment of the release, in the same atomic step: a
@@ -2385,7 +2408,7 @@ export interface PlatformRepository {
   }): Promise<MaintenanceStepSummary>;
 
   recordInvoice(invoice: InvoiceItem): Promise<void>;
-  markInvoiceRefunded(orderId: string): Promise<void>;
+  markInvoiceRefunded(orderId: string, fallbackInvoice?: InvoiceItem): Promise<void>;
   listInvoices(limit?: number): Promise<InvoiceItem[]>;
   listInvoicesPage(options?: { limit?: number; offset?: number }): Promise<{
     items: InvoiceItem[];

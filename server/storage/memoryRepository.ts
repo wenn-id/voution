@@ -479,18 +479,34 @@ export class MemoryPlatformRepository implements PlatformRepository {
         this.data.oauthCredentials.push(upsertCred);
       }
 
-      // Sync scheduledPosts index ONLY for active brands (preserve active PUBLISHING claims)
+      // Sync scheduledPosts index ONLY for active brands (preserve active PUBLISHING claims and
+      // RECONCILE_HOLD rows while the post remains SCHEDULED in plannerPosts).
       if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
-      const publishingIds = new Set(
+      const scheduledActiveIds = new Set(
+        copy.workspace.plannerPosts
+          .filter((p) => p.status === 'SCHEDULED' && activeBrands.has(p.blogId))
+          .map((p) => p.id)
+      );
+      const preservedIds = new Set(
         this.data.scheduledPosts
-          .filter((sp) => sp.userId === copy.userId && sp.status === 'PUBLISHING')
+          .filter(
+            (sp) =>
+              sp.userId === copy.userId &&
+              (sp.status === 'PUBLISHING' ||
+                (sp.status === 'RECONCILE_HOLD' && scheduledActiveIds.has(sp.postId)))
+          )
           .map((sp) => sp.postId)
       );
       this.data.scheduledPosts = this.data.scheduledPosts.filter(
-        (sp) => !(sp.userId === copy.userId && sp.status !== 'PUBLISHING')
+        (sp) =>
+          !(
+            sp.userId === copy.userId &&
+            sp.status !== 'PUBLISHING' &&
+            !(sp.status === 'RECONCILE_HOLD' && scheduledActiveIds.has(sp.postId))
+          )
       );
       for (const post of copy.workspace.plannerPosts) {
-        if (post.status !== 'SCHEDULED' || publishingIds.has(post.id) || !activeBrands.has(post.blogId)) continue;
+        if (post.status !== 'SCHEDULED' || preservedIds.has(post.id) || !activeBrands.has(post.blogId)) continue;
         const normalizedIso =
           zonedLocalToUtcIso(post.scheduledAt, brandTz.get(post.blogId) || 'UTC') ||
           post.scheduledAt;
@@ -663,10 +679,16 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async deleteUserPasswordResets(userId: number): Promise<void> {
     await this.ensureReady();
     await this.withPersistLock(async () => {
-      const prevLen = this.data.passwordResets.length;
-      this.data.passwordResets = this.data.passwordResets.filter((r) => r.userId !== userId);
-      if (this.data.passwordResets.length !== prevLen) {
-        await this.flushUnlocked();
+      const prevResets = this.data.passwordResets;
+      const filtered = prevResets.filter((r) => r.userId !== userId);
+      if (filtered.length !== prevResets.length) {
+        this.data.passwordResets = filtered;
+        try {
+          await this.flushUnlocked();
+        } catch (err) {
+          this.data.passwordResets = prevResets;
+          throw err;
+        }
       }
     });
   }
@@ -1340,7 +1362,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async finalizeScheduledPost(
     postId: string,
     claimToken: string,
-    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
+    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED' | 'RECONCILE_HOLD',
     rescheduleAtIso?: string,
     expectedWorkspaceVersion?: number
   ): Promise<boolean> {
@@ -1974,7 +1996,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
         );
       }
       if (order) {
-        if (order.status !== 'PAID') {
+        // Release coupon holds only for unsettled orders (paidAt === null); settled orders retain their redemption across reversal retries.
+        if (order.status !== 'PAID' && !order.paidAt) {
           this.data.couponRedemptions = (this.data.couponRedemptions ?? []).filter(
             (item) => item.orderId !== orderId
           );
@@ -2008,7 +2031,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       const cutoff = new Date(Date.now() - 24 * 3600_000).toISOString();
       const previous = this.data.couponRedemptions ?? [];
       const active = previous.filter(row => row.couponCode !== code || row.createdAt > cutoff ||
-        this.data.paymentOrders.some(order => order.orderId === row.orderId && order.status === 'PAID') ||
+        this.data.paymentOrders.some(order => order.orderId === row.orderId && (order.status === 'PAID' || Boolean(order.paidAt))) ||
         this.data.billingFulfillmentLocks?.some(lock => lock.orderId === row.orderId));
       const existing = active.find(row => row.orderId === params.orderId);
       const sameCode = active.filter(row => row.couponCode === code);
@@ -2064,29 +2087,53 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.flush();
   }
 
-  async markInvoiceRefunded(orderId: string): Promise<void> {
+  async markInvoiceRefunded(orderId: string, fallbackInvoice?: InvoiceItem): Promise<void> {
     await this.ensureReady();
     if (!orderId) return;
-    let changed = false;
-    for (const inv of this.data.invoices ?? []) {
-      if (inv.orderId === orderId || inv.id === `INV-${orderId}`) {
-        if (inv.status !== 'REFUNDED') {
-          inv.status = 'REFUNDED';
-          changed = true;
+    await this.withPersistLock(async () => {
+      const prevInvoices = (this.data.invoices ?? []).map((inv) => ({ ...inv }));
+      const prevMetaInvoices = (this.data.globalMeta.invoices ?? []).map((inv) => ({ ...inv }));
+      let found = false;
+      let changed = false;
+      for (const inv of this.data.invoices ?? []) {
+        if (inv.orderId === orderId || inv.id === `INV-${orderId}`) {
+          found = true;
+          if (inv.status !== 'REFUNDED') {
+            inv.status = 'REFUNDED';
+            changed = true;
+          }
         }
       }
-    }
-    for (const inv of this.data.globalMeta.invoices ?? []) {
-      if (inv.orderId === orderId || inv.id === `INV-${orderId}`) {
-        if (inv.status !== 'REFUNDED') {
-          inv.status = 'REFUNDED';
-          changed = true;
+      for (const inv of this.data.globalMeta.invoices ?? []) {
+        if (inv.orderId === orderId || inv.id === `INV-${orderId}`) {
+          found = true;
+          if (inv.status !== 'REFUNDED') {
+            inv.status = 'REFUNDED';
+            changed = true;
+          }
         }
       }
-    }
-    if (changed) {
-      await this.flush();
-    }
+      if (!found && fallbackInvoice) {
+        if (!this.data.invoices) this.data.invoices = [];
+        this.data.invoices.unshift({
+          ...fallbackInvoice,
+          id: fallbackInvoice.id || `INV-${orderId}`,
+          orderId,
+          status: 'REFUNDED',
+          createdAt: fallbackInvoice.createdAt || new Date().toISOString()
+        });
+        changed = true;
+      }
+      if (changed) {
+        try {
+          await this.flushUnlocked();
+        } catch (err) {
+          this.data.invoices = prevInvoices;
+          this.data.globalMeta.invoices = prevMetaInvoices;
+          throw err;
+        }
+      }
+    });
   }
 
   async listInvoicesPage(options?: { limit?: number; offset?: number }): Promise<{

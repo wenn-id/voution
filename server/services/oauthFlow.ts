@@ -485,6 +485,21 @@ export async function exchangeOAuthCallback(params: {
   let accountHandle = '';
   let initialFollowers: number | null = null;
   let googleAdsLoginCustomerId: string | null = null;
+  let metaGrantorUserId: string | null = null;
+
+  const resolveMetaGrantorId = async (userToken: string): Promise<string | null> => {
+    try {
+      const r = await fetchWithTimeout(
+        metaGraphUrl(`me?fields=id&access_token=${encodeURIComponent(userToken)}`, env)
+      );
+      if (!r.ok) return null;
+      const j = (await r.json().catch(() => ({}))) as { id?: string | number };
+      const id = j?.id !== undefined && j?.id !== null ? String(j.id).trim() : '';
+      return id || null;
+    } catch {
+      return null;
+    }
+  };
 
   try {
     if (params.network === 'instagram' && isIgUnified) {
@@ -506,6 +521,7 @@ export async function exchangeOAuthCallback(params: {
       accessToken = tJson.access_token;
       // Business Integration System User Access Tokens (SUAT) do not expire when expires_in is omitted or 0.
       expiresInSec = typeof tJson.expires_in === 'number' && tJson.expires_in > 0 ? tJson.expires_in : null;
+      metaGrantorUserId = await resolveMetaGrantorId(accessToken);
 
       const assigned = await discoverUnifiedInstagramAccount(accessToken, env);
       if (assigned) {
@@ -612,6 +628,7 @@ export async function exchangeOAuthCallback(params: {
       }
       accessToken = tJson.access_token;
       expiresInSec = tJson.expires_in || 5184000;
+      metaGrantorUserId = await resolveMetaGrantorId(accessToken);
 
       if (params.network === 'metaAds') {
         const adRes = await fetchWithTimeout(
@@ -1109,6 +1126,43 @@ export async function exchangeOAuthCallback(params: {
       { saveOptions: { upsertOAuthCredential: savedCred } }
     );
     if (!activation?.value) return;
+
+    if (
+      params.network === 'facebook' ||
+      params.network === 'instagram' ||
+      params.network === 'threads' ||
+      params.network === 'metaAds'
+    ) {
+      await params.repo
+        .updateGlobalMeta((metaDoc) => {
+          const prevGrantors = metaDoc.metaGrantorLinks ?? {};
+          const nextGrantors: NonNullable<typeof metaDoc.metaGrantorLinks> = {};
+          let changed = false;
+          for (const [grantorId, links] of Object.entries(prevGrantors)) {
+            const filtered = (links ?? []).filter(
+              (item) => !(item.blogId === stateRow.blogId && item.network === params.network)
+            );
+            if (filtered.length !== (links ?? []).length) changed = true;
+            if (filtered.length > 0) nextGrantors[grantorId] = filtered;
+          }
+          if (metaGrantorUserId) {
+            const list = [...(nextGrantors[metaGrantorUserId] ?? [])];
+            list.push({
+              userId: stateRow.userId,
+              blogId: stateRow.blogId,
+              network: params.network,
+              accountId,
+              updatedAt: nowIso
+            });
+            nextGrantors[metaGrantorUserId] = list;
+            changed = true;
+          }
+          if (!changed) return { save: false, value: false };
+          metaDoc.metaGrantorLinks = nextGrantors;
+          return { save: true, value: true };
+        })
+        .catch(() => undefined);
+    }
 
     // Provider requests and inventory writes must not repeat on workspace conflicts.
     const scratch = structuredClone(activation.user.workspace);

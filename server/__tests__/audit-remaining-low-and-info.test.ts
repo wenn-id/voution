@@ -496,7 +496,7 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     const ownerWithLegacy = (await repo.getUserById(userId))!;
     const targetSl = ownerWithLegacy.workspace.smartLinks.find((s) => s.id === slId)!;
     targetSl.slug = legacySlug;
-    targetSl.theme.backgroundColor = 'red';
+    targetSl.theme.backgroundColor = ' red ';
     await repo.saveUser(ownerWithLegacy);
     const titleOnlyEdit = await app.inject({
       method: 'PUT',
@@ -510,7 +510,17 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     });
     expect(titleOnlyEdit.statusCode).toBe(200);
     expect(titleOnlyEdit.json().data.slug).toBe(legacySlug);
-    expect(titleOnlyEdit.json().data.theme.backgroundColor).toBe('red');
+    expect(titleOnlyEdit.json().data.theme.backgroundColor).toBe(' red ');
+
+    // Wrong current password on profile update returns coded STEP_UP_AUTH_REQUIRED so router keeps user inline
+    const wrongProfilePwd = await app.inject({
+      method: 'PATCH',
+      url: '/api/v2/settings/users/profile',
+      headers: { cookie, origin: 'https://voution.com' },
+      payload: { currentPassword: 'WrongPassword999!', newPassword: 'AnotherStrongPassword1!' }
+    });
+    expect(wrongProfilePwd.statusCode).toBe(401);
+    expect(wrongProfilePwd.json().code).toBe('STEP_UP_AUTH_REQUIRED');
 
     // LOW-19: brand details PUT ignores arbitrary mass-assigned keys
     const brandPut = await app.inject({
@@ -560,7 +570,51 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     });
     expect(protoStatus.statusCode).toBe(404);
 
-    // Operator backoffice workflow completes Meta deletion request and updates public status to COMPLETED
+    // Seed a matching Facebook identity, a matching Meta credential, and an unrelated YouTube credential
+    const metaSeedUser = (await repo.getUserById(userId))!;
+    metaSeedUser.workspace.user.socialIdentities = [
+      {
+        provider: 'facebook',
+        providerUserId: 'fb_user_42',
+        email: metaSeedUser.email,
+        linkedAt: new Date().toISOString()
+      }
+    ];
+    const seedBrand = metaSeedUser.workspace.brands.find((b) => b.blogId === blogId)!;
+    seedBrand.connections.facebook.connected = true;
+    seedBrand.connections.facebook.verified = true;
+    seedBrand.connections.facebook.accountId = 'fb_user_42';
+    seedBrand.connections.facebook.accountHandle = 'FB User 42';
+    seedBrand.connections.youtube.connected = true;
+    seedBrand.connections.youtube.verified = true;
+    seedBrand.connections.youtube.accountId = 'yt_keep_42';
+    seedBrand.connections.youtube.accountHandle = 'YT Keep 42';
+    await repo.saveUser(metaSeedUser);
+    await repo.saveOAuthCredential({
+      blogId,
+      userId,
+      network: 'facebook',
+      accessToken: 'fb_tok_to_delete',
+      refreshToken: null,
+      expiresAt: null,
+      accountId: 'fb_user_42',
+      accountHandle: 'FB User 42',
+      updatedAt: new Date().toISOString()
+    });
+    await repo.saveOAuthCredential({
+      blogId,
+      userId,
+      network: 'youtube',
+      accessToken: 'yt_tok_must_stay',
+      refreshToken: null,
+      expiresAt: null,
+      accountId: 'yt_keep_42',
+      accountHandle: 'YT Keep 42',
+      updatedAt: new Date().toISOString()
+    });
+
+    // Operator backoffice workflow completes Meta deletion request, erases linked Meta data,
+    // preserves unrelated credentials, and updates public status to COMPLETED.
     const completeDel = await app.inject({
       method: 'POST',
       url: `/api/v2/backoffice/meta/data-deletion/${delCode}/complete`,
@@ -568,6 +622,14 @@ describe('Audit remaining Low & Info hardening regressions (#233-#239)', () => {
     });
     expect(completeDel.statusCode).toBe(200);
     expect(completeDel.json().data.status).toBe('COMPLETED');
+    const afterDelUser = (await repo.getUserById(userId))!;
+    expect(afterDelUser.workspace.user.socialIdentities ?? []).toEqual([]);
+    const afterDelBrand = afterDelUser.workspace.brands.find((b) => b.blogId === blogId)!;
+    expect(afterDelBrand.connections.facebook.connected).toBe(false);
+    expect(await repo.getOAuthCredential(blogId, 'facebook')).toBeNull();
+    const keptYoutubeCred = await repo.getOAuthCredential(blogId, 'youtube');
+    expect(keptYoutubeCred?.accountId).toBe('yt_keep_42');
+    expect(afterDelBrand.connections.youtube.connected).toBe(true);
     const afterCompleteStatus = await app.inject({
       method: 'GET',
       url: `/api/v2/public/meta/data-deletion/${delCode}`

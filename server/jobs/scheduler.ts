@@ -350,29 +350,42 @@ export async function runScheduledJobs(
     );
     const hasArchivedConfirmedReceiptForPost = async (
       workspace: typeof user.workspace,
+      targetBrand: typeof brand,
       target: typeof post
     ): Promise<boolean> => {
+      if (!target.networks.length) return false;
       const targetRev = await computePlannerPostRevision(postToRevisionInput(target));
+      const targetAccounts = resolvePostDestinationAccountIds(targetBrand, target.networks);
       const revPrefix = `${target.id}-rev-`;
       const archived = [
         ...workspace.plannerPosts.filter((p) => p.id.startsWith(revPrefix)),
         ...workspace.deletedPosts.filter((p) => p.id === target.id || p.id.startsWith(revPrefix))
       ];
+      const coveredNetworks = new Set<string>();
       for (const candidate of archived) {
         const candidateRev = await computePlannerPostRevision(postToRevisionInput(candidate));
         if (candidateRev !== targetRev) continue;
-        const confirmed = (candidate.deliveryResults ?? []).some(
-          (d) =>
-            d.status === 'PUBLISHED' ||
-            (d.supersededAccountReceipts ?? []).some((s) => s.status === 'PUBLISHED')
-        );
-        if (confirmed) return true;
+        for (const d of candidate.deliveryResults ?? []) {
+          const expectedAcc = targetAccounts?.[d.network];
+          const receiptMatchesAccount = (r: { status: string; accountId?: string }) =>
+            r.status === 'PUBLISHED' &&
+            (expectedAcc
+              ? typeof r.accountId === 'string' && r.accountId === expectedAcc
+              : !r.accountId);
+          if (
+            receiptMatchesAccount(d) ||
+            (d.supersededAccountReceipts ?? []).some((s) => receiptMatchesAccount(s))
+          ) {
+            coveredNetworks.add(d.network);
+          }
+        }
       }
-      return false;
+      // Exempt from lateness cutoff ONLY if every destination is already confirmed for its current connected account.
+      return target.networks.every((net) => coveredNetworks.has(net));
     };
     const hasArchivedConfirmed =
       maxLatenessMs > 0 && nowMs - dueMs > maxLatenessMs && !hasActiveDeliveryState
-        ? await hasArchivedConfirmedReceiptForPost(user.workspace, post)
+        ? await hasArchivedConfirmedReceiptForPost(user.workspace, brand, post)
         : false;
     if (maxLatenessMs > 0 && nowMs - dueMs > maxLatenessMs && !hasActiveDeliveryState && !hasArchivedConfirmed) {
       let missedOutcome: Awaited<ReturnType<typeof runAtomicUserMutation<{ save: boolean; value: { markedFailed: boolean } }>>> = null;
@@ -403,7 +416,7 @@ export async function runScheduledJobs(
               !Number.isFinite(liveDueMs) ||
               nowMs - liveDueMs <= maxLatenessMs ||
               liveActiveDelivery ||
-              (await hasArchivedConfirmedReceiptForPost(fresh.workspace, targetPost))
+              (await hasArchivedConfirmedReceiptForPost(fresh.workspace, liveBrand, targetPost))
             ) {
               return { save: false, value: { markedFailed: false } };
             }
@@ -786,7 +799,7 @@ export async function runScheduledJobs(
       // - PUBLISHED / UNCONFIRMED / PROCESSING that were NOT durably recorded in progress are UNSAFE
       //   to requeue immediately (requeueing could duplicate a live post or drop an uncertain send).
       // - PROCESSING jobs whose providerJobId WAS durably saved in progress remain safely pollable.
-      const hasUnrecordedUnsafeSend = res.deliveryResults.some((d) => {
+      const isUnrecordedUnsafeDelivery = (d: (typeof res.deliveryResults)[number]): boolean => {
         if (d.status !== 'PUBLISHED' && d.status !== 'UNCONFIRMED' && d.status !== 'PROCESSING') {
           return false;
         }
@@ -794,6 +807,13 @@ export async function runScheduledJobs(
           return false;
         }
         return !savedProgressReceiptKeys.has(receiptKey(d));
+      };
+      const unsafeDeliveries = res.deliveryResults.filter(isUnrecordedUnsafeDelivery);
+      const hasUnrecordedUnsafeSend = unsafeDeliveries.length > 0;
+      const unsafeNetworks = new Set(unsafeDeliveries.map((d) => d.network));
+      const dispatchedContentOnlyRevision = await computePlannerPostRevision({
+        ...postToRevisionInput(dispatchedSnapshot),
+        scheduledAt: ''
       });
 
       let latestForReconcile = await repo
@@ -805,12 +825,21 @@ export async function runScheduledJobs(
           ? u?.workspace.brands.find((b) => b.blogId === livePost.blogId && !b.deleted) ?? null
           : null;
         const liveRev = livePost ? await computePlannerPostRevision(postToRevisionInput(livePost)) : null;
+        const liveContentRev = livePost
+          ? await computePlannerPostRevision({ ...postToRevisionInput(livePost), scheduledAt: '' })
+          : null;
         const isSameRevision = liveRev === dispatchedPostOnlyRevision;
+        // A time-only edit leaves content + unsafe destination unchanged, so releasing it would duplicate the send!
+        const stillMatchesUnsafePayload = Boolean(
+          livePost &&
+            liveContentRev === dispatchedContentOnlyRevision &&
+            livePost.networks.some((net) => unsafeNetworks.has(net))
+        );
         const liveNextAt =
           livePost?.status === 'SCHEDULED' && liveBrand
             ? zonedLocalToUtcIso(livePost.scheduledAt, liveBrand.timezone || 'UTC') || livePost.scheduledAt
             : null;
-        return { livePost, liveBrand, isSameRevision, liveNextAt };
+        return { livePost, liveBrand, isSameRevision, stillMatchesUnsafePayload, liveNextAt };
       };
 
       if (hasUnrecordedUnsafeSend) {
@@ -820,11 +849,19 @@ export async function runScheduledJobs(
           persistErr
         );
         let holdConfirmed = false;
+        let claimWasLost = false;
         for (let attempt = 0; attempt < 3; attempt += 1) {
           if (latestForReconcile) {
             const state = await inspectLiveSchedule(latestForReconcile);
-            if (state.livePost && state.livePost.status === 'SCHEDULED' && !state.isSameRevision && state.liveNextAt) {
-              // User saved a newer schedule while this older revision failed to persist: preserve the newer schedule!
+            if (
+              state.livePost &&
+              state.livePost.status === 'SCHEDULED' &&
+              !state.isSameRevision &&
+              !state.stillMatchesUnsafePayload &&
+              state.liveNextAt
+            ) {
+              // User replaced content or destinations with a distinct post while this older send failed:
+              // preserve the newer schedule without holding it.
               const releasedNewer = await repo.finalizeScheduledPost(
                 due.postId,
                 claimToken,
@@ -833,20 +870,22 @@ export async function runScheduledJobs(
                 latestForReconcile.version ?? 0
               );
               estStmts += 1;
-              if (releasedNewer !== false) {
+              if (releasedNewer) {
                 holdConfirmed = true;
                 break;
               }
             } else {
+              // Use RECONCILE_HOLD so ordinary workspace saves of unrelated posts never rebuild this
+              // row back to SCHEDULED until the user explicitly moves/reconciles it in Planner.
               const held = await repo.finalizeScheduledPost(
                 due.postId,
                 claimToken,
-                'FAILED',
+                'RECONCILE_HOLD',
                 undefined,
                 latestForReconcile.version ?? 0
               );
               estStmts += 1;
-              if (held !== false) {
+              if (held) {
                 holdConfirmed = true;
                 break;
               }
@@ -855,11 +894,19 @@ export async function runScheduledJobs(
               .getUserById(due.userId, { chunks: ['plannerPosts'] })
               .catch(() => null);
           } else {
-            await repo.finalizeScheduledPost(due.postId, claimToken, 'FAILED');
+            const heldFallback = await repo.finalizeScheduledPost(due.postId, claimToken, 'RECONCILE_HOLD');
             estStmts += 1;
-            holdConfirmed = true;
+            if (heldFallback) {
+              holdConfirmed = true;
+            } else {
+              claimWasLost = true;
+            }
             break;
           }
+        }
+        if (claimWasLost) {
+          console.warn('[scheduler] publish claim was lost before reconciliation hold could be written:', due.postId);
+          continue;
         }
         if (!holdConfirmed) {
           throw new Error(
@@ -889,7 +936,7 @@ export async function runScheduledJobs(
               )
               .catch(() => false);
             estStmts += 1;
-            if (finalized !== false) {
+            if (finalized) {
               released = true;
             }
           }

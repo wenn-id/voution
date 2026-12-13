@@ -350,7 +350,16 @@ export async function activatePaidPlan(
       ? user.workspace.user.activeFundingTerms.filter(
           (t) => t.plan === plan && !reversedIds.includes(t.orderId)
         )
-      : [];
+      : hasActivePaidTerm
+        ? [
+            {
+              orderId: existingFunding[existingFunding.length - 1] || `legacy-${plan}-${baseMs}`,
+              plan,
+              startMs: nowMs,
+              endMs: existingValidMs
+            }
+          ]
+        : [];
 
     user.plan = isAdmin ? 'ENTERPRISE_CUSTOM' : plan;
     user.workspace.user.plan = user.plan;
@@ -488,7 +497,18 @@ async function handleRefundOrDispute(
     await syncCouponRedemptionCount(repo, revOrder.couponCode ?? order.couponCode);
   }
   if (options?.isFullRefund) {
-    await repo.markInvoiceRefunded(order.orderId);
+    const ownerRow = await repo.getUserById(order.userId, { chunks: 'none' });
+    await repo.markInvoiceRefunded(order.orderId, {
+      id: `INV-${order.orderId}`,
+      orderId: order.orderId,
+      userId: order.userId,
+      date: (order.paidAt || nowIso).slice(0, 10),
+      customerEmail: ownerRow?.email || `user-${order.userId}@unknown.local`,
+      plan: order.plan,
+      amountUsd: order.amountUsd,
+      status: 'REFUNDED',
+      createdAt: order.paidAt || nowIso
+    });
   }
 
   // Load verified order history up front so legacy pre-rollout accounts (without activeFundingTerms)

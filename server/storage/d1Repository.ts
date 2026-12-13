@@ -3235,7 +3235,7 @@ export class D1PlatformRepository implements PlatformRepository {
         user.workspace.plannerPosts.filter(post => post.status === 'SCHEDULED' && activeBrandIds.has(post.blogId))
           .map(post => [post.id, post.blogId, zonedLocalToUtcIso(post.scheduledAt, brandTzMap.get(post.blogId) || 'UTC')
             || post.scheduledAt, 'SCHEDULED']),
-        "AND status != 'PUBLISHING'", 'user_id, post_id', "AND scheduled_posts.status != 'PUBLISHING'");
+        "AND status != 'PUBLISHING'", 'user_id, post_id', "AND scheduled_posts.status NOT IN ('PUBLISHING', 'RECONCILE_HOLD')");
     }
 
     // Sync user_plan_expiries index so cron only loads accounts with due expirations
@@ -4657,12 +4657,13 @@ export class D1PlatformRepository implements PlatformRepository {
   async finalizeScheduledPost(
     postId: string,
     claimToken: string,
-    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
+    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED' | 'RECONCILE_HOLD',
     rescheduleAtIso?: string,
     expectedWorkspaceVersion?: number
-  ): Promise<void | boolean> {
+  ): Promise<boolean> {
     await this.ensureReady();
     const nowIso = new Date().toISOString();
+    const ownerUserId = Number(claimToken.split(':')[0]) || -1;
     if (expectedWorkspaceVersion !== undefined) {
       const committed = await this.db.prepare(
         `UPDATE scheduled_posts
@@ -4671,28 +4672,31 @@ export class D1PlatformRepository implements PlatformRepository {
          WHERE post_id = ? AND claim_token = ? AND user_id = ?
            AND COALESCE((SELECT version FROM user_revisions WHERE user_id = scheduled_posts.user_id), 0) = ?
          RETURNING post_id`
-      ).bind(finalStatus, rescheduleAtIso ?? null, nowIso, postId, claimToken, Number(claimToken.split(':')[0]) || -1, expectedWorkspaceVersion).first();
+      ).bind(finalStatus, rescheduleAtIso ?? null, nowIso, postId, claimToken, ownerUserId, expectedWorkspaceVersion).first();
       return committed !== null;
     }
     if (finalStatus === 'SCHEDULED' && rescheduleAtIso) {
-      await this.db
+      const committed = await this.db
         .prepare(
           `UPDATE scheduled_posts
            SET status = 'SCHEDULED', scheduled_at = ?, claimed_at = NULL, claim_token = NULL, updated_at = ?
-           WHERE post_id = ? AND claim_token = ? AND user_id = ?`
+           WHERE post_id = ? AND claim_token = ? AND user_id = ?
+           RETURNING post_id`
         )
-        .bind(rescheduleAtIso, nowIso, postId, claimToken, Number(claimToken.split(':')[0]) || -1)
-        .run();
-      return;
+        .bind(rescheduleAtIso, nowIso, postId, claimToken, ownerUserId)
+        .first();
+      return committed !== null;
     }
-    await this.db
+    const committed = await this.db
       .prepare(
         `UPDATE scheduled_posts
          SET status = ?, claim_token = NULL, updated_at = ?
-         WHERE post_id = ? AND claim_token = ? AND user_id = ?`
+         WHERE post_id = ? AND claim_token = ? AND user_id = ?
+         RETURNING post_id`
       )
-      .bind(finalStatus, nowIso, postId, claimToken, Number(claimToken.split(':')[0]) || -1)
-      .run();
+      .bind(finalStatus, nowIso, postId, claimToken, ownerUserId)
+      .first();
+    return committed !== null;
   }
 
   async releaseScheduledPostClaimFromCommittedPost(
@@ -5600,7 +5604,10 @@ export class D1PlatformRepository implements PlatformRepository {
         .prepare(
           `DELETE FROM coupon_redemptions
            WHERE order_id = ?
-             AND EXISTS (SELECT 1 FROM payment_orders WHERE order_id = ? AND status != 'PAID')`
+             AND EXISTS (
+               SELECT 1 FROM payment_orders
+               WHERE order_id = ? AND status != 'PAID' AND paid_at IS NULL
+             )`
         )
         .bind(orderId, orderId),
       this.db
@@ -5641,7 +5648,11 @@ export class D1PlatformRepository implements PlatformRepository {
     const results = await this.db.batch([
       this.db.prepare(`DELETE FROM coupon_redemptions
         WHERE coupon_code = ? AND created_at <= ?
-          AND NOT EXISTS (SELECT 1 FROM payment_orders p WHERE p.order_id = coupon_redemptions.order_id AND p.status = 'PAID')
+          AND NOT EXISTS (
+            SELECT 1 FROM payment_orders p
+            WHERE p.order_id = coupon_redemptions.order_id
+              AND (p.status = 'PAID' OR p.paid_at IS NOT NULL)
+          )
           AND NOT EXISTS (SELECT 1 FROM billing_fulfillment_locks l WHERE l.order_id = coupon_redemptions.order_id)`)
         .bind(normalized, cutoff),
       this.db
@@ -5707,9 +5718,36 @@ export class D1PlatformRepository implements PlatformRepository {
       .run();
   }
 
-  async markInvoiceRefunded(orderId: string): Promise<void> {
+  async markInvoiceRefunded(orderId: string, fallbackInvoice?: InvoiceItem): Promise<void> {
     await this.ensureReady();
     if (!orderId) return;
+    if (fallbackInvoice) {
+      const nowIso = new Date().toISOString();
+      const invId = fallbackInvoice.id || `INV-${orderId}`;
+      await this.db.batch([
+        this.db
+          .prepare(
+            `INSERT INTO invoices (
+               id, order_id, user_id, date, customer_email, plan, amount_usd, status, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'REFUNDED', ?)
+             ON CONFLICT(id) DO UPDATE SET status = 'REFUNDED'`
+          )
+          .bind(
+            invId,
+            orderId,
+            fallbackInvoice.userId ?? null,
+            fallbackInvoice.date || nowIso.slice(0, 10),
+            fallbackInvoice.customerEmail,
+            fallbackInvoice.plan,
+            fallbackInvoice.amountUsd,
+            fallbackInvoice.createdAt || nowIso
+          ),
+        this.db
+          .prepare("UPDATE invoices SET status = 'REFUNDED' WHERE order_id = ? OR id = ?")
+          .bind(orderId, invId)
+      ]);
+      return;
+    }
     await this.db
       .prepare("UPDATE invoices SET status = 'REFUNDED' WHERE order_id = ? OR id = ?")
       .bind(orderId, `INV-${orderId}`)
@@ -5756,28 +5794,10 @@ export class D1PlatformRepository implements PlatformRepository {
     return page.items;
   }
 
-  async getGlobalMeta(): Promise<PlatformGlobalMeta> {
-    await this.ensureReady();
-    const today = new Date().toISOString().slice(0, 10);
-    const [row, counterRow, couponCountsRes] = await Promise.all([
-      this.db
-        .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
-        .first<{ value_json: string }>(),
-      this.db
-        .prepare('SELECT count FROM daily_api_counters WHERE day = ?')
-        .bind(today)
-        .first<{ count: number }>(),
-      this.db
-        .prepare('SELECT coupon_code, COUNT(*) AS cnt FROM coupon_redemptions GROUP BY coupon_code')
-        .all<{ coupon_code: string; cnt: number }>()
-    ]);
-    let meta: PlatformGlobalMeta;
-    if (!row?.value_json) {
-      meta = defaultGlobalMeta();
-      await this.saveGlobalMeta(meta);
-    } else {
-      meta = { ...defaultGlobalMeta(), ...JSON.parse(row.value_json) };
-    }
+  private async hydrateGlobalMetaFromRawJson(rawJson: string | null): Promise<PlatformGlobalMeta> {
+    const meta: PlatformGlobalMeta = rawJson
+      ? { ...defaultGlobalMeta(), ...JSON.parse(rawJson) }
+      : defaultGlobalMeta();
     if (meta.oauthAppConfig) {
       for (const provider of Object.keys(meta.oauthAppConfig) as OAuthAppProviderKey[]) {
         const pair = meta.oauthAppConfig[provider];
@@ -5797,6 +5817,40 @@ export class D1PlatformRepository implements PlatformRepository {
         this.previousEncryptionKeys
       );
     }
+    // Keep invoices strictly decoupled from settings reads/writes; use listInvoicesPage / recordInvoice.
+    meta.invoices = [];
+    return meta;
+  }
+
+  async getGlobalMeta(): Promise<PlatformGlobalMeta> {
+    await this.ensureReady();
+    const today = new Date().toISOString().slice(0, 10);
+    const [row, counterRow, couponCountsRes] = await Promise.all([
+      this.db
+        .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
+        .first<{ value_json: string }>(),
+      this.db
+        .prepare('SELECT count FROM daily_api_counters WHERE day = ?')
+        .bind(today)
+        .first<{ count: number }>(),
+      this.db
+        .prepare('SELECT coupon_code, COUNT(*) AS cnt FROM coupon_redemptions GROUP BY coupon_code')
+        .all<{ coupon_code: string; cnt: number }>()
+    ]);
+    let effectiveJson = row?.value_json ?? null;
+    if (!effectiveJson) {
+      // Insert defaults ONLY if absent (never overwrite a concurrent commit).
+      const defaultPayload = await this.serializeGlobalMetaForStorage(defaultGlobalMeta());
+      await this.db
+        .prepare("INSERT OR IGNORE INTO platform_meta (key, value_json) VALUES ('global', ?)")
+        .bind(defaultPayload)
+        .run();
+      const afterInit = await this.db
+        .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
+        .first<{ value_json: string }>();
+      effectiveJson = afterInit?.value_json ?? null;
+    }
+    const meta = await this.hydrateGlobalMetaFromRawJson(effectiveJson);
     const couponMap = new Map<string, number>();
     for (const c of couponCountsRes.results) {
       couponMap.set(String(c.coupon_code).toUpperCase(), Number(c.cnt));
@@ -5807,8 +5861,6 @@ export class D1PlatformRepository implements PlatformRepository {
         cpn.redemptions = liveCount;
       }
     }
-    // Keep invoices strictly decoupled from settings reads/writes; use listInvoicesPage / recordInvoice.
-    meta.invoices = [];
 
     const prevDate = meta.apiCallsDate;
     meta.apiCallsDate = today;
@@ -5863,7 +5915,7 @@ export class D1PlatformRepository implements PlatformRepository {
         .prepare("SELECT value_json FROM platform_meta WHERE key = 'global'")
         .first<{ value_json: string }>();
       const prevJson = rawRow?.value_json ?? null;
-      const meta = await this.getGlobalMeta();
+      const meta = await this.hydrateGlobalMetaFromRawJson(prevJson);
       const outcome = await mutator(meta);
       if (!outcome.save) {
         return { meta, value: outcome.value };
@@ -6016,7 +6068,7 @@ export class D1PlatformRepository implements PlatformRepository {
            (SELECT MIN(created_at) FROM web_events) AS oldest,
            (SELECT COUNT(*) FROM invitations WHERE status IN ('ACCEPTED', 'REVOKED') OR created_at <= ?) AS inv,
            (SELECT COUNT(*) FROM pending_flow_deliveries p
-             WHERE p.status IN ('SENT', 'FAILED')
+             WHERE p.status IN ('SENT', 'EXHAUSTED', 'CANCELLED')
                AND p.updated_at <= ?
                AND NOT EXISTS (
                  SELECT 1 FROM flow_delivery_receipts r
@@ -6105,7 +6157,7 @@ export class D1PlatformRepository implements PlatformRepository {
         this.db
           .prepare(
             `DELETE FROM pending_flow_deliveries
-             WHERE status IN ('SENT', 'FAILED')
+             WHERE status IN ('SENT', 'EXHAUSTED', 'CANCELLED')
                AND updated_at <= ?
                AND NOT EXISTS (
                  SELECT 1 FROM flow_delivery_receipts r

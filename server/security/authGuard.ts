@@ -71,8 +71,22 @@ export function sanitizeDisplayName(
 
 export function presentSafeUserProfile(
   profile: UserProfile
-): Omit<UserProfile, 'passwordHash' | 'apiToken'> {
-  const { passwordHash: _ignoredHash, apiToken: _ignoredToken, ...safeUser } = profile;
+): Omit<
+  UserProfile,
+  | 'passwordHash'
+  | 'apiToken'
+  | 'lastDeliveredVerificationToken'
+  | 'lastDeliveredVerificationExpiresAt'
+  | 'verificationTokenDeliveryPending'
+> {
+  const {
+    passwordHash: _ignoredHash,
+    apiToken: _ignoredToken,
+    lastDeliveredVerificationToken: _ignoredLastVerifyToken,
+    lastDeliveredVerificationExpiresAt: _ignoredLastVerifyExp,
+    verificationTokenDeliveryPending: _ignoredVerifyPending,
+    ...safeUser
+  } = profile;
   return safeUser;
 }
 

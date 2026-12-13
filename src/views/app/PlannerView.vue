@@ -1012,6 +1012,7 @@
                       role="button"
                       tabindex="0"
                       :aria-label="`Preview slide ${idx + 1}`"
+                      :aria-pressed="previewSlideIndex === idx"
                       @click="selectPreviewTile(idx)"
                       @keydown.enter.prevent="selectPreviewTile(idx)"
                       @keydown.space.prevent="selectPreviewTile(idx)"
@@ -1027,6 +1028,7 @@
                       role="button"
                       tabindex="0"
                       aria-label="Preview slide 1"
+                      :aria-pressed="previewSlideIndex === 0"
                       @click="selectPreviewTile(0)"
                       @keydown.enter.prevent="selectPreviewTile(0)"
                       @keydown.space.prevent="selectPreviewTile(0)"
@@ -1041,6 +1043,7 @@
                         role="button"
                         tabindex="0"
                         :aria-label="`Preview slide ${idx + 2}`"
+                        :aria-pressed="previewSlideIndex === idx + 1"
                         @click="selectPreviewTile(idx + 1)"
                         @keydown.enter.prevent="selectPreviewTile(idx + 1)"
                         @keydown.space.prevent="selectPreviewTile(idx + 1)"
@@ -1056,6 +1059,7 @@
                       role="button"
                       tabindex="0"
                       aria-label="Preview slide 1"
+                      :aria-pressed="previewSlideIndex === 0"
                       @click="selectPreviewTile(0)"
                       @keydown.enter.prevent="selectPreviewTile(0)"
                       @keydown.space.prevent="selectPreviewTile(0)"
@@ -1070,6 +1074,7 @@
                         role="button"
                         tabindex="0"
                         :aria-label="`Preview slide ${idx + 2}`"
+                        :aria-pressed="previewSlideIndex === idx + 1"
                         @click="selectPreviewTile(idx + 1)"
                         @keydown.enter.prevent="selectPreviewTile(idx + 1)"
                         @keydown.space.prevent="selectPreviewTile(idx + 1)"
@@ -3842,7 +3847,7 @@ async function uploadSingleMediaFile(file: File, fileIndex: number, totalFiles: 
     }
 
     uploadStatusText.value = `${batchPrefix}Finalizing ${file.name}...`;
-    const doneRes = await apiRequest<{
+    type MultipartCompletePayload = {
       data: {
         id: string;
         url: string;
@@ -3852,20 +3857,93 @@ async function uploadSingleMediaFile(file: File, fileIndex: number, totalFiles: 
         transcoded?: boolean;
         processingStatus?: string;
       };
-    }>(`/api/v2/media/multipart/${encodeURIComponent(uploadId)}/complete`, {
-      method: 'POST',
-      headers: { 'X-Upload-Token': uploadToken },
-      body: JSON.stringify({ parts: uploadedParts })
-    });
+    };
+    const reconcileCompletedUpload = async (): Promise<MultipartCompletePayload['data'] | null> => {
+      try {
+        const listRes = await apiRequest<{
+          data?: Array<{
+            id: string;
+            url: string;
+            mimeType: string;
+            mediaType?: 'IMAGE' | 'VIDEO' | 'DOCUMENT';
+          }>;
+        }>(`/api/v2/media?blogId=${encodeURIComponent(String(store.activeBlogId))}`, {
+          timeoutMs: 20_000
+        });
+        const found = (listRes.data || []).find((m) => m.id === initRes.data.id);
+        if (!found) return null;
+        let meta: { thumbnailUrl?: string | null; transcoded?: boolean; processingStatus?: string } | null = null;
+        try {
+          const metaRes = await apiRequest<{
+            data?: { thumbnailUrl?: string | null; transcoded?: boolean; processingStatus?: string };
+          }>(`/api/v2/media/${encodeURIComponent(found.id)}/meta`, { timeoutMs: 15_000 });
+          meta = metaRes.data ?? null;
+        } catch {
+          meta = null;
+        }
+        return {
+          id: found.id,
+          url: found.url,
+          mimeType: found.mimeType || initRes.data.mimeType,
+          mediaType: found.mediaType || initRes.data.mediaType,
+          ...(meta?.thumbnailUrl ? { thumbnailUrl: meta.thumbnailUrl } : {}),
+          ...(meta?.transcoded !== undefined ? { transcoded: meta.transcoded } : {}),
+          ...(meta?.processingStatus ? { processingStatus: meta.processingStatus } : {})
+        };
+      } catch {
+        return null;
+      }
+    };
+    const requestMultipartComplete = () =>
+      apiRequest<MultipartCompletePayload>(
+        `/api/v2/media/multipart/${encodeURIComponent(uploadId)}/complete`,
+        {
+          method: 'POST',
+          // Match the server's 120s VPS assembly budget plus margin so large files are not aborted at 30s.
+          timeoutMs: 135_000,
+          headers: { 'X-Upload-Token': uploadToken },
+          body: JSON.stringify({ parts: uploadedParts })
+        }
+      );
+
+    let completedData: MultipartCompletePayload['data'];
+    try {
+      const doneRes = await requestMultipartComplete();
+      completedData = doneRes.data;
+    } catch (completeErr) {
+      const unknownOutcome =
+        !(completeErr instanceof ApiError) ||
+        completeErr.status === 408 ||
+        completeErr.status >= 502;
+      if (!unknownOutcome) throw completeErr;
+      uploadStatusText.value = `${batchPrefix}Checking upload status for ${file.name}...`;
+      const existing = await reconcileCompletedUpload();
+      if (existing) {
+        completedData = existing;
+      } else {
+        uploadStatusText.value = `${batchPrefix}Retrying finalization for ${file.name}...`;
+        try {
+          const retryRes = await requestMultipartComplete();
+          completedData = retryRes.data;
+        } catch (retryErr) {
+          const lateMatch = await reconcileCompletedUpload();
+          if (lateMatch) {
+            completedData = lateMatch;
+          } else {
+            throw retryErr;
+          }
+        }
+      }
+    }
     appended = {
-      id: doneRes.data.id,
-      url: doneRes.data.url,
-      type: doneRes.data.mediaType,
+      id: completedData.id,
+      url: completedData.url,
+      type: completedData.mediaType,
       title: file.name,
-      mimeType: doneRes.data.mimeType,
-      ...(doneRes.data.thumbnailUrl ? { thumbnailUrl: doneRes.data.thumbnailUrl } : {}),
-      ...(doneRes.data.transcoded !== undefined ? { transcoded: doneRes.data.transcoded } : {}),
-      ...(doneRes.data.processingStatus ? { processingStatus: doneRes.data.processingStatus } : {})
+      mimeType: completedData.mimeType,
+      ...(completedData.thumbnailUrl ? { thumbnailUrl: completedData.thumbnailUrl } : {}),
+      ...(completedData.transcoded !== undefined ? { transcoded: completedData.transcoded } : {}),
+      ...(completedData.processingStatus ? { processingStatus: completedData.processingStatus } : {})
     };
   } else {
     uploadStatusText.value = `${batchPrefix}Uploading ${file.name}...`;

@@ -1087,11 +1087,10 @@ export function createVoutioMediaServer(options) {
         removedTmpDirs += 1;
       } else if (st.isFile() && /^youtube-[a-f0-9]{64}\.json$/.test(name) &&
           !pendingYoutubeUploads.has(name.slice(8, -5))) {
-        // Keep completed idempotency receipts for 30 days so manual retries never duplicate an uploaded video;
-        // expire incomplete resumable upload sessions after 24 hours.
-        const ytState = await readMetaJson(entryPath, null);
-        const isCompletedReceipt = Boolean(ytState?.result?.id);
-        const maxAgeMs = isCompletedReceipt ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000;
+        // Keep both completed idempotency receipts and unconfirmed resumable upload sessions for
+        // 30 days so a lost final-PUT response remains recoverable via status probe without
+        // creating duplicate YouTube videos.
+        const maxAgeMs = 30 * 24 * 60 * 60 * 1000;
         if (now - st.mtimeMs > maxAgeMs) {
           await fsp.rm(entryPath, { force: true }).catch(() => {});
         }

@@ -1375,13 +1375,51 @@ export function registerProductionExtraRoutes(
       return { data: targetRecord };
     }
 
-    // Resolve the Meta providerUserId across linked social identities and Meta-family OAuth credentials
-    // and erase matching provider links/tokens before marking the confirmation COMPLETED.
+    // Resolve the Meta providerUserId across linked social identities, persisted app-scoped
+    // grantor links, direct matching credentials, and any operator-confirmed additionalTargets.
+    const body = (req.body ?? {}) as {
+      additionalTargets?: Array<{ blogId?: number; network?: string }>;
+      grantorResolved?: boolean;
+    };
     const providerUserId = targetRecord.providerUserId;
     const metaNetworks: NetworkKey[] = ['facebook', 'instagram', 'threads', 'metaAds'];
+    const extraTargetKeys = new Set<string>();
+    if (Array.isArray(body.additionalTargets)) {
+      for (const item of body.additionalTargets) {
+        const bId = Number(item?.blogId);
+        const net = String(item?.network || '') as NetworkKey;
+        if (Number.isInteger(bId) && bId > 0 && metaNetworks.includes(net)) {
+          extraTargetKeys.add(`${bId}:${net}`);
+        }
+      }
+    }
+
+    const targets = new Map<string, { userId: number; blogId: number; network: NetworkKey }>();
+    const pendingEntry = pendingMap && Object.hasOwn(pendingMap, code) ? pendingMap[code] : undefined;
+    for (const prevTarget of pendingEntry?.pendingDisconnects ?? []) {
+      if (metaNetworks.includes(prevTarget.network)) {
+        targets.set(`${prevTarget.blogId}:${prevTarget.network}`, prevTarget);
+      }
+    }
+    for (const grant of globalMeta.metaGrantorLinks?.[providerUserId] ?? []) {
+      if (metaNetworks.includes(grant.network)) {
+        targets.set(`${grant.blogId}:${grant.network}`, {
+          userId: grant.userId,
+          blogId: grant.blogId,
+          network: grant.network
+        });
+      }
+    }
+
     const allUsers = await repo.listUsers();
-    let unlinkedIdentities = 0;
-    let deletedCredentials = 0;
+    const linkedAccountIds = new Set<number>();
+    const unresolvedCandidates: Array<{
+      userId: number;
+      blogId: number;
+      network: NetworkKey;
+      accountId: string;
+      accountHandle: string;
+    }> = [];
 
     for (const summary of allUsers) {
       const account = await repo.getUserById(summary.userId, { chunks: 'none' });
@@ -1390,48 +1428,125 @@ export function registerProductionExtraRoutes(
         (id) => id.provider === 'facebook' && id.providerUserId === providerUserId
       );
       if (hasLinkedMeta) {
-        const res = await runAtomicUserMutation(
-          repo,
-          account.userId,
-          (fresh) => {
-            const before = fresh.workspace.user.socialIdentities ?? [];
-            const filtered = before.filter(
-              (id) => !(id.provider === 'facebook' && id.providerUserId === providerUserId)
-            );
-            if (filtered.length === before.length) return { save: false, value: 0 };
-            fresh.workspace.user.socialIdentities = filtered;
-            return { save: true, value: before.length - filtered.length };
-          },
-          { hydration: { chunks: 'none' } }
-        );
-        unlinkedIdentities += res?.value ?? 0;
+        linkedAccountIds.add(account.userId);
       }
 
       for (const brand of account.workspace.brands) {
         const creds = await repo.listOAuthCredentialsByBlog(brand.blogId);
+        const seenNetworks = new Set<NetworkKey>();
         for (const cred of creds) {
-          if (metaNetworks.includes(cred.network) && cred.accountId === providerUserId) {
-            await repo.deleteOAuthCredential(brand.blogId, cred.network);
-            deletedCredentials += 1;
-            await runAtomicUserMutation(
-              repo,
-              account.userId,
-              (fresh) => {
-                const liveBrand = fresh.workspace.brands.find((b) => b.blogId === brand.blogId);
-                if (!liveBrand) return { save: false, value: false };
-                const conn = liveBrand.connections?.[cred.network];
-                if (!conn || !conn.connected) return { save: false, value: false };
-                conn.connected = false;
-                conn.verified = false;
-                conn.accountId = null;
-                conn.accountHandle = null;
-                return { save: true, value: true };
-              },
-              { hydration: { chunks: 'none' } }
-            );
+          if (!metaNetworks.includes(cred.network)) continue;
+          seenNetworks.add(cred.network);
+          const key = `${brand.blogId}:${cred.network}`;
+          if (cred.accountId === providerUserId || extraTargetKeys.has(key)) {
+            targets.set(key, { userId: account.userId, blogId: brand.blogId, network: cred.network });
+          } else if (hasLinkedMeta && !targets.has(key)) {
+            // A Facebook Page or IG/Ads credential stores the Page/asset ID, not the granting
+            // person's app-scoped user_id. Without a grantor link or operator resolution, do not
+            // silently skip it and claim COMPLETED.
+            unresolvedCandidates.push({
+              userId: account.userId,
+              blogId: brand.blogId,
+              network: cred.network,
+              accountId: cred.accountId ?? '',
+              accountHandle: cred.accountHandle ?? ''
+            });
+          }
+        }
+        // Also honor operator-supplied additionalTargets whose credential was already removed
+        // on a prior interrupted attempt while the workspace connection remained marked connected.
+        for (const net of metaNetworks) {
+          const key = `${brand.blogId}:${net}`;
+          if (extraTargetKeys.has(key) && !seenNetworks.has(net)) {
+            targets.set(key, { userId: account.userId, blogId: brand.blogId, network: net });
           }
         }
       }
+    }
+
+    if (unresolvedCandidates.length > 0 && body.grantorResolved !== true) {
+      reply.code(409);
+      return {
+        code: 'META_GRANTOR_RESOLUTION_REQUIRED',
+        error:
+          'One or more Meta Page/asset credentials belong to a linked account without an app-scoped grantor mapping. Verify which credentials were granted by this user and re-submit with additionalTargets (and grantorResolved: true once confirmed).',
+        unresolvedCandidates
+      };
+    }
+
+    const targetList = Array.from(targets.values());
+    if (targetList.length > 0) {
+      // Persist the disconnect targets BEFORE deleting credentials so a transient workspace
+      // save failure remains fully retryable even after the OAuth credential row is gone.
+      await repo.updateGlobalMeta((metaDoc) => {
+        const nextPending = { ...(metaDoc.metaDataDeletionPending ?? {}) };
+        const nextArchive = { ...(metaDoc.metaDataDeletionRequests ?? {}) };
+        const existing =
+          (Object.hasOwn(nextPending, code) ? nextPending[code] : undefined) ||
+          (Object.hasOwn(nextArchive, code) ? nextArchive[code] : undefined);
+        if (!existing || existing.status === 'COMPLETED') {
+          return { save: false, value: false };
+        }
+        nextPending[code] = {
+          confirmationCode: existing.confirmationCode,
+          providerUserId: existing.providerUserId,
+          status: 'PENDING',
+          requestedAt: existing.requestedAt,
+          updatedAt: new Date().toISOString(),
+          pendingDisconnects: targetList
+        };
+        if (Object.hasOwn(nextArchive, code) && nextArchive[code]?.status === 'PENDING') {
+          delete nextArchive[code];
+          metaDoc.metaDataDeletionRequests = nextArchive;
+        }
+        metaDoc.metaDataDeletionPending = nextPending;
+        return { save: true, value: true };
+      });
+    }
+
+    let unlinkedIdentities = 0;
+    let deletedCredentials = 0;
+
+    for (const userId of linkedAccountIds) {
+      const res = await runAtomicUserMutation(
+        repo,
+        userId,
+        (fresh) => {
+          const before = fresh.workspace.user.socialIdentities ?? [];
+          const filtered = before.filter(
+            (id) => !(id.provider === 'facebook' && id.providerUserId === providerUserId)
+          );
+          if (filtered.length === before.length) return { save: false, value: 0 };
+          fresh.workspace.user.socialIdentities = filtered;
+          return { save: true, value: before.length - filtered.length };
+        },
+        { hydration: { chunks: 'none' } }
+      );
+      unlinkedIdentities += res?.value ?? 0;
+    }
+
+    for (const target of targetList) {
+      const existingCred = await repo.getOAuthCredential(target.blogId, target.network);
+      if (existingCred) {
+        await repo.deleteOAuthCredential(target.blogId, target.network);
+        deletedCredentials += 1;
+      }
+      await runAtomicUserMutation(
+        repo,
+        target.userId,
+        (fresh) => {
+          const liveBrand = fresh.workspace.brands.find((b) => b.blogId === target.blogId);
+          if (!liveBrand) return { save: false, value: false };
+          const conn = liveBrand.connections?.[target.network];
+          if (!conn || !conn.connected) return { save: false, value: false };
+          conn.connected = false;
+          conn.verified = false;
+          conn.accountId = null;
+          conn.accountHandle = null;
+          return { save: true, value: true };
+        },
+        { hydration: { chunks: 'none' } }
+      );
     }
 
     const completedAt = new Date().toISOString();
@@ -1444,6 +1559,30 @@ export function registerProductionExtraRoutes(
         (Object.hasOwn(nextArchive, code) ? nextArchive[code] : undefined);
       if (!source) return { save: false, value: null };
       delete nextPending[code];
+
+      // Migrate any legacy PENDING records out of metaDataDeletionRequests BEFORE pruning so
+      // archive compaction can never evict an active pending request.
+      for (const [legacyCode, rec] of Object.entries(nextArchive)) {
+        if (rec?.status === 'PENDING') {
+          if (legacyCode !== code && !Object.hasOwn(nextPending, legacyCode)) {
+            nextPending[legacyCode] = {
+              confirmationCode: rec.confirmationCode,
+              providerUserId: rec.providerUserId,
+              status: 'PENDING',
+              requestedAt: rec.requestedAt,
+              updatedAt: rec.updatedAt
+            };
+          }
+          delete nextArchive[legacyCode];
+        }
+      }
+
+      if (metaDoc.metaGrantorLinks && Object.hasOwn(metaDoc.metaGrantorLinks, providerUserId)) {
+        const nextGrantors = { ...metaDoc.metaGrantorLinks };
+        delete nextGrantors[providerUserId];
+        metaDoc.metaGrantorLinks = nextGrantors;
+      }
+
       const completedRecord = {
         confirmationCode: source.confirmationCode,
         providerUserId: source.providerUserId,
@@ -1454,11 +1593,13 @@ export function registerProductionExtraRoutes(
         resolutionNote
       };
       nextArchive[code] = completedRecord;
-      const entries = Object.entries(nextArchive);
+      const completedEntries = Object.entries(nextArchive).filter(([, rec]) => rec?.status === 'COMPLETED');
       metaDoc.metaDataDeletionPending = nextPending;
       // Only completed records are subject to bounded archive retention.
       metaDoc.metaDataDeletionRequests =
-        entries.length > 1000 ? Object.fromEntries(entries.slice(-1000)) : nextArchive;
+        completedEntries.length > 1000
+          ? Object.fromEntries(completedEntries.slice(-1000))
+          : Object.fromEntries(completedEntries);
       return { save: true, value: completedRecord };
     });
 
@@ -4861,7 +5002,20 @@ export function registerProductionExtraRoutes(
         metaAdsSyncCursor: _cursor,
         ...safeBrand
       } = access.brand;
-      return { data: safeBrand };
+      const redactedConnections = safeBrand.connections
+        ? {
+            ...safeBrand.connections,
+            ...(safeBrand.connections.web
+              ? {
+                  web: {
+                    ...safeBrand.connections.web,
+                    accountId: safeBrand.connections.web.connected ? `web-${safeBrand.blogId}` : null
+                  }
+                }
+              : {})
+          }
+        : safeBrand.connections;
+      return { data: { ...safeBrand, connections: redactedConnections } };
     }
     return { data: access.brand };
   });
@@ -5304,6 +5458,7 @@ export function registerProductionExtraRoutes(
       if (!codeOk) {
         reply.code(401);
         return {
+          code: 'STEP_UP_AUTH_REQUIRED',
           error: 'Enter a valid 6-digit authenticator code to disable two-factor authentication.'
         };
       }

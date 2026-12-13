@@ -942,6 +942,8 @@ export function registerProductionCoreRoutes(
 
     const verifiedHash = user.passwordHash;
     const verifiedSalt = user.passwordSalt;
+    const verifiedTotpEnabled = Boolean(user.totpEnabled);
+    const verifiedTotpSecret = user.totpSecret ?? null;
     const shouldUpgradeHash = needsPasswordRehash(verifiedHash);
     if (shouldUpgradeHash || acceptedTotpStep !== null) {
       const upgraded = shouldUpgradeHash ? await hashPassword(password) : null;
@@ -949,6 +951,12 @@ export function registerProductionCoreRoutes(
         repo,
         user.userId,
         async (fresh) => {
+          if (
+            Boolean(fresh.totpEnabled) !== verifiedTotpEnabled ||
+            (fresh.totpSecret ?? null) !== verifiedTotpSecret
+          ) {
+            return { save: false, value: { replayed: false, staleCredential: true } };
+          }
           let passwordChangedDuringLogin = false;
           if (fresh.passwordHash !== verifiedHash || fresh.passwordSalt !== verifiedSalt) {
             const stillMatches = await verifyPassword(password, fresh.passwordHash, fresh.passwordSalt);
@@ -1662,6 +1670,9 @@ export function registerProductionCoreRoutes(
     user.workspace.user.emailVerified = true;
     user.workspace.user.emailEverVerified = true;
     user.workspace.user.verificationTokenExpiresAt = null;
+    user.workspace.user.lastDeliveredVerificationToken = null;
+    user.workspace.user.lastDeliveredVerificationExpiresAt = null;
+    user.workspace.user.verificationTokenDeliveryPending = false;
     user.verificationToken = null;
     if (pendingRefUid && user.workspace.affiliation) {
       user.workspace.affiliation.referralCredited = true;
@@ -1702,6 +1713,11 @@ export function registerProductionCoreRoutes(
     const freshToken = randomToken('vrf', 20);
     const freshTokenStoredHash = `sha256:${await sha256Hex(freshToken)}`;
     const expiresAt = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+    const isTokenUnexpired = (exp: string | null | undefined): boolean => {
+      if (!exp) return true;
+      const parsed = Date.parse(exp);
+      return !Number.isFinite(parsed) || parsed > Date.now();
+    };
     const updated = await runAtomicUserMutation(
       repo,
       auth.user.userId,
@@ -1711,25 +1727,34 @@ export function registerProductionCoreRoutes(
             save: false,
             value: {
               alreadyVerified: true as const,
-              email: fresh.email,
-              prevToken: null as string | null,
-              prevExpiresAt: null as string | null
+              email: fresh.email
             }
           };
         }
-        const prevToken = fresh.verificationToken;
-        const prevExpiresAt = fresh.workspace.user.verificationTokenExpiresAt ?? null;
+        // Only snapshot the current token as last-delivered when it is not itself from an
+        // in-flight/unconfirmed resend, so overlapping failed resends preserve T0 instead of T1.
+        if (!fresh.workspace.user.verificationTokenDeliveryPending) {
+          if (fresh.verificationToken && isTokenUnexpired(fresh.workspace.user.verificationTokenExpiresAt)) {
+            fresh.workspace.user.lastDeliveredVerificationToken = fresh.verificationToken;
+            fresh.workspace.user.lastDeliveredVerificationExpiresAt =
+              fresh.workspace.user.verificationTokenExpiresAt ?? null;
+          } else {
+            fresh.workspace.user.lastDeliveredVerificationToken = null;
+            fresh.workspace.user.lastDeliveredVerificationExpiresAt = null;
+          }
+        }
         fresh.verificationToken = freshToken;
         fresh.workspace.user.verificationTokenExpiresAt = expiresAt;
+        fresh.workspace.user.verificationTokenDeliveryPending = true;
         return {
           save: true,
-          value: { alreadyVerified: false as const, email: fresh.email, prevToken, prevExpiresAt }
+          value: { alreadyVerified: false as const, email: fresh.email }
         };
       },
       { initialUser: auth.user, hydration: { chunks: 'none' } }
     );
     if (!updated || updated.value.alreadyVerified) {
-      return { ok: true, alreadyVerified: true, verificationEmailSent: false };
+      return { ok: true, alreadyVerified: true, verificationEmailSent: false, previousLinkPreserved: false };
     }
     const origin = getRequestOrigin(req);
     const verifyUrl = `${origin}/activate-user?token=${encodeURIComponent(freshToken)}`;
@@ -1746,17 +1771,30 @@ export function registerProductionCoreRoutes(
         footerNote: 'You requested a fresh email verification link from your Voution workspace.'
       })
     });
-    const prevExpiresMs = updated.value.prevExpiresAt ? Date.parse(updated.value.prevExpiresAt) : Number.NaN;
-    const prevStillValid = Boolean(
-      updated.value.prevToken &&
-        (!updated.value.prevExpiresAt || !Number.isFinite(prevExpiresMs) || prevExpiresMs > Date.now())
-    );
-    if (!delivery.delivered && prevStillValid && updated.value.prevToken) {
-      // Conditionally restore a still-valid previous verification token only if the account is
-      // still unverified and no newer resend replaced the failed token in the meantime.
-      const prevToken = updated.value.prevToken;
-      const prevExpiresAt = updated.value.prevExpiresAt;
+    if (delivery.delivered) {
       await runAtomicUserMutation(
+        repo,
+        auth.user.userId,
+        (fresh) => {
+          if (fresh.emailVerified) return { save: false, value: false };
+          fresh.workspace.user.lastDeliveredVerificationToken = freshTokenStoredHash;
+          fresh.workspace.user.lastDeliveredVerificationExpiresAt = expiresAt;
+          const stillCurrent =
+            fresh.verificationToken === freshTokenStoredHash || fresh.verificationToken === freshToken;
+          if (stillCurrent) {
+            fresh.workspace.user.verificationTokenDeliveryPending = false;
+          }
+          return { save: true, value: true };
+        },
+        { hydration: { chunks: 'none' } }
+      ).catch(() => undefined);
+      return { ok: true, alreadyVerified: false, verificationEmailSent: true, previousLinkPreserved: false };
+    }
+    // Delivery failed: restore the last confirmed-delivered, unexpired verification token only if
+    // the account is still unverified and no newer resend superseded this attempt.
+    let previousLinkPreserved = false;
+    try {
+      const restored = await runAtomicUserMutation(
         repo,
         auth.user.userId,
         (fresh) => {
@@ -1764,14 +1802,23 @@ export function registerProductionCoreRoutes(
           const stillMatchesFailed =
             fresh.verificationToken === freshTokenStoredHash || fresh.verificationToken === freshToken;
           if (!stillMatchesFailed) return { save: false, value: false };
-          fresh.verificationToken = prevToken;
-          fresh.workspace.user.verificationTokenExpiresAt = prevExpiresAt;
+          const restoreToken = fresh.workspace.user.lastDeliveredVerificationToken ?? null;
+          const restoreExpiresAt = fresh.workspace.user.lastDeliveredVerificationExpiresAt ?? null;
+          if (!restoreToken || !isTokenUnexpired(restoreExpiresAt)) {
+            return { save: false, value: false };
+          }
+          fresh.verificationToken = restoreToken;
+          fresh.workspace.user.verificationTokenExpiresAt = restoreExpiresAt;
+          fresh.workspace.user.verificationTokenDeliveryPending = false;
           return { save: true, value: true };
         },
         { hydration: { chunks: 'none' } }
-      ).catch(() => undefined);
+      );
+      previousLinkPreserved = Boolean(restored?.value);
+    } catch {
+      previousLinkPreserved = false;
     }
-    return { ok: true, alreadyVerified: false, verificationEmailSent: delivery.delivered };
+    return { ok: true, alreadyVerified: false, verificationEmailSent: false, previousLinkPreserved };
   });
 
   app.post('/api/v2/auth/bootstrap-admin', async (req, reply) => {
@@ -2387,7 +2434,7 @@ export function registerProductionCoreRoutes(
         );
         if (!validCurrentPwd) {
           reply.code(401);
-          return { error: 'Current password is incorrect.' };
+          return { code: 'STEP_UP_AUTH_REQUIRED', error: 'Current password is incorrect.' };
         }
         const conflict = await repo.getUserByEmail(nextEmail);
         if (conflict && conflict.userId !== user.userId) {
@@ -2406,6 +2453,9 @@ export function registerProductionCoreRoutes(
         user.workspace.user.verificationTokenExpiresAt = new Date(
           Date.now() + 48 * 3600 * 1000
         ).toISOString();
+        user.workspace.user.lastDeliveredVerificationToken = null;
+        user.workspace.user.lastDeliveredVerificationExpiresAt = null;
+        user.workspace.user.verificationTokenDeliveryPending = false;
         user.verificationToken = freshVerificationToken;
         emailChanged = true;
       }
@@ -2432,7 +2482,7 @@ export function registerProductionCoreRoutes(
       const valid = await verifyPassword(currentPassword, user.passwordHash, user.passwordSalt);
       if (!valid) {
         reply.code(401);
-        return { error: 'Current password is incorrect.' };
+        return { code: 'STEP_UP_AUTH_REQUIRED', error: 'Current password is incorrect.' };
       }
       const nextPwdCheck = validatePasswordPolicy(newPassword);
       if (!nextPwdCheck.ok) {
@@ -3059,7 +3109,7 @@ export function registerProductionCoreRoutes(
           connected: true,
           verified: true,
           authMode: 'tracker' as const,
-          accountId: conn.accountId || (canSeeTrackingKey ? brand.trackingKey : null) || `web-${brand.blogId}`,
+          accountId: canSeeTrackingKey ? conn.accountId || brand.trackingKey || `web-${brand.blogId}` : `web-${brand.blogId}`,
           accountHandle: conn.accountHandle || brand.websiteDomain || 'Live tracker connected'
         };
       }
@@ -3101,12 +3151,13 @@ export function registerProductionCoreRoutes(
     }
     const conn = ensureBrandConnectionMap(access.brand)[network];
     if (!conn || !conn.connected) return { data: {} };
+    const canSeeTrackingKey = access.role !== 'CLIENT_REVIEWER';
     return {
       data: {
         connected: true,
         verified: Boolean(conn.verified),
         lastSync: conn.lastSync,
-        accountId: conn.accountId,
+        accountId: network === 'web' && !canSeeTrackingKey ? `web-${access.brand.blogId}` : conn.accountId,
         accountHandle: conn.accountHandle
       }
     };
@@ -5750,8 +5801,15 @@ export function registerProductionCoreRoutes(
         return { ok: false, error: `SmartLink theme.${key} must be a valid hex color (e.g. #ffffff).` };
       }
       const trimmed = val.trim();
-      const unchangedLegacy = Boolean(currentTheme && trimmed === currentTheme[typedKey]);
-      if (!unchangedLegacy && !SMARTLINK_HEX_COLOR_RE.test(trimmed)) {
+      const storedVal = currentTheme ? currentTheme[typedKey] : undefined;
+      const unchangedLegacy =
+        typeof storedVal === 'string' && (val === storedVal || trimmed === storedVal.trim());
+      if (!SMARTLINK_HEX_COLOR_RE.test(trimmed)) {
+        if (unchangedLegacy) {
+          // Accept an unchanged stored legacy color for round-trip edits, but omit it from the
+          // write patch so concurrent edits to a valid hex color are never overwritten on retry.
+          continue;
+        }
         return { ok: false, error: `SmartLink theme.${key} must be a valid hex color (e.g. #ffffff).` };
       }
       patch[typedKey] = trimmed;
