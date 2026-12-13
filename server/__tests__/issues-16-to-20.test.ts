@@ -565,7 +565,7 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       expect(pptxRes.statusCode).toBe(400);
 
       // Expected canonical totals across Instagram + live Web + stored Facebook history:
-      // impressions = 700 + 12 + 99999 = 100711
+      // views = 700 + 99999 = 100699, plus 12 separate website pageviews
       // reach = 450 + 5 + 88888 = 89343
       // latestFollowers = 920 (Instagram stock; website visitors are a daily count, audit #127)
       // followersDelta = 920 - 1200 (opening balance observed on 2026-11-05, before the window) = -280
@@ -580,7 +580,9 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       const kpiById = Object.fromEntries(
         summaryData.kpis.map((k: { id: string; value: number | string; deltaText: string }) => [k.id, k])
       );
-      expect(kpiById.impressions.value).toBe(100711);
+      expect(kpiById.impressions.value).toBe(100699);
+      expect(kpiById.pageviews.value).toBe(12);
+      expect(summaryData.deliveryTotals).toEqual({ impressions: null, views: 100699, pageviews: 12 });
       expect(kpiById.reach.value).toBe(89343);
       expect(kpiById.followers.value).toBe(920);
       expect(kpiById.followers.deltaText).toContain('-280 net');
@@ -605,7 +607,9 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
         csvImpr += Number(cols[3]);
         csvReach += Number(cols[4]);
       }
-      expect(csvImpr).toBe(100711);
+      expect(csvImpr).toBe(100699);
+      expect(csvRes.body.split('\r\n')[0]).toContain('channel,views,reach');
+      expect(csvLines.map((line) => Number(line.split(',').at(-1)))).toEqual([5, 7]);
       expect(csvReach).toBe(89343);
 
       // 3. Report generation matches canonical metrics and date-filtered postsPublished
@@ -619,7 +623,9 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       const report = reportRes.json().data;
       expect(report.format).toBe('PDF');
       expect(report.summaryMetrics).toEqual({
-        impressions: 100711,
+        impressions: 100699,
+        deliveryUnit: 'views',
+        deliveryTotals: { impressions: null, views: 100699, pageviews: 12 },
         reach: 89343,
         followersDelta: -280,
         postsPublished: 2
@@ -635,11 +641,12 @@ describe('Issues #16-#20 Hardening & Analytics Accuracy', () => {
       expect(downloadRes.headers['content-type']).toContain('application/pdf');
       const pdfText = downloadRes.rawPayload.toString('latin1');
       expect(pdfText.startsWith('%PDF-1.4')).toBe(true);
-      expect(pdfText).toContain('(100,711)');
+      expect(pdfText).toContain('(100,699)');
+      expect(pdfText).toContain('(pageviews: 12)');
       expect(pdfText).toContain('(89,343)');
       expect(pdfText).toContain('(-280)');
-      expect(pdfText).toContain('(100404)'); // Day 1 combined impressions (400 + 5 + 99999)
-      expect(pdfText).toContain('(307)'); // Day 2 combined impressions (300 + 7)
+      expect(pdfText).toContain('(100399)'); // 400 + 99999 views
+      expect(pdfText).toContain('(300)'); // Excludes 7 pageviews
     } finally {
       await app.close();
     }

@@ -91,6 +91,9 @@ export default {
   },
 
   async scheduled(_event: unknown, env: WorkerEnv): Promise<void> {
+    if (env.ENABLE_WORKER_CRON !== 'true') {
+      return;
+    }
     await handleEdgeScheduled(env);
   }
 };

@@ -27,6 +27,7 @@ import {
   formatMaskedApiTokenPrefix,
   generateTotpSecret,
   hashStoredToken,
+  hmacSha256Hex,
   isNonAuthenticableApiToken,
   randomToken,
   sha256Hex,
@@ -137,6 +138,7 @@ import {
   type Brand,
   type CampaignDashboardItem,
   type CompetitorProfile,
+  type CouponItem,
   type InboxChannelSubtype,
   type InboxHandoffStatus,
   type KnowledgeBaseEntry,
@@ -514,10 +516,11 @@ export function registerProductionExtraRoutes(
     const webConnected =
       Boolean(brand.connections.web?.connected) || (blogId > 0 && (await repo.hasBrandWebEvents(blogId)));
     const overview = await computeRealtimeAnalytics(repo, blogId, webConnected);
+    const canSeeTrackingKey = canMutateBrandRole(access.role);
     return {
       data: {
         ...overview,
-        trackingKey: brand.trackingKey || '',
+        trackingKey: canSeeTrackingKey ? brand.trackingKey || '' : '',
         trackerUrl: `${getRequestOrigin(req)}/tracker.js`
       }
     };
@@ -700,8 +703,7 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { uploadId, partNumber: partStr } = req.params as { uploadId: string; partNumber: string };
-    const q = (req.query ?? {}) as { uploadToken?: string };
-    const token = req.headers?.['x-upload-token'] || q.uploadToken;
+    const token = typeof req.headers?.['x-upload-token'] === 'string' ? req.headers['x-upload-token'] : undefined;
     const claims = await verifyMultipartUploadToken(token, uploadId, req.env);
     if (!claims) {
       reply.code(401);
@@ -775,9 +777,10 @@ export function registerProductionExtraRoutes(
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { uploadId } = req.params as { uploadId: string };
-    const q = (req.query ?? {}) as { uploadToken?: string };
     const body = (req.body ?? {}) as { uploadToken?: string };
-    const token = req.headers?.['x-upload-token'] || q.uploadToken || body.uploadToken;
+    const token =
+      (typeof req.headers?.['x-upload-token'] === 'string' ? req.headers['x-upload-token'] : undefined) ||
+      body.uploadToken;
     const claims = await verifyMultipartUploadToken(token, uploadId, req.env);
     if (!claims) {
       reply.code(401);
@@ -1152,6 +1155,494 @@ export function registerProductionExtraRoutes(
     return { __redirectUrl: res.redirectUrl } satisfies RedirectHttpPayload;
   });
 
+  const verifyMetaSignedRequest = async (
+    signedRequest: string,
+    secrets: string[]
+  ): Promise<{ user_id?: string; algorithm?: string; issued_at?: number } | null> => {
+    const parts = signedRequest.trim().split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const [encodedSig, encodedPayload] = parts;
+    const decodeBase64Url = (input: string): Uint8Array | null => {
+      try {
+        const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
+        const binary = atob(padded);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+        return bytes;
+      } catch {
+        return null;
+      }
+    };
+    const sigBytes = decodeBase64Url(encodedSig);
+    const payloadBytes = decodeBase64Url(encodedPayload);
+    if (!sigBytes || sigBytes.length !== 32 || !payloadBytes) return null;
+    let sigHex = '';
+    for (let i = 0; i < sigBytes.length; i += 1) sigHex += sigBytes[i].toString(16).padStart(2, '0');
+    let parsedUnknown: unknown;
+    try {
+      parsedUnknown = JSON.parse(new TextDecoder().decode(payloadBytes));
+    } catch {
+      return null;
+    }
+    if (!parsedUnknown || typeof parsedUnknown !== 'object' || Array.isArray(parsedUnknown)) {
+      return null;
+    }
+    const rawObj = parsedUnknown as Record<string, unknown>;
+    if (rawObj.algorithm !== undefined) {
+      if (typeof rawObj.algorithm !== 'string' || rawObj.algorithm.toUpperCase() !== 'HMAC-SHA256') {
+        return null;
+      }
+    }
+    if (
+      rawObj.user_id !== undefined &&
+      typeof rawObj.user_id !== 'string' &&
+      typeof rawObj.user_id !== 'number'
+    ) {
+      return null;
+    }
+    if (rawObj.issued_at !== undefined && typeof rawObj.issued_at !== 'number') {
+      return null;
+    }
+    const parsed: { user_id?: string; algorithm?: string; issued_at?: number } = {
+      user_id: rawObj.user_id !== undefined ? String(rawObj.user_id) : undefined,
+      algorithm: typeof rawObj.algorithm === 'string' ? rawObj.algorithm : undefined,
+      issued_at: typeof rawObj.issued_at === 'number' ? rawObj.issued_at : undefined
+    };
+    for (const secret of secrets) {
+      if (!secret) continue;
+      const expectedHex = (await hmacSha256Hex(secret, encodedPayload)).toLowerCase();
+      if (timingSafeEqualStr(sigHex, expectedHex)) {
+        return parsed;
+      }
+    }
+    return null;
+  };
+
+  // Meta App Review compliance callbacks (INFO-05): Deauthorize & Data Deletion
+  app.post('/api/v2/webhooks/meta/deauthorize', async (req, reply) => {
+    const meta = await repo.getGlobalMeta();
+    const secrets = [
+      req.env?.META_APP_SECRET || '',
+      resolveProviderCredentials('meta', req.env, meta).clientSecret || '',
+      resolveProviderCredentials('facebook_login', req.env, meta).clientSecret || '',
+      resolveProviderCredentials('instagram', req.env, meta).clientSecret || ''
+    ].filter(Boolean);
+    if (secrets.length === 0) {
+      reply.code(503);
+      return { error: 'Meta app secret is not configured.' };
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { signed_request?: unknown };
+    const signedReq = typeof body.signed_request === 'string' ? body.signed_request : '';
+    const parsed = signedReq ? await verifyMetaSignedRequest(signedReq, secrets) : null;
+    if (!parsed) {
+      reply.code(401);
+      return { error: 'Invalid Meta signed_request.' };
+    }
+    return {
+      ok: true,
+      deauthorized: true,
+      providerUserId: typeof parsed.user_id === 'string' ? parsed.user_id : null
+    };
+  });
+
+  app.post('/api/v2/webhooks/meta/data-deletion', async (req, reply) => {
+    const meta = await repo.getGlobalMeta();
+    const secrets = [
+      req.env?.META_APP_SECRET || '',
+      resolveProviderCredentials('meta', req.env, meta).clientSecret || '',
+      resolveProviderCredentials('facebook_login', req.env, meta).clientSecret || '',
+      resolveProviderCredentials('instagram', req.env, meta).clientSecret || ''
+    ].filter(Boolean);
+    if (secrets.length === 0) {
+      reply.code(503);
+      return { error: 'Meta app secret is not configured.' };
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { signed_request?: unknown };
+    const signedReq = typeof body.signed_request === 'string' ? body.signed_request : '';
+    const parsed = signedReq ? await verifyMetaSignedRequest(signedReq, secrets) : null;
+    if (!parsed) {
+      reply.code(401);
+      return { error: 'Invalid Meta signed_request.' };
+    }
+    const providerUserId = typeof parsed.user_id === 'string' ? parsed.user_id.trim() : '';
+    if (!providerUserId) {
+      reply.code(400);
+      return { error: 'Missing Meta user_id in signed_request.' };
+    }
+    const nowIso = new Date().toISOString();
+    const persisted = await repo.updateGlobalMeta<{
+      confirmationCode: string;
+      providerUserId: string;
+      status: 'PENDING' | 'COMPLETED';
+      requestedAt: string;
+      updatedAt: string;
+    }>((globalMeta) => {
+      const pendingMap = { ...(globalMeta.metaDataDeletionPending ?? {}) };
+      const archiveMap = { ...(globalMeta.metaDataDeletionRequests ?? {}) };
+      const existingPending = Object.values(pendingMap).find(
+        (entry) => entry.providerUserId === providerUserId
+      );
+      if (existingPending) {
+        return { save: false, value: existingPending };
+      }
+      const existingLegacyPending = Object.values(archiveMap).find(
+        (entry) => entry.providerUserId === providerUserId && entry.status === 'PENDING'
+      );
+      if (existingLegacyPending) {
+        return { save: false, value: existingLegacyPending };
+      }
+      const confirmationCode = randomToken('mdd', 10);
+      const record = {
+        confirmationCode,
+        providerUserId,
+        status: 'PENDING' as const,
+        requestedAt: nowIso,
+        updatedAt: nowIso
+      };
+      // Store outstanding PENDING requests separately so they are NEVER evicted to make room for new callbacks.
+      pendingMap[confirmationCode] = record;
+      globalMeta.metaDataDeletionPending = pendingMap;
+      return { save: true, value: record };
+    });
+    const confirmationCode = persisted.value.confirmationCode;
+    const origin = getRequestOrigin(req);
+    return {
+      url: `${origin}/legal/data-deletion?code=${encodeURIComponent(confirmationCode)}`,
+      confirmation_code: confirmationCode
+    };
+  });
+
+  app.get('/api/v2/public/meta/data-deletion/:code', async (req, reply) => {
+    const code = String((req.params as { code?: string }).code || '').trim();
+    if (!/^mdd_[A-Za-z0-9_-]{6,64}$/.test(code)) {
+      reply.code(404);
+      return { error: 'Data deletion request not found.' };
+    }
+    const globalMeta = await repo.getGlobalMeta();
+    const pendingMap = globalMeta.metaDataDeletionPending;
+    const archiveMap = globalMeta.metaDataDeletionRequests;
+    const record =
+      (pendingMap && Object.hasOwn(pendingMap, code) ? pendingMap[code] : undefined) ||
+      (archiveMap && Object.hasOwn(archiveMap, code) ? archiveMap[code] : undefined);
+    if (!record) {
+      reply.code(404);
+      return { error: 'Data deletion request not found.' };
+    }
+    reply.header('Cache-Control', 'no-store');
+    return {
+      data: {
+        confirmationCode: record.confirmationCode,
+        status: record.status,
+        requestedAt: record.requestedAt,
+        updatedAt: record.updatedAt
+      }
+    };
+  });
+
+  app.get('/api/v2/backoffice/meta/data-deletion', async (req, reply) => {
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
+    const globalMeta = await repo.getGlobalMeta();
+    const pending = Object.values(globalMeta.metaDataDeletionPending ?? {});
+    const archived = Object.values(globalMeta.metaDataDeletionRequests ?? {});
+    return {
+      data: {
+        pending,
+        archived
+      }
+    };
+  });
+
+  app.post('/api/v2/backoffice/meta/data-deletion/:code/complete', async (req, reply) => {
+    const guard = await requireAdminSession(req, reply, repo);
+    if (!guard.ok) return guard.response;
+    const code = String((req.params as { code?: string }).code || '').trim();
+    if (!/^mdd_[A-Za-z0-9_-]{6,64}$/.test(code)) {
+      reply.code(404);
+      return { error: 'Data deletion request not found.' };
+    }
+    const globalMeta = await repo.getGlobalMeta();
+    const pendingMap = globalMeta.metaDataDeletionPending;
+    const archiveMap = globalMeta.metaDataDeletionRequests;
+    const targetRecord =
+      (pendingMap && Object.hasOwn(pendingMap, code) ? pendingMap[code] : undefined) ||
+      (archiveMap && Object.hasOwn(archiveMap, code) ? archiveMap[code] : undefined);
+    if (!targetRecord) {
+      reply.code(404);
+      return { error: 'Data deletion request not found.' };
+    }
+    if (targetRecord.status === 'COMPLETED') {
+      return { data: targetRecord };
+    }
+
+    // Resolve the Meta providerUserId across linked social identities, persisted app-scoped
+    // grantor links, direct matching credentials, and any operator-confirmed additionalTargets.
+    const body = (req.body ?? {}) as {
+      additionalTargets?: Array<{ blogId?: number; network?: string }>;
+      grantorResolved?: boolean;
+    };
+    const providerUserId = targetRecord.providerUserId;
+    const metaNetworks: NetworkKey[] = ['facebook', 'instagram', 'threads', 'metaAds'];
+    const extraTargetKeys = new Set<string>();
+    if (body.additionalTargets !== undefined && !Array.isArray(body.additionalTargets)) {
+      reply.code(400);
+      return { error: 'Expected an array of Meta targets.' };
+    }
+    for (const item of body.additionalTargets ?? []) {
+      const blogId = Number(item?.blogId);
+      const network = item?.network as NetworkKey;
+      if (!Number.isSafeInteger(blogId) || blogId <= 0 || !metaNetworks.includes(network)) {
+        reply.code(400);
+        return { error: 'Invalid Meta target.' };
+      }
+      extraTargetKeys.add(`${blogId}:${network}`);
+    }
+
+    const pendingEntry = pendingMap && Object.hasOwn(pendingMap, code) ? pendingMap[code] : undefined;
+    type Target = NonNullable<NonNullable<typeof pendingEntry>['pendingDisconnects']>[number];
+    const targets = new Map<string, Target>();
+    for (const target of pendingEntry?.pendingDisconnects ?? []) {
+      if (metaNetworks.includes(target.network) && target.connectAttemptId !== undefined) {
+        targets.set(`${target.blogId}:${target.network}`, target);
+      }
+    }
+    const grantorHash = await sha256Hex(providerUserId);
+    const legacyLinks = globalMeta.metaGrantorLinks?.[providerUserId] ?? [];
+    const allUsers = await repo.listUsers();
+    const linkedAccountIds = new Set<number>();
+    const unresolvedCandidates: Array<{
+      userId: number;
+      blogId: number;
+      network: NetworkKey;
+      accountId: string;
+      accountHandle: string;
+    }> = [];
+
+    for (const summary of allUsers) {
+      const account = await repo.getUserById(summary.userId, { chunks: 'none' });
+      if (!account) continue;
+      const hasLinkedMeta = (account.workspace.user.socialIdentities ?? []).some(
+        (id) => id.provider === 'facebook' && id.providerUserId === providerUserId
+      );
+      if (hasLinkedMeta) {
+        linkedAccountIds.add(account.userId);
+      }
+
+      for (const brand of account.workspace.brands) {
+        const creds = await repo.listOAuthCredentialsByBlog(brand.blogId);
+        for (const network of metaNetworks) {
+          const key = `${brand.blogId}:${network}`;
+          const cred = creds.find(c => c.network === network);
+          const conn = brand.connections?.[network];
+          if (!cred && !conn?.connected) {
+            if (targets.has(key)) extraTargetKeys.delete(key);
+            continue;
+          }
+          const accountId = cred?.accountId ?? conn?.accountId ?? null;
+          const previous = targets.get(key);
+          if (previous) {
+            // Never rebind a persisted plan to a new occupant, even on operator retry.
+            if (previous.connectAttemptId === (conn?.connectAttemptId ?? null) &&
+                previous.accountId === accountId) {
+              // Token refresh changes updatedAt without changing the durable grant identity.
+              if (previous.connectAttemptId) targets.set(key, { ...previous, credentialUpdatedAt: cred?.updatedAt ?? null });
+              extraTargetKeys.delete(key);
+            }
+            continue;
+          }
+          const known = conn?.metaGrantorHash;
+          const legacyMatch = known === undefined && legacyLinks.some(link =>
+            link.userId === account.userId && link.blogId === brand.blogId && link.network === network &&
+            link.accountId === accountId && link.updatedAt === cred?.updatedAt);
+          if (known && known !== grantorHash) continue;
+          if (known === grantorHash || legacyMatch || accountId === providerUserId || extraTargetKeys.has(key)) {
+            targets.set(key, {
+              userId: account.userId, blogId: brand.blogId, network, accountId,
+              connectAttemptId: conn?.connectAttemptId ?? null, credentialUpdatedAt: cred?.updatedAt ?? null
+            });
+            extraTargetKeys.delete(key);
+          } else {
+            unresolvedCandidates.push({
+              userId: account.userId, blogId: brand.blogId, network,
+              accountId: accountId ?? '', accountHandle: cred?.accountHandle ?? conn?.accountHandle ?? ''
+            });
+          }
+        }
+      }
+    }
+
+    if (extraTargetKeys.size) {
+      reply.code(400);
+      return { error: 'Unknown or superseded Meta targets.', targets: [...extraTargetKeys] };
+    }
+    if (unresolvedCandidates.length > 0 && body.grantorResolved !== true) {
+      reply.code(409);
+      return {
+        code: 'META_GRANTOR_RESOLUTION_REQUIRED',
+        error:
+          'One or more Meta Page/asset credentials lack an app-scoped grantor mapping. Verify which credentials were granted by this user and re-submit with additionalTargets (and grantorResolved: true once confirmed).',
+        unresolvedCandidates
+      };
+    }
+
+    const targetList = Array.from(targets.values());
+    const planId = randomToken('plan', 16);
+    // Persist the disconnect targets BEFORE deleting credentials so a transient workspace
+    // save failure remains fully retryable even after the OAuth credential row is gone.
+    const planned = await repo.updateGlobalMeta((metaDoc) => {
+      const nextPending = { ...(metaDoc.metaDataDeletionPending ?? {}) };
+      const nextArchive = { ...(metaDoc.metaDataDeletionRequests ?? {}) };
+      const existing =
+        (Object.hasOwn(nextPending, code) ? nextPending[code] : undefined) ||
+        (Object.hasOwn(nextArchive, code) ? nextArchive[code] : undefined);
+      if (!existing || existing.status === 'COMPLETED' ||
+          nextPending[code]?.planId !== pendingEntry?.planId) {
+        return { save: false, value: false };
+      }
+      nextPending[code] = {
+        confirmationCode: existing.confirmationCode,
+        providerUserId: existing.providerUserId,
+        status: 'PENDING',
+        requestedAt: existing.requestedAt,
+        updatedAt: new Date().toISOString(),
+        planId,
+        pendingDisconnects: targetList
+      };
+      if (Object.hasOwn(nextArchive, code) && nextArchive[code]?.status === 'PENDING') {
+        delete nextArchive[code];
+        metaDoc.metaDataDeletionRequests = nextArchive;
+      }
+      metaDoc.metaDataDeletionPending = nextPending;
+      return { save: true, value: true };
+    });
+    if (!planned.value) {
+      reply.code(409);
+      return { error: 'Deletion plan changed. Refresh before retrying.' };
+    }
+
+    let unlinkedIdentities = 0;
+    let deletedCredentials = 0;
+
+    for (const userId of linkedAccountIds) {
+      const res = await runAtomicUserMutation(
+        repo,
+        userId,
+        (fresh) => {
+          const before = fresh.workspace.user.socialIdentities ?? [];
+          const filtered = before.filter(
+            (id) => !(id.provider === 'facebook' && id.providerUserId === providerUserId)
+          );
+          if (filtered.length === before.length) return { save: false, value: 0 };
+          fresh.workspace.user.socialIdentities = filtered;
+          return { save: true, value: before.length - filtered.length };
+        },
+        { hydration: { chunks: 'none' } }
+      );
+      unlinkedIdentities += res?.value ?? 0;
+    }
+
+    for (const target of targetList) {
+      const result = await runAtomicUserMutation(
+        repo, target.userId,
+        async (fresh) => {
+          const brand = fresh.workspace.brands.find(b => b.blogId === target.blogId);
+          const conn = brand?.connections?.[target.network];
+          const cred = await repo.getOAuthCredential(target.blogId, target.network);
+          if ((conn?.connectAttemptId ?? null) !== target.connectAttemptId ||
+              (cred?.accountId ?? conn?.accountId ?? null) !== target.accountId) {
+            return { save: false, value: false };
+          }
+          if (cred && cred.updatedAt !== target.credentialUpdatedAt) {
+            return { save: false, value: 'changed' as const };
+          }
+          if (!cred && !conn?.connected) return { save: false, value: false };
+          if (conn) {
+            conn.connected = false;
+            conn.verified = false;
+            conn.accountId = null;
+            conn.accountHandle = null;
+            delete conn.metaGrantorHash;
+            delete conn.connectAttemptId;
+          }
+          return { save: true, value: Boolean(cred) };
+        },
+        { hydration: { chunks: 'none' }, saveOptions: { disconnectCredential: {
+          blogId: target.blogId, network: target.network, updatedAt: target.credentialUpdatedAt ?? null
+        } } }
+      );
+      if (result?.value === 'changed') {
+        reply.code(409);
+        return { error: 'Credential changed during deletion. Review the pending grant.' };
+      }
+      if (result?.value) deletedCredentials += 1;
+    }
+
+    const completedAt = new Date().toISOString();
+    const resolutionNote = `Unlinked ${unlinkedIdentities} social identity(ies) and deleted ${deletedCredentials} Meta credential(s).`;
+    const finished = await repo.updateGlobalMeta((metaDoc) => {
+      const nextPending = { ...(metaDoc.metaDataDeletionPending ?? {}) };
+      const nextArchive = { ...(metaDoc.metaDataDeletionRequests ?? {}) };
+      const source =
+        (Object.hasOwn(nextPending, code) ? nextPending[code] : undefined) ||
+        (Object.hasOwn(nextArchive, code) ? nextArchive[code] : undefined);
+      if (!source || nextPending[code]?.planId !== planId) return { save: false, value: null };
+      delete nextPending[code];
+
+      // Migrate any legacy PENDING records out of metaDataDeletionRequests BEFORE pruning so
+      // archive compaction can never evict an active pending request.
+      for (const [legacyCode, rec] of Object.entries(nextArchive)) {
+        if (rec?.status === 'PENDING') {
+          if (legacyCode !== code && !Object.hasOwn(nextPending, legacyCode)) {
+            nextPending[legacyCode] = {
+              confirmationCode: rec.confirmationCode,
+              providerUserId: rec.providerUserId,
+              status: 'PENDING',
+              requestedAt: rec.requestedAt,
+              updatedAt: rec.updatedAt
+            };
+          }
+          delete nextArchive[legacyCode];
+        }
+      }
+
+      if (metaDoc.metaGrantorLinks && Object.hasOwn(metaDoc.metaGrantorLinks, providerUserId)) {
+        const nextGrantors = { ...metaDoc.metaGrantorLinks };
+        delete nextGrantors[providerUserId];
+        metaDoc.metaGrantorLinks = nextGrantors;
+      }
+
+      const completedRecord = {
+        confirmationCode: source.confirmationCode,
+        providerUserId: source.providerUserId,
+        status: 'COMPLETED' as const,
+        requestedAt: source.requestedAt,
+        updatedAt: completedAt,
+        completedAt,
+        resolutionNote
+      };
+      nextArchive[code] = completedRecord;
+      const completedEntries = Object.entries(nextArchive).filter(([, rec]) => rec?.status === 'COMPLETED');
+      metaDoc.metaDataDeletionPending = nextPending;
+      // Only completed records are subject to bounded archive retention.
+      metaDoc.metaDataDeletionRequests =
+        completedEntries.length > 1000
+          ? Object.fromEntries(completedEntries.slice(-1000))
+          : Object.fromEntries(completedEntries);
+      return { save: true, value: completedRecord };
+    });
+
+    if (!finished.value) {
+      reply.code(409);
+      return { error: 'Deletion plan changed. Refresh before retrying.' };
+    }
+    logBackofficeAudit(guard.user.userId, 'meta_data_deletion_complete', {
+      confirmationCode: code,
+      unlinkedIdentities,
+      deletedCredentials
+    });
+    return { data: finished.value };
+  });
+
   // Meta / Social Webhook Verification & Event Ingestion (Fail-Closed)
   app.get('/api/v2/webhooks/:network', async (req, reply) => {
     const q = (req.query ?? {}) as Record<string, string | undefined>;
@@ -1198,7 +1689,11 @@ export function registerProductionExtraRoutes(
           'META_APP_SECRET is not configured in Cloudflare secrets or Backoffice OAuth2 Providers. Webhook ingestion is disabled.'
       };
     }
-    const rawBody = req.rawBody || JSON.stringify(req.body ?? {});
+    if (typeof req.rawBody !== 'string' || !req.rawBody) {
+      reply.code(400);
+      return { error: 'Raw webhook payload is required for signature verification.' };
+    }
+    const rawBody = req.rawBody;
     const sigHeader = req.headers?.['x-hub-signature-256'];
     const valid = await verifyWebhookSignature(resolvedMetaSecret, rawBody, sigHeader);
     if (!valid) {
@@ -3105,6 +3600,15 @@ export function registerProductionExtraRoutes(
   app.post('/api/v2/inbox/threads/:id/draft-ai', async (req, reply) => {
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
+    const rl = await enforceRateLimit({
+      repo,
+      reply,
+      bucketKey: `rl:ai:draft:${user.userId}`,
+      maxHits: 20,
+      windowSeconds: 60,
+      message: 'Too many AI draft requests. Please wait a minute before trying again.'
+    });
+    if (rl) return rl;
     const meta = await repo.getGlobalMeta();
     if (!isFeatureEnabledForAccount(user, meta, 'ENABLE_AI_TEXT')) {
       reply.code(403);
@@ -3112,6 +3616,8 @@ export function registerProductionExtraRoutes(
     }
     const { id } = req.params as { id: string };
     const body = (req.body ?? {}) as { instruction?: string; autoFlagHandoff?: boolean };
+    const customInstruction =
+      typeof body.instruction === 'string' ? body.instruction.trim().slice(0, 500) : undefined;
     const found = await findWorkspaceOwnerForItem(repo, user, (owner) => {
       const hit = owner.workspace.inboxThreads.find((t) => t.id === id);
       return hit ? { item: hit, blogId: hit.blogId } : null;
@@ -3134,7 +3640,7 @@ export function registerProductionExtraRoutes(
       thread: found.item,
       knowledge,
       config,
-      customInstruction: body.instruction
+      customInstruction
     });
 
     if (draft.suggestHandoff && body.autoFlagHandoff === true) {
@@ -3690,12 +4196,12 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Valid task status is required.' };
     }
-    if ((body.status === 'APPROVED' || body.releaseUnfinishedReservation) && auth.authMethod === 'api_token') {
+    if (auth.authMethod === 'api_token') {
       reply.code(403);
       return {
         code: 'HUMAN_SESSION_REQUIRED',
         error:
-          'Approvals and reservation reconciliation require a signed-in human browser session. API tokens and AI agents cannot self-approve or release review tasks.'
+          'Review task decisions and reservation reconciliation require a signed-in human browser session. API tokens and AI agents cannot mutate review tasks.'
       };
     }
     const found = await findWorkspaceOwnerForItem(
@@ -4400,7 +4906,7 @@ export function registerProductionExtraRoutes(
     }
     // Figures are recomputed on every read against the tracker's dates (#148): exact tag tokens,
     // successful publications only, measured post values joined by stable id.
-    const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+    const postInventory = await repo.listPostInventory(access.brand.blogId, { allPages: true });
     const tagIndex = indexTaggedPublications(access.owner.workspace, access.brand, postInventory);
     return {
       data: access.owner.workspace.campaignsDashboard
@@ -4460,7 +4966,7 @@ export function registerProductionExtraRoutes(
     };
     access.owner.workspace.campaignsDashboard.unshift(item);
     await repo.saveUser(access.owner);
-    const postInventory = await repo.listPostInventory(access.brand.blogId, { limit: 1000 });
+    const postInventory = await repo.listPostInventory(access.brand.blogId, { allPages: true });
     return { data: presentCampaignTracker(item, indexTaggedPublications(access.owner.workspace, access.brand, postInventory)) };
   });
 
@@ -4485,7 +4991,7 @@ export function registerProductionExtraRoutes(
     await repo.saveUser(found.owner);
     const trackerBrand = found.owner.workspace.brands.find((b) => b.blogId === found.item.blogId);
     const postInventory = trackerBrand
-      ? await repo.listPostInventory(trackerBrand.blogId, { limit: 1000 })
+      ? await repo.listPostInventory(trackerBrand.blogId, { allPages: true })
       : [];
     return {
       data: trackerBrand
@@ -4520,6 +5026,29 @@ export function registerProductionExtraRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
+    if (!canMutateBrandRole(access.role)) {
+      const {
+        trackingKey: _tk,
+        alertConfig: _ac,
+        alertLedger: _al,
+        metaAdsSyncCursor: _cursor,
+        ...safeBrand
+      } = access.brand;
+      const redactedConnections = safeBrand.connections
+        ? {
+            ...safeBrand.connections,
+            ...(safeBrand.connections.web
+              ? {
+                  web: {
+                    ...safeBrand.connections.web,
+                    accountId: safeBrand.connections.web.connected ? `web-${safeBrand.blogId}` : null
+                  }
+                }
+              : {})
+          }
+        : safeBrand.connections;
+      return { data: { ...safeBrand, connections: redactedConnections } };
+    }
     return { data: access.brand };
   });
 
@@ -4547,17 +5076,62 @@ export function registerProductionExtraRoutes(
             value: { status: 403 as const, error: 'White Label report branding requires Enterprise Custom plan.' }
           };
         }
-        if (typeof body.name === 'string' && body.name.trim()) brand.name = body.name.trim();
-        if (typeof body.timezone === 'string') brand.timezone = body.timezone;
-        if (typeof body.currency === 'string') brand.currency = body.currency;
-        if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim();
+        if (typeof body.name === 'string' && body.name.trim()) brand.name = body.name.trim().slice(0, 120);
+        if (typeof body.timezone === 'string') brand.timezone = body.timezone.trim().slice(0, 80);
+        if (typeof body.currency === 'string') brand.currency = body.currency.trim().toUpperCase().slice(0, 8);
+        if (typeof body.websiteDomain === 'string') brand.websiteDomain = body.websiteDomain.trim().slice(0, 255);
         if (body.engagementRatioMode === 'REACH' || body.engagementRatioMode === 'FOLLOWERS') {
           brand.engagementRatioMode = body.engagementRatioMode;
         }
-        if (Array.isArray(body.tags)) brand.tags = body.tags;
-        if (body.whiteLabel) brand.whiteLabel = { ...brand.whiteLabel, ...body.whiteLabel };
-        if (body.aiConfig) brand.aiConfig = { ...brand.aiConfig, ...body.aiConfig };
-        if (body.integrations) brand.integrations = { ...brand.integrations, ...body.integrations };
+        if (Array.isArray(body.tags)) {
+          brand.tags = body.tags
+            .filter((t): t is string => typeof t === 'string')
+            .map((t) => t.trim().slice(0, 40))
+            .filter(Boolean)
+            .slice(0, 30);
+        }
+        if (body.whiteLabel && typeof body.whiteLabel === 'object' && !Array.isArray(body.whiteLabel)) {
+          const wl = body.whiteLabel as Partial<Brand['whiteLabel']>;
+          const rawPrimary = typeof wl.primaryColor === 'string' ? wl.primaryColor.trim() : '';
+          let normalizedPrimary = brand.whiteLabel.primaryColor;
+          if (/^#[0-9a-fA-F]{3}$/.test(rawPrimary)) {
+            normalizedPrimary = `#${rawPrimary[1]}${rawPrimary[1]}${rawPrimary[2]}${rawPrimary[2]}${rawPrimary[3]}${rawPrimary[3]}`;
+          } else if (/^#([0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(rawPrimary)) {
+            normalizedPrimary = rawPrimary;
+          }
+          brand.whiteLabel = {
+            enabled: typeof wl.enabled === 'boolean' ? wl.enabled : brand.whiteLabel.enabled,
+            logoText: typeof wl.logoText === 'string' ? wl.logoText.trim().slice(0, 80) : brand.whiteLabel.logoText,
+            primaryColor: normalizedPrimary,
+            footerNote:
+              typeof wl.footerNote === 'string' ? wl.footerNote.trim().slice(0, 240) : brand.whiteLabel.footerNote
+          };
+        }
+        if (body.aiConfig && typeof body.aiConfig === 'object' && !Array.isArray(body.aiConfig)) {
+          const ai = body.aiConfig as Partial<Brand['aiConfig']>;
+          brand.aiConfig = {
+            tone: typeof ai.tone === 'string' ? ai.tone.trim().slice(0, 120) : brand.aiConfig.tone,
+            targetAudience:
+              typeof ai.targetAudience === 'string'
+                ? ai.targetAudience.trim().slice(0, 300)
+                : brand.aiConfig.targetAudience,
+            brandVoice:
+              typeof ai.brandVoice === 'string' ? ai.brandVoice.trim().slice(0, 600) : brand.aiConfig.brandVoice,
+            bannedWords:
+              typeof ai.bannedWords === 'string' ? ai.bannedWords.trim().slice(0, 400) : brand.aiConfig.bannedWords
+          };
+        }
+        if (body.integrations && typeof body.integrations === 'object' && !Array.isArray(body.integrations)) {
+          const intg = body.integrations as Partial<Brand['integrations']>;
+          brand.integrations = {
+            canva: typeof intg.canva === 'boolean' ? intg.canva : brand.integrations.canva,
+            googleDrive: typeof intg.googleDrive === 'boolean' ? intg.googleDrive : brand.integrations.googleDrive,
+            slack: typeof intg.slack === 'boolean' ? intg.slack : brand.integrations.slack,
+            zapier: typeof intg.zapier === 'boolean' ? intg.zapier : brand.integrations.zapier,
+            adobeExpress: typeof intg.adobeExpress === 'boolean' ? intg.adobeExpress : brand.integrations.adobeExpress,
+            lookerStudio: typeof intg.lookerStudio === 'boolean' ? intg.lookerStudio : brand.integrations.lookerStudio
+          };
+        }
         return { save: true, value: { status: 200 as const, brand } };
       },
       { initialUser: access.owner }
@@ -4916,6 +5490,7 @@ export function registerProductionExtraRoutes(
       if (!codeOk) {
         reply.code(401);
         return {
+          code: 'STEP_UP_AUTH_REQUIRED',
           error: 'Enter a valid 6-digit authenticator code to disable two-factor authentication.'
         };
       }
@@ -5049,7 +5624,11 @@ export function registerProductionExtraRoutes(
       return { ok: true };
     }
     if (provider === 'stripe') {
-      const rawBody = req.rawBody || JSON.stringify(req.body ?? {});
+      if (typeof req.rawBody !== 'string' || !req.rawBody) {
+        reply.code(400);
+        return { error: 'Raw webhook payload is required for Stripe signature verification.' };
+      }
+      const rawBody = req.rawBody;
       const res = await handleStripeWebhook({
         repo,
         env: req.env,
@@ -5710,6 +6289,27 @@ export function registerProductionExtraRoutes(
     };
   });
 
+  const ALLOWED_FEATURE_FLAGS = new Set<string>([
+    'HIDE_HASHTAG_TRACKER',
+    'ENABLE_AI_TEXT',
+    'ENABLE_STUDIO',
+    'ENABLE_FLOWS',
+    'ENABLE_BACKOFFICE'
+  ]);
+
+  const logBackofficeAudit = (adminUserId: number, action: string, detail: Record<string, unknown>) => {
+    console.info(
+      JSON.stringify({
+        level: 'info',
+        event: 'backoffice_mutation',
+        adminUserId,
+        action,
+        at: new Date().toISOString(),
+        ...detail
+      })
+    );
+  };
+
   app.put('/api/v2/backoffice/oauth-apps', async (req, reply) => {
     const guard = await requireAdminSession(req, reply, repo);
     if (!guard.ok) return guard.response;
@@ -5725,32 +6325,37 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Invalid OAuth provider.' };
     }
-    const meta = await repo.getGlobalMeta();
-    if (!meta.oauthAppConfig) meta.oauthAppConfig = {};
-
-    if (body.clear) {
-      delete meta.oauthAppConfig[body.provider];
-    } else {
-      const prevPair = meta.oauthAppConfig[body.provider];
-      const hasConfigIdInput = body.provider === 'meta' && typeof body.configId === 'string';
+    const providerKey = body.provider;
+    const outcome = await repo.updateGlobalMeta<
+      { ok: true } | { ok: false; status: number; error: string }
+    >((meta) => {
+      if (!meta.oauthAppConfig) meta.oauthAppConfig = {};
+      if (body.clear) {
+        delete meta.oauthAppConfig[providerKey];
+        return { save: true, value: { ok: true as const } };
+      }
+      const prevPair = meta.oauthAppConfig[providerKey];
+      const hasConfigIdInput = providerKey === 'meta' && typeof body.configId === 'string';
       const trimmedConfigId = hasConfigIdInput ? body.configId!.trim() : undefined;
       if (trimmedConfigId && !/^[A-Za-z0-9_-]{4,64}$/.test(trimmedConfigId)) {
-        reply.code(400);
-        return { error: 'Invalid Meta Unified Login Config ID format.' };
+        return {
+          save: false,
+          value: { ok: false as const, status: 400, error: 'Invalid Meta Unified Login Config ID format.' }
+        };
       }
       const nextConfigId =
-        body.provider === 'meta'
+        providerKey === 'meta'
           ? hasConfigIdInput
             ? trimmedConfigId || undefined
             : prevPair?.configId
           : undefined;
 
       const envConfigured =
-        body.provider === 'meta' && resolveProviderCredentials('meta', req.env, null).source === 'env';
+        providerKey === 'meta' && resolveProviderCredentials('meta', req.env, null).source === 'env';
       const nextId = (body.clientId || '').trim() || (prevPair?.clientId || '').trim();
       const nextSecret = (body.clientSecret || '').trim() || (prevPair?.clientSecret || '').trim();
 
-      if (body.provider === 'meta' && envConfigured && (!nextId || !nextSecret)) {
+      if (providerKey === 'meta' && envConfigured && (!nextId || !nextSecret)) {
         if (nextConfigId) {
           meta.oauthAppConfig.meta = {
             clientId: '',
@@ -5762,19 +6367,25 @@ export function registerProductionExtraRoutes(
         }
       } else {
         if (!nextId || !nextSecret) {
-          reply.code(400);
-          return { error: 'Both Client ID and Client Secret are required.' };
+          return {
+            save: false,
+            value: { ok: false as const, status: 400, error: 'Both Client ID and Client Secret are required.' }
+          };
         }
-        meta.oauthAppConfig[body.provider] = {
+        meta.oauthAppConfig[providerKey] = {
           clientId: nextId,
           clientSecret: nextSecret,
           ...(nextConfigId ? { configId: nextConfigId } : {})
         };
       }
+      return { save: true, value: { ok: true as const } };
+    });
+    if (!outcome.value.ok) {
+      reply.code(outcome.value.status);
+      return { error: outcome.value.error };
     }
-
-    await repo.saveGlobalMeta(meta);
-    return { ok: true, provider: body.provider };
+    logBackofficeAudit(guard.user.userId, 'oauth_apps_update', { provider: providerKey, cleared: Boolean(body.clear) });
+    return { ok: true, provider: providerKey };
   });
 
   app.get('/api/v2/backoffice/ai-provider', async (req, reply) => {
@@ -5795,12 +6406,14 @@ export function registerProductionExtraRoutes(
       apiKey?: string;
       clear?: boolean;
     };
-    const meta = await repo.getGlobalMeta();
 
     if (body.clear) {
-      delete meta.aiProviderConfig;
-      await repo.saveGlobalMeta(meta);
-      return { ok: true, data: summarizeEffectiveAiConfig(req.env, meta) };
+      const cleared = await repo.updateGlobalMeta((meta) => {
+        delete meta.aiProviderConfig;
+        return { save: true, value: true };
+      });
+      logBackofficeAudit(guard.user.userId, 'ai_provider_clear', {});
+      return { ok: true, data: summarizeEffectiveAiConfig(req.env, cleared.meta) };
     }
 
     const provider = body.provider;
@@ -5837,37 +6450,56 @@ export function registerProductionExtraRoutes(
       }
     }
 
-    const prev = meta.aiProviderConfig;
-    const incomingKey = (body.apiKey || '').trim();
-    const preservedAdminKey = prev?.provider === provider ? (prev.apiKey || '').trim() : '';
-    if (provider === 'openai_compatible' && !incomingKey &&
-        !matchesAiBase(cleanBaseUrl, preservedAdminKey ? prev?.baseUrl : req.env?.OPENAI_BASE_URL)) {
-      reply.code(400);
-      return { error: 'Enter a new API key when changing the provider URL.' };
+    const outcome = await repo.updateGlobalMeta<
+      { ok: true } | { ok: false; status: number; error: string }
+    >((meta) => {
+      const prev = meta.aiProviderConfig;
+      const incomingKey = (body.apiKey || '').trim();
+      const preservedAdminKey = prev?.provider === provider ? (prev.apiKey || '').trim() : '';
+      if (
+        provider === 'openai_compatible' &&
+        !incomingKey &&
+        !matchesAiBase(cleanBaseUrl, preservedAdminKey ? prev?.baseUrl : req.env?.OPENAI_BASE_URL)
+      ) {
+        return {
+          save: false,
+          value: { ok: false as const, status: 400, error: 'Enter a new API key when changing the provider URL.' }
+        };
+      }
+      const nextAdminKey = incomingKey || preservedAdminKey;
+      const hasEnvKey =
+        provider === 'gemini'
+          ? Boolean(req.env?.GEMINI_API_KEY?.trim())
+          : Boolean(req.env?.OPENAI_API_KEY?.trim());
+
+      if (!nextAdminKey && !hasEnvKey) {
+        return {
+          save: false,
+          value: {
+            ok: false as const,
+            status: 400,
+            error: 'API key is required because no server environment key is configured for this provider.'
+          }
+        };
+      }
+
+      meta.aiProviderConfig = {
+        provider,
+        ...(provider === 'openai_compatible'
+          ? { baseUrl: cleanBaseUrl, reasoningEffort: cleanReasoning }
+          : {}),
+        model: cleanModel,
+        ...(nextAdminKey ? { apiKey: nextAdminKey } : {}),
+        updatedAt: new Date().toISOString()
+      };
+      return { save: true, value: { ok: true as const } };
+    });
+    if (!outcome.value.ok) {
+      reply.code(outcome.value.status);
+      return { error: outcome.value.error };
     }
-    const nextAdminKey = incomingKey || preservedAdminKey;
-    const hasEnvKey =
-      provider === 'gemini'
-        ? Boolean(req.env?.GEMINI_API_KEY?.trim())
-        : Boolean(req.env?.OPENAI_API_KEY?.trim());
-
-    if (!nextAdminKey && !hasEnvKey) {
-      reply.code(400);
-      return { error: 'API key is required because no server environment key is configured for this provider.' };
-    }
-
-    meta.aiProviderConfig = {
-      provider,
-      ...(provider === 'openai_compatible'
-        ? { baseUrl: cleanBaseUrl, reasoningEffort: cleanReasoning }
-        : {}),
-      model: cleanModel,
-      ...(nextAdminKey ? { apiKey: nextAdminKey } : {}),
-      updatedAt: new Date().toISOString()
-    };
-
-    await repo.saveGlobalMeta(meta);
-    return { ok: true, data: summarizeEffectiveAiConfig(req.env, meta) };
+    logBackofficeAudit(guard.user.userId, 'ai_provider_update', { provider, model: cleanModel });
+    return { ok: true, data: summarizeEffectiveAiConfig(req.env, outcome.meta) };
   });
 
   app.post('/api/v2/backoffice/ai-provider/models', async (req, reply) => {
@@ -5894,8 +6526,11 @@ export function registerProductionExtraRoutes(
     try {
       if (provider === 'gemini') {
         const res = await fetchWithTimeout(
-          `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
-          { method: 'GET' },
+          'https://generativelanguage.googleapis.com/v1beta/models',
+          {
+            method: 'GET',
+            headers: { 'x-goog-api-key': apiKey }
+          },
           12000
         );
         if (!res.ok) {
@@ -5991,10 +6626,13 @@ export function registerProductionExtraRoutes(
       if (provider === 'gemini') {
         const model = resolveGeminiModel((body.model || '').trim() || summary.model);
         const res = await fetchWithTimeout(
-          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
           {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey
+            },
             body: JSON.stringify({
               contents: [{ role: 'user', parts: [{ text: 'Reply with exactly: OK' }] }]
             })
@@ -6131,34 +6769,53 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'Invalid coupon planTarget. Use ALL, STARTER, ADVANCED, or CUSTOM.' };
     }
-    const meta = await repo.getGlobalMeta();
-    const coupon = {
-      id: randomToken('cpn', 4),
-      code: body.code.trim().toUpperCase(),
-      discountPct: Math.min(100, Math.max(5, Number(body.discountPct) || 20)),
-      planTarget: normalizedPlanTarget,
-      redemptions: 0,
-      maxRedemptions: 100,
-      active: true
-    };
-    meta.coupons.unshift(coupon);
-    await repo.saveGlobalMeta(meta);
-    return { data: coupon };
+    const normalizedCode = body.code.trim().toUpperCase();
+    if (normalizedCode.length > 40) {
+      reply.code(400);
+      return { error: 'Coupon code must be at most 40 characters.' };
+    }
+    const created = await repo.updateGlobalMeta<
+      { ok: true; coupon: CouponItem } | { ok: false; error: string }
+    >((meta) => {
+      if (meta.coupons.some((c) => c.code.trim().toUpperCase() === normalizedCode)) {
+        return { save: false, value: { ok: false as const, error: `Coupon code "${normalizedCode}" already exists.` } };
+      }
+      const coupon = {
+        id: randomToken('cpn', 4),
+        code: normalizedCode,
+        discountPct: Math.min(100, Math.max(5, Number(body.discountPct) || 20)),
+        planTarget: normalizedPlanTarget,
+        redemptions: 0,
+        maxRedemptions: 100,
+        active: true
+      };
+      meta.coupons.unshift(coupon);
+      return { save: true, value: { ok: true as const, coupon } };
+    });
+    if (!created.value.ok) {
+      reply.code(409);
+      return { error: created.value.error };
+    }
+    logBackofficeAudit(guard.user.userId, 'coupon_create', { code: normalizedCode, planTarget: normalizedPlanTarget });
+    return { data: created.value.coupon };
   });
 
   app.patch('/api/v2/backoffice/coupons/:id', async (req, reply) => {
     const guard = await requireAdminSession(req, reply, repo);
     if (!guard.ok) return guard.response;
     const { id } = req.params as { id: string };
-    const meta = await repo.getGlobalMeta();
-    const coupon = meta.coupons.find((c) => c.id === id);
-    if (!coupon) {
+    const toggled = await repo.updateGlobalMeta((meta) => {
+      const coupon = meta.coupons.find((c) => c.id === id);
+      if (!coupon) return { save: false, value: null };
+      coupon.active = !coupon.active;
+      return { save: true, value: { ...coupon } };
+    });
+    if (!toggled.value) {
       reply.code(404);
       return { error: 'Coupon not found.' };
     }
-    coupon.active = !coupon.active;
-    await repo.saveGlobalMeta(meta);
-    return { data: coupon };
+    logBackofficeAudit(guard.user.userId, 'coupon_toggle', { couponId: id, active: toggled.value.active });
+    return { data: toggled.value };
   });
 
   app.patch('/api/v2/backoffice/users/:userId', async (req, reply) => {
@@ -6187,6 +6844,7 @@ export function registerProductionExtraRoutes(
       return { error: 'You cannot remove your own ADMIN role.' };
     }
 
+    let demotedFromAdmin = false;
     if (body.role === 'ADMIN') {
       if (!target.emailVerified) {
         reply.code(400);
@@ -6196,6 +6854,7 @@ export function registerProductionExtraRoutes(
       }
       applyAdminEntitlements(target);
     } else if (body.role === 'USER') {
+      demotedFromAdmin = target.role === 'ADMIN';
       target.role = 'USER';
       target.workspace.user.role = 'USER';
       target.workspace.user.features.ENABLE_BACKOFFICE = false;
@@ -6203,6 +6862,9 @@ export function registerProductionExtraRoutes(
       auths.delete('ROLE_ADMIN');
       target.workspace.user.authorities = Array.from(auths);
       target.workspace.user.brandLimit = PLAN_QUOTAS[target.plan].brandLimit;
+      if (demotedFromAdmin) {
+        target.workspace.user.adminDemotionRevocationPending = true;
+      }
     }
 
     if (body.plan && PLAN_QUOTAS[body.plan]) {
@@ -6213,10 +6875,14 @@ export function registerProductionExtraRoutes(
       target.workspace.user.trialDaysRemaining = 0;
       target.workspace.user.brandLimit =
         target.role === 'ADMIN' ? UNLIMITED_BRAND_LIMIT : PLAN_QUOTAS[body.plan].brandLimit;
-      target.workspace.user.validUntil =
+      const grantUntil =
         target.role === 'ADMIN'
           ? '2099-12-31T23:59:59.000Z'
           : new Date(Date.now() + 365 * 86400000).toISOString();
+      target.workspace.user.validUntil = grantUntil;
+      target.workspace.user.activeFundingOrderIds = [];
+      target.workspace.user.activeFundingTerms = [];
+      target.workspace.user.planGrantFloorUntil = body.plan === 'FREE' ? null : grantUntil;
     }
 
     if (body.status === 'ACTIVE' || body.status === 'SUSPENDED') {
@@ -6228,6 +6894,32 @@ export function registerProductionExtraRoutes(
     }
 
     await repo.saveUser(target);
+    const shouldRevokeSessions =
+      demotedFromAdmin || Boolean(target.workspace.user.adminDemotionRevocationPending);
+    if (shouldRevokeSessions) {
+      await repo.deleteUserSessions(target.userId);
+      if (target.workspace.user.adminDemotionRevocationPending) {
+        await runAtomicUserMutation(
+          repo,
+          target.userId,
+          (fresh) => {
+            if (!fresh.workspace.user.adminDemotionRevocationPending) {
+              return { save: false, value: false };
+            }
+            fresh.workspace.user.adminDemotionRevocationPending = false;
+            return { save: true, value: true };
+          },
+          { hydration: { chunks: 'none' } }
+        );
+      }
+    }
+    logBackofficeAudit(admin.userId, 'user_update', {
+      targetUserId: target.userId,
+      role: target.role,
+      plan: target.plan,
+      status: target.status,
+      sessionsRevoked: shouldRevokeSessions || body.status === 'SUSPENDED'
+    });
     return {
       data: {
         userId: target.userId,
@@ -6245,10 +6937,16 @@ export function registerProductionExtraRoutes(
     const guard = await requireAdminSession(req, reply, repo);
     if (!guard.ok) return guard.response;
     const { key } = req.params as { key: string };
-    const meta = await repo.getGlobalMeta();
-    meta.featureFlags[key] = !meta.featureFlags[key];
-    await repo.saveGlobalMeta(meta);
-    return { data: meta.featureFlags };
+    if (!ALLOWED_FEATURE_FLAGS.has(key)) {
+      reply.code(400);
+      return { error: `Unknown feature flag "${key}".` };
+    }
+    const updated = await repo.updateGlobalMeta((meta) => {
+      meta.featureFlags[key] = !meta.featureFlags[key];
+      return { save: true, value: { ...meta.featureFlags } };
+    });
+    logBackofficeAudit(guard.user.userId, 'feature_flag_toggle', { key, enabled: Boolean(updated.value[key]) });
+    return { data: updated.value };
   });
 
   app.post('/api/v2/backoffice/restore-brand/:blogId', async (req, reply) => {

@@ -58,6 +58,8 @@ export interface BrandConnection {
   lastSync: string | null;
   /** Dedicated identifier for the OAuth connect attempt that activated this connection. */
   connectAttemptId?: string;
+  /** Null means grantor lookup failed. Undefined identifies pre-migration connections. */
+  metaGrantorHash?: string | null;
   /** Website only: when the last Connections test beacon was accepted. Not traffic; never counted. */
   lastTestAt?: string | null;
 }
@@ -144,10 +146,10 @@ export interface BrandCommandCenter {
     network: NetworkKey;
     dayLabel: string;
     hourRange: string;
-    localDateTime: string;
+    localDateTime: string | null;
     sampleCount: number;
     avgScore: number;
-    scoreUnit: 'reach' | 'views' | 'interactions';
+    scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   } | null;
 }
 
@@ -180,6 +182,9 @@ export interface MirrorChannelEntry {
   publishedAt: string;
   permalink: string | null;
   reach: number | null;
+  impressions: number | null;
+  exposure: string | null;
+  interactionBasis: string | null;
   views: number | null;
   interactions: number | null;
   engagementRate: number | null;
@@ -194,7 +199,7 @@ export interface CrossChannelMirrorGroup {
   similarityPct: number;
   publishedDate: string;
   winnerNetwork: NetworkKey | null;
-  winnerMetric: 'reach' | 'views' | 'interactions' | null;
+  winnerMetric: 'reach' | 'views' | 'impressions' | 'interactions' | null;
   winnerRatio: number | null;
   channels: MirrorChannelEntry[];
 }
@@ -213,7 +218,7 @@ export interface BrandContentIntelligence {
   isDefaultPillars: boolean;
   totalClassifiedPosts: number;
   medianScore: number | null;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   pillars: ContentPillarSummary[];
   topPillar: { id: string; label: string; postsCount: number; liftVsMedianPct: number | null } | null;
   postPillars: Record<string, { pillarId: string; pillarLabel: string; source: 'manual' | 'auto' | 'uncategorized' }>;
@@ -297,6 +302,13 @@ export interface Brand {
   } | null;
 }
 
+export interface ActivePlanFundingEntry {
+  orderId: string;
+  plan: 'FREE' | 'STARTER' | 'ADVANCED' | 'ENTERPRISE_CUSTOM';
+  startMs: number;
+  endMs: number;
+}
+
 export interface UserProfile {
   userId: number;
   email: string;
@@ -313,10 +325,31 @@ export interface UserProfile {
   emailVerified?: boolean;
   /** True once this account has ever verified an email address (distinguishes email-change reverification from never-verified pre-squatted accounts). */
   emailEverVerified?: boolean;
+  /** Expiry timestamp (ISO 8601) for the current pending email verification token (LOW-06). */
+  verificationTokenExpiresAt?: string | null;
+  /** Stored hash of the last verification token confirmed delivered so overlapping failed resends preserve it. */
+  lastDeliveredVerificationToken?: string | null;
+  /** Expiry timestamp (ISO 8601) for lastDeliveredVerificationToken. */
+  lastDeliveredVerificationExpiresAt?: string | null;
+  /** True while the current verificationToken has been saved but email delivery has not yet succeeded. */
+  verificationTokenDeliveryPending?: boolean;
+  verificationGeneration?: string;
+  verificationAttempt?: number;
+  verificationDeliveredAttempt?: number;
   role?: 'ADMIN' | 'USER';
   validUntil: string;
   brandLimit: number;
   creditedOrderIds?: string[];
+  /** Order IDs currently funding the active paid subscription term (reset on plan change, appended on same-plan extension). */
+  activeFundingOrderIds?: string[];
+  /** Per-order term boundaries funding the active subscription so reversing one order preserves any remaining order's paid time. */
+  activeFundingTerms?: ActivePlanFundingEntry[];
+  /** ISO-8601 expiry floor from an independent backoffice grant so historical order refunds never cancel the grant. */
+  planGrantFloorUntil?: string | null;
+  /** Order IDs marked refunded or disputed so late settlement cannot credit them and webhook retries stay idempotent. */
+  reversedOrderIds?: string[];
+  /** Pending session-revocation flag set when demoting an ADMIN so failed cleanup retries safely without logging out unchanged USERs. */
+  adminDemotionRevocationPending?: boolean;
   apiToken: string;
   /** Masked display prefix for static API token (e.g. `bm_live_1001_a1b2...`); raw token is never stored in workspace_json. */
   apiTokenPrefix?: string | null;
@@ -324,6 +357,8 @@ export interface UserProfile {
   apiTokenLastUsedAt?: string | null;
   apiTokenExpiresAt?: string | null;
   totpEnabled: boolean;
+  /** Last accepted 30-second TOTP counter step to prevent replay within the validity window (LOW-03). */
+  lastTotpStep?: number | null;
   approvedMcpScopes: string[];
   socialIdentities?: LinkedSocialIdentity[];
   notificationPrefs?: {
@@ -336,7 +371,14 @@ export interface UserProfile {
 
 export type DailyMetricField = 'impressions' | 'reach' | 'interactions' | 'clicks';
 
+export type DeliveryUnit = 'impressions' | 'views' | 'pageviews';
+export type DeliveryTotals = Record<DeliveryUnit, number | null>;
+
 export interface DailyMetricPoint {
+  /** Presence is independent of value. Old workspace rows have no field mask. */
+  measuredFields?: DailyMetricField[];
+  /** Reporting only. Native deliveries for this date, kept separate across networks. */
+  deliveries?: DeliveryTotals;
   date: string;
   impressions: number;
   reach: number;
@@ -418,6 +460,11 @@ export interface ObjectCounterSnapshot {
 
 /** A provider total that is NOT a daily measurement, stored with its exact interval and units. */
 export interface MetricTotalSnapshot {
+  /** Inclusive date labels attested by the provider, separate from the observation timestamp. */
+  accountId?: string;
+  calendar?: string;
+  since?: string;
+  until?: string;
   metric: string;
   value: number;
   unit: string;
@@ -444,6 +491,7 @@ export interface NetworkMetricSnapshot {
   objects: Record<string, ObjectCounterSnapshot>;
   totals: Record<string, MetricTotalSnapshot>;
   coverage?: MetricCoverageNote;
+  instagramDaily?: { attempts?: Record<string, string>; pendingViews: string[]; pendingInteractions: string[]; pendingDays: number };
   /** Set once the pre-audit daily rows of this network were flagged invalid. */
   legacyInvalidatedAt?: string;
   /** Set once follower counts a pre-audit sync copied onto historical dates were flagged unobserved. */
@@ -689,6 +737,12 @@ export interface EvolutionAutoHashtagRow {
 }
 
 export interface EvolutionCompareMetric {
+  /** Full observed sums, separately from the matched values used for deltaPct. */
+  observedCurrent?: number | null;
+  observedPrevious?: number | null;
+  comparedAccountDays?: number;
+  expectedAccountDays?: number;
+  unit?: 'impressions' | 'views' | 'pageviews';
   current: number | null;
   previous: number | null;
   deltaPct: number | null;
@@ -713,7 +767,7 @@ export interface EvolutionInsightHeatmapCell {
   hourBlock: number;
   count: number;
   avgScore: number | null;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
 }
 
 export interface EvolutionInsightOutlier {
@@ -733,7 +787,7 @@ export interface EvolutionInsightOutlier {
 
 export interface EvolutionExploreInsights {
   sampleSize: number;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   medianScore: number | null;
   bestTimeHeatmap: EvolutionInsightHeatmapCell[];
   bestSlot: { dayLabel: string; hourRange: string; avgScore: number; count: number } | null;
@@ -764,6 +818,7 @@ export interface EvolutionExploreInsights {
 }
 
 export interface EvolutionDeepDiveData {
+  coverageNotice?: string | null;
   connected: boolean;
   network: NetworkKey;
   networkLabel: string;
@@ -888,8 +943,10 @@ export interface ReportArchiveItem {
   createdAt: string;
   status: 'READY' | 'GENERATING';
   summaryMetrics: {
-    impressions: number;
-    reach: number;
+    deliveryUnit?: 'impressions' | 'views' | 'pageviews';
+    deliveryTotals?: Record<'impressions' | 'views' | 'pageviews', number | null>;
+    impressions: number | null;
+    reach: number | null;
     /** null = no account had a known opening balance, so no net change can be stated. */
     followersDelta: number | null;
     /** Planner posts with a successful delivery + posts published directly on connected channels. */
@@ -941,11 +998,11 @@ export interface ReportSectionSnapshot {
 
 export interface ReportArchiveDailyRow {
   date: string;
-  impressions: number;
-  reach: number;
+  impressions: number | null;
+  reach: number | null;
   /** null = no follower observation behind this day (rendered as n/a). */
   followers: number | null;
-  clicks: number;
+  clicks: number | null;
 }
 
 export interface StudioBlock {
@@ -1802,6 +1859,11 @@ export interface EdgeEnv {
   TURNSTILE_SECRET_KEY?: string;
   TURNSTILE_HOSTNAMES?: string;
   APP_REVISION?: string;
+  NODE_ENV?: string;
+  ALLOW_LOCAL_ORIGINS?: string;
+  MEDIA_UPLOAD_TOKEN_SECRET?: string;
+  ENABLE_WORKER_CRON?: string;
+  MAX_SCHEDULE_LATENESS_HOURS?: string;
 }
 
 export class WorkspaceConflictError extends Error {
@@ -1820,14 +1882,20 @@ export interface SaveUserOptions {
   requireActiveSessionHash?: string;
   /** Atomically consumes this password_resets token (used=0, unexpired) together with the user update. */
   consumePasswordResetTokenHash?: string;
+  /** Atomically revokes all password_resets rows for this user in the same guarded commit. */
+  deleteAllPasswordResetsForUser?: boolean;
   /** Atomically upserts this OAuth credential row in the same transaction as the user workspace commit. */
   upsertOAuthCredential?: OAuthCredentialRow;
+  /** Delete only the observed credential in the same versioned workspace commit. */
+  disconnectCredential?: { blogId: number; network: NetworkKey; updatedAt: string | null };
+  /** Commit succeeds ONLY if scheduled_posts still holds this claimToken for postId and userId. */
+  requireScheduledPostClaim?: { postId: string; claimToken: string };
 }
 
 export class SavePreconditionError extends Error {
-  readonly code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED';
+  readonly code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED' | 'SCHEDULE_CLAIM_LOST';
 
-  constructor(code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED', message?: string) {
+  constructor(code: 'SESSION_REVOKED' | 'RESET_TOKEN_CONSUMED' | 'SCHEDULE_CLAIM_LOST', message?: string) {
     super(message || code);
     this.name = 'SavePreconditionError';
     this.code = code;
@@ -1978,7 +2046,7 @@ export interface PaymentOrderRow {
   provider: 'midtrans' | 'stripe' | 'coupon_100';
   providerRef: string | null;
   checkoutUrl: string | null;
-  status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+  status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED' | 'REVERSED';
   couponCode: string | null;
   createdAt: string;
   paidAt: string | null;
@@ -2003,6 +2071,53 @@ export interface PlatformGlobalMeta {
   apiCallsDate: string;
   oauthAppConfig?: Partial<Record<OAuthAppProviderKey, OAuthAppSecretPair>>;
   aiProviderConfig?: AiProviderAdminConfig;
+  /** Bounded map of Stripe payment_intent ID -> orderId for refund and dispute reconciliation. */
+  stripePaymentIntentOrders?: Record<string, string>;
+  /** App-scoped Meta user ID -> granted brand/network credentials for accurate Meta data-deletion resolution. */
+  metaGrantorLinks?: Record<
+    string,
+    Array<{
+      userId: number;
+      blogId: number;
+      network: NetworkKey;
+      accountId: string;
+      updatedAt: string;
+    }>
+  >;
+  /** Outstanding Meta data-deletion requests (never evicted while PENDING). */
+  metaDataDeletionPending?: Record<
+    string,
+    {
+      confirmationCode: string;
+      providerUserId: string;
+      status: 'PENDING';
+      requestedAt: string;
+      updatedAt: string;
+      /** Persisted before credential deletion so workspace disconnect cleanup survives transient save failures. */
+      planId?: string;
+      pendingDisconnects?: Array<{
+        connectAttemptId?: string | null;
+        accountId?: string | null;
+        credentialUpdatedAt?: string | null;
+        userId: number;
+        blogId: number;
+        network: NetworkKey;
+      }>;
+    }
+  >;
+  /** Bounded archive of resolved Meta data-deletion requests (and legacy map). */
+  metaDataDeletionRequests?: Record<
+    string,
+    {
+      confirmationCode: string;
+      providerUserId: string;
+      status: 'PENDING' | 'COMPLETED';
+      requestedAt: string;
+      updatedAt: string;
+      completedAt?: string;
+      resolutionNote?: string;
+    }
+  >;
 }
 
 export interface RateLimitResult {
@@ -2040,7 +2155,7 @@ export interface ScheduledPostIndexRow {
   userId: number;
   blogId: number;
   scheduledAt: string;
-  status: 'SCHEDULED' | 'PUBLISHING' | 'PUBLISHED' | 'FAILED';
+  status: 'SCHEDULED' | 'PUBLISHING' | 'PUBLISHED' | 'FAILED' | 'RECONCILE_HOLD';
   claimedAt: string | null;
 }
 
@@ -2129,7 +2244,16 @@ export interface UserHydrationOptions {
   chunks?: 'all' | 'none' | ChunkedCollectionKey[];
 }
 
+export interface PostInventoryDepth {
+  network: NetworkKey;
+  accountId: string | null;
+  oldest: string;
+  count: number;
+}
+
 export interface PlatformRepository {
+  postInventoryDepth(blogId: number, network?: NetworkKey): Promise<PostInventoryDepth[]>;
+  earliestStoryDay(blogId: number, network: NetworkKey, timezone: string, accountId?: string): Promise<string | null>;
   readonly driver: 'd1' | 'local-file' | 'memory';
   ensureReady(): Promise<void>;
   countUsers(): Promise<number>;
@@ -2150,6 +2274,7 @@ export interface PlatformRepository {
   createPasswordReset(reset: PasswordResetRow): Promise<void>;
   getPasswordReset(tokenHash: string): Promise<PasswordResetRow | null>;
   markPasswordResetUsed(tokenHash: string): Promise<void>;
+  deleteUserPasswordResets(userId: number): Promise<void>;
 
   createInvitation(inv: InvitationRow, memberId?: string): Promise<void>;
   getInvitation(token: string): Promise<InvitationRow | null>;
@@ -2221,7 +2346,7 @@ export interface PlatformRepository {
    */
   listPostInventory(
     blogId: number,
-    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number }
+    options?: { network?: NetworkKey; sinceIso?: string; untilIso?: string; limit?: number; allPages?: boolean }
   ): Promise<EvolutionPostRow[]>;
   listRecentBrandEvents(blogIds: number[], limit?: number): Promise<WebEventRow[]>;
   countUniqueVisitorsSince(blogId: number, sinceIso: string): Promise<number>;
@@ -2245,6 +2370,7 @@ export interface PlatformRepository {
   touchOAuthCredentialSync(blogId: number, network: NetworkKey, syncedAtIso: string): Promise<void>;
   deleteOAuthCredential(blogId: number, network: NetworkKey): Promise<void>;
 
+  listReconciliationHolds(userId: number): Promise<string[]>;
   listDueScheduledPosts(
     nowIso: string,
     options?: { onlyUserId?: number; staleSeconds?: number; limit?: number }
@@ -2261,10 +2387,10 @@ export interface PlatformRepository {
   finalizeScheduledPost(
     postId: string,
     claimToken: string,
-    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
+    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED' | 'RECONCILE_HOLD',
     rescheduleAtIso?: string,
     expectedWorkspaceVersion?: number
-  ): Promise<void | boolean>;
+  ): Promise<boolean>;
   /**
    * Gives a claim back when no workspace-versioned release could be made. The row's outcome is
    * taken from the post as committed at the moment of the release, in the same atomic step: a
@@ -2338,6 +2464,7 @@ export interface PlatformRepository {
   }): Promise<MaintenanceStepSummary>;
 
   recordInvoice(invoice: InvoiceItem): Promise<void>;
+  markInvoiceRefunded(orderId: string, fallbackInvoice?: InvoiceItem): Promise<void>;
   listInvoices(limit?: number): Promise<InvoiceItem[]>;
   listInvoicesPage(options?: { limit?: number; offset?: number }): Promise<{
     items: InvoiceItem[];
@@ -2377,11 +2504,19 @@ export interface PlatformRepository {
   listUserPaymentOrders(userId: number): Promise<PaymentOrderRow[]>;
   claimPaymentOrderFulfillment(
     orderId: string,
-    staleSeconds?: number
-  ): Promise<'claimed' | 'already_paid' | 'in_progress' | 'not_found'>;
-  completePaymentOrderFulfillment(orderId: string, paidAt: string): Promise<void>;
+    staleSeconds?: number,
+    claimToken?: string
+  ): Promise<'claimed' | 'already_paid' | 'already_reversed' | 'in_progress' | 'not_found'>;
+  completePaymentOrderFulfillment(
+    orderId: string,
+    paidAt: string,
+    claimToken?: string
+  ): Promise<boolean>;
   failPendingPaymentOrder(orderId: string, status: 'FAILED' | 'EXPIRED'): Promise<string | null>;
-  releasePaymentOrderFulfillment(orderId: string): Promise<void>;
+  markPaymentOrderReversed(
+    orderId: string
+  ): Promise<{ couponCode: string | null; previousStatus: PaymentOrderRow['status'] | null }>;
+  releasePaymentOrderFulfillment(orderId: string, claimToken?: string): Promise<void>;
   reserveCouponRedemption(params: {
     code: string;
     orderId: string;
@@ -2393,6 +2528,9 @@ export interface PlatformRepository {
 
   getGlobalMeta(): Promise<PlatformGlobalMeta>;
   saveGlobalMeta(meta: PlatformGlobalMeta): Promise<void>;
+  updateGlobalMeta<T>(
+    mutator: (meta: PlatformGlobalMeta) => { save: boolean; value: T } | Promise<{ save: boolean; value: T }>
+  ): Promise<{ meta: PlatformGlobalMeta; value: T }>;
   incrementApiCallCounter(): Promise<number>;
   checkRateLimit(bucketKey: string, maxHits: number, windowSeconds: number): Promise<RateLimitResult>;
   /**

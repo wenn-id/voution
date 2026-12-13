@@ -10,31 +10,84 @@ export class ApiError extends Error {
   }
 }
 
+export type UnauthorizedHandler = (url: string, error: ApiError) => void;
+
+const DEFAULT_API_TIMEOUT_MS = 30_000;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+let authSessionEpoch = 0;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
+export function bumpAuthSessionEpoch(): number {
+  authSessionEpoch += 1;
+  return authSessionEpoch;
+}
+
 export async function apiRequest<T>(
   url: string,
-  options: RequestInit = {}
+  options: RequestInit & { timeoutMs?: number } = {}
 ): Promise<T> {
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: callerSignal, ...fetchOptions } = options;
+  const requestEpoch = authSessionEpoch;
   const headers: Record<string, string> = {
-    ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-    ...(options.headers as Record<string, string> | undefined)
+    ...(fetchOptions.body ? { 'Content-Type': 'application/json' } : {}),
+    ...(fetchOptions.headers as Record<string, string> | undefined)
   };
 
-  const res = await fetch(url, {
-    credentials: 'include',
-    ...options,
-    headers
-  });
+  const controller = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+  const timer =
+    timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
 
-  const text = await res.text();
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetch(url, {
+      credentials: 'include',
+      ...fetchOptions,
+      headers,
+      signal: controller.signal
+    });
+    text = await res.text();
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiError('Request timed out. Please check your connection and try again.', 408);
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+  }
   let parsed: Record<string, unknown> | null = null;
   if (text) {
     try {
       parsed = JSON.parse(text) as Record<string, unknown>;
     } catch {
-      if (!res.ok) {
-        throw new ApiError(`Request failed with status ${res.status}`, res.status);
+      const err = new ApiError(
+        res.ok
+          ? 'Server returned an unexpected non-JSON response.'
+          : `Request failed with status ${res.status}`,
+        res.status
+      );
+      if (res.status === 401 && unauthorizedHandler && requestEpoch === authSessionEpoch) {
+        unauthorizedHandler(url, err);
       }
-      return text as unknown as T;
+      throw err;
     }
   }
 
@@ -42,7 +95,11 @@ export async function apiRequest<T>(
     const message =
       (typeof parsed?.error === 'string' && parsed.error) ||
       `Request failed with status ${res.status}`;
-    throw new ApiError(message, res.status, parsed);
+    const err = new ApiError(message, res.status, parsed);
+    if (res.status === 401 && unauthorizedHandler && requestEpoch === authSessionEpoch) {
+      unauthorizedHandler(url, err);
+    }
+    throw err;
   }
 
   return parsed as T;

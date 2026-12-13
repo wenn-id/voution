@@ -98,6 +98,7 @@ export function beginMetricAccount(
     if (snap) {
       snap.objects = {};
       snap.totals = {};
+      delete snap.instagramDaily;
       delete snap.coverage;
       delete snap.lastSync;
       delete snap.audience;

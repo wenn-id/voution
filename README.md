@@ -10,7 +10,7 @@
 
 > **Run social media with AI. Publish only what you approve.**
 
-Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare R2 chunked multipart media, 3D real-time web telemetry, Unified Inbox, SmartLinks (`/bio/:slug`), binary PDF/CSV reporting, and a **Remote MCP + OpenAPI 3.1 AI Agent Connector** protected by **6-gate SHA-256 human-in-the-loop approval** on Cloudflare Edge.
+Multi-tenant social media analytics, **11-platform live publishing**, self-hosted VPS / Cloudflare R2 chunked multipart media, 3D real-time web telemetry, Unified Inbox, SmartLinks (`/bio/:slug`), binary PDF/CSV reporting, and a **Remote MCP + OpenAPI 3.1 AI Agent Connector** protected by **6-gate SHA-256 human-in-the-loop approval** (running on Oracle VPS primary with Cloudflare Edge standby).
 
 - **Live Production App:** [voution.com](https://voution.com)
 - **Public API & MCP Docs:** [voution.com/docs](https://voution.com/docs)
@@ -50,7 +50,9 @@ Multi-tenant social media analytics, **11-platform live publishing**, Cloudflare
 
 ### 4. Verified Analytics & Command Center
 - Cross-channel KPI aggregation, 90-day Instagram `rebackfill=1`, ephemeral Instagram Stories archiving, organic vs paid separation, Content Pillar & Cross-Channel Mirror comparison, monthly goal pacing, proactive viral/drop alerts, 3D real-time web telemetry (`/tracker.js`), and binary PDF 1.4 / RFC 4180 CSV exports.
-- Strict data honesty: `null` / unavailable provider metrics are never coerced to `0`.
+- Daily metrics record which fields the connector measured. An explicit zero counts. Missing fields stay blank in CSV and unavailable in the API. Legacy provider zeros without measurement evidence are treated as unknown.
+- Brand summaries expose separate `deliveryTotals` for impressions, views and website pageviews. The legacy `impressions` KPI ID and chart slot use the headline `deliveryUnit`. Read `series[].deliveries` for the native daily counts. CSV uses the native header and appends other measured units. MCP returns separate named totals.
+- Changes compare the same account on matching day offsets. Deep-dive comparisons show the paired values, coverage and full observed sums separately. A zero baseline or no shared days yields no percentage.
 
 #### Campaign spend and ROAS
 
@@ -63,7 +65,7 @@ Missing payment values leave revenue and ROAS unavailable. Only spend with repor
 - **OAuth 2.1 + PKCE (`S256`) + Dynamic Client Registration:** Full RFC 9728 (`/.well-known/oauth-protected-resource`), RFC 8414 (`/.well-known/oauth-authorization-server`), RFC 7591 (`POST /oauth/register`), browser consent UI (`/oauth/consent`) with granular scope + **per-brand** access restriction, rotating 30-day refresh tokens with reuse detection, and RFC 7009 (`POST /oauth/revoke`) alongside static Bearer tokens (`VOUTION_API_TOKEN`).
 - Installable local plugin bundle at [`plugins/voution/`](./plugins/voution/README.md) (zero committed secrets; uses `${VOUTION_API_TOKEN}`).
 - **18 tools** + **3 prompts** (`weekly-umkm-review`, `mirror-audit`, `draft-week-content`).
-- **6-Gate Human-in-the-Loop Approval:** Neither static API tokens nor OAuth 2.1 access tokens (`authMethod: 'api_token'`) can self-approve or publish live without a signed-in browser human approval matching the exact SHA-256 revision hash (single-use `consumedAt` lock).
+- **6-Gate Human-in-the-Loop Approval:** Neither static API tokens nor OAuth 2.1 access tokens (`authMethod: 'api_token'`) can self-approve review tasks, schedule posts directly without human approval, manage workspace team membership, configure external alert destinations, or execute live external writes without a signed-in browser human approval matching the exact SHA-256 revision hash (single-use `consumedAt` lock).
 
 ---
 
@@ -80,12 +82,12 @@ Missing payment values leave revenue and ROAS unavailable. Only spend with repor
 
 ## Production Stack
 
-- **Frontend (`src/`):** Vue 3 + TypeScript + Vite (lazy-loaded chunks) + Pinia + Vue Router + Three.js (`--bm-*` light/dark semantic token system).
-- **Edge Worker (`worker/index.ts`, `server/`):** Cloudflare Workers + Static Assets (`wrangler.toml`) + cached universal route matcher (`server/cloudflare/edgeRouter.ts`) with security headers and allowlisted CORS.
-- **Database (`DB`):** Cloudflare D1 SQLite (`migrations/0001_production_schema.sql` through `migrations/0010_post_inventory.sql`) with AES-256-GCM (`enc:v1:`) credential encryption.
+- **Frontend (`src/`):** Vue 3 + TypeScript + Vite (lazy-loaded chunks, self-hosted fonts) + Pinia + Vue Router + Three.js (`--bm-*` light/dark semantic token system).
+- **Primary Runtime (`server/index.ts`, `voution-api.service`):** Fastify on Node 22 + persistent SQLite (`SQLITE_DB_PATH`) with AES-256-GCM (`enc:v1:`) credential encryption and embedded scheduler.
+- **Standby Edge Worker (`worker/index.ts`, `server/cloudflare/edgeRouter.ts`):** Cloudflare Workers + Static Assets + D1 SQLite (`migrations/0001_production_schema.sql` through `migrations/0013_hardening_indexes.sql`), with `workers_dev = false` and cron disabled unless `ENABLE_WORKER_CRON=true`.
 - **Media (`MEDIA_SERVER_URL` or `MEDIA_BUCKET`):** Live self-hosted Oracle VPS media origin (`services/voutio-media`, 97 GiB ext4 block volume, Caddy Let's Encrypt TLS, `ffmpeg` auto-transcode, thumbnails, 8 MiB chunked YouTube streaming uploader) or optional Cloudflare R2 multipart.
-- **Scheduler:** The primary VPS runs the scheduler in `voution-api.service`. Worker triggers stay disabled while the VPS handles production traffic.
-- **AI:** Cloudflare Workers AI (`env.AI`), Gemini, or OpenAI fallback.
+- **Scheduler:** The primary VPS runs the scheduler in `voution-api.service`. Worker cron triggers stay disabled while the VPS handles production traffic.
+- **AI:** Cloudflare Workers AI (`env.AI`), Gemini (`x-goog-api-key`), or OpenAI-compatible gateway.
 
 ---
 
@@ -94,9 +96,9 @@ Missing payment values leave revenue and ROAS unavailable. Only spend with repor
 ```bash
 npm ci
 npm run dev          # Fastify API + Vite dev server
-npx vue-tsc --noEmit # TypeScript check
-npx vite build       # Production SPA build
-npm test             # Full Vitest suite (D1 SQLite, OAuth, billing, MCP, publishing, R2)
+npm run build        # vue-tsc + VPS server tsc + Vite production SPA build
+npm test             # Full backend Vitest suite (SQLite/D1, OAuth, billing, MCP, publishing, media)
+npm run test:ui      # Frontend jsdom UI test suite with coverage threshold
 ```
 
 ## Release to production

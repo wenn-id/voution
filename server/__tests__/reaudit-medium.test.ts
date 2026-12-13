@@ -263,8 +263,10 @@ describe('Re-audit Medium Findings (#41-#47 / Audit #10-#16)', () => {
       }
     });
     expect(changeRes.statusCode).toBe(200);
-    expect(sentEmails).toHaveLength(1);
+    expect(sentEmails).toHaveLength(2);
     expect(sentEmails[0].to).toBe('new-mail@beeloft.id');
+    expect(sentEmails[1].to).toBe('old-mail@beeloft.id');
+    expect(sentEmails[1].text).toMatch(/email was changed/i);
 
     const urlMatch = sentEmails[0].text.match(/https?:\/\/[^\s]+/);
     expect(urlMatch).toBeTruthy();

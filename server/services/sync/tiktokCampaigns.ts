@@ -35,10 +35,10 @@ async function pages<T>(path: string, token: string, query: Record<string, strin
       url.searchParams.set('page_size', String(size));
       url.searchParams.set('page', String(page));
     }
-    const { response, body } = await fetchJsonWithTimeout<Page<T>>(url.toString(), {
+    const { ok, status, data: body } = await fetchJsonWithTimeout<Page<T>>(url.toString(), {
       headers: { 'Access-Token': token }
     });
-    requireImport(response.ok, 'TikTok HTTP ' + response.status);
+    requireImport(ok, 'TikTok HTTP ' + status);
     requireImport(
       body?.code === 0 && Array.isArray(body.data?.list),
       'TikTok rejected the request or returned an incomplete page'

@@ -57,7 +57,8 @@ function safeHref(raw: string): string {
 }
 
 const foreground = computed(() => {
-  const hex = props.link.theme.backgroundColor.trim().replace(/^#/, '');
+  const rawBg = typeof props.link.theme?.backgroundColor === 'string' ? props.link.theme.backgroundColor : '';
+  const hex = rawBg.trim().replace(/^#/, '');
   if (!/^(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(hex)) return 'var(--bm-text)';
   const rgb = hex.length === 3 ? [...hex].map(char => char.repeat(2)) : hex.match(/../g)!;
   const [red, green, blue] = rgb.map(channel => {

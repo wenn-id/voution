@@ -3,6 +3,17 @@
 All notable changes shipped to **Voution** are documented here.
 A public web view is also served at `https://voution.com/changelog`.
 
+## 2026-12-12 - Security Audit Remediation, CI Guards & Low/Info Hardening
+- **Security & Auth Hardening:** Enforced human browser-session approval for API-token scheduled publishing, team management, review task decisions, and external alert destinations; hashed stored API/verification/invitation tokens (`sha256:`); added versioned PBKDF2-SHA256 markers with 10-128 character password policy, dummy-hash timing equalization, TOTP time-step replay protection, 48h verification token expiry, `POST /api/v2/auth/logout-all`, production loopback CORS/Origin blocking, and Meta deauthorize/data-deletion `signed_request` callbacks.
+- **MCP & Webhook Hardening:** Bound MCP OAuth 2.1 access tokens to `<origin>/mcp`, labeled third-party MCP tool outputs as untrusted data, validated approval assignees against the active brand roster, added input length caps and generic MCP internal error responses, required raw request bodies on Meta and Stripe webhooks, and added refund/chargeback/dispute downgrade handling in billing.
+- **Database, Scheduler & Media Daemon:** Added migration `0013_hardening_indexes.sql` and aligned `D1PlatformRepository` bootstrap indexes with migrations; added CAS `updateGlobalMeta()`, `claimToken`-scoped payment fulfillment locks, `0600`/`0700` file permissions, SQLite `undefined` parameter rejection, scheduler max-lateness protection (`MAX_SCHEDULE_LATENESS_HOURS`), header-only media upload tokens, gated `/health` telemetry, pre-rename transcode probing, queue caps, duration-scaled ffmpeg timeouts, and systemd hardening directives.
+- **Frontend, Supply Chain & Docs:** Self-hosted Inter, Plus Jakarta Sans, and Roboto Mono fonts via `@fontsource/*` (tightening CSP to remove external font origins); added `apiRequest` timeouts, centralized 401 handling, safe `next`/`oauthError` validation, lazy-loaded `LandingView`, keyboard support on Planner collage tiles, deterministic DNS stubs in tests, `.github/dependabot.yml`, and synchronized `README.md`, `SECURITY.md`, `CONTRIBUTING.md`, and `docs/VPS_RELEASE.md`.
+
+## 2026-12-10 - Turnstile Bot Protection, Social Sign-In & Planner UX Refresh
+- Integrated Cloudflare Turnstile widget and server-side verification across registration, sign-in, password reset, and invite acceptance.
+- Added Google, GitHub, and Facebook social sign-in with PKCE/state cookies and 2FA challenge support.
+- Upgraded Planner multi-file carousel uploads, Feeds/Stories/Reels placement selector with live previews, automatic thumbnail extraction, and Voution motion boot splash.
+
 ## 2026-12-09 - Primary Domain Launch at `voution.com`
 - Bound `voution.com` and `www.voution.com` custom domains with automatic `301` canonical redirects from `www.voution.com` to `https://voution.com` (preserving path and query string).
 - Updated `index.html`, `public/robots.txt`, `public/sitemap.xml`, fallback origins, `plugins/voution/`, and GitHub repository homepage to `https://voution.com`.

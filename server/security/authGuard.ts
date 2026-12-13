@@ -25,8 +25,8 @@ export const DEFAULT_CONTENT_SECURITY_POLICY = [
   "form-action 'self'",
   "img-src 'self' data: blob: https:",
   "media-src 'self' blob: https://media.voution.com https:",
-  "font-src 'self' data: https://fonts.gstatic.com",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' data:",
+  "style-src 'self' 'unsafe-inline'",
   "script-src 'self' https://challenges.cloudflare.com",
   "frame-src 'self' https://challenges.cloudflare.com",
   "child-src 'self' https://challenges.cloudflare.com",
@@ -71,8 +71,28 @@ export function sanitizeDisplayName(
 
 export function presentSafeUserProfile(
   profile: UserProfile
-): Omit<UserProfile, 'passwordHash' | 'apiToken'> {
-  const { passwordHash: _ignoredHash, apiToken: _ignoredToken, ...safeUser } = profile;
+): Omit<
+  UserProfile,
+  | 'passwordHash'
+  | 'apiToken'
+  | 'lastDeliveredVerificationToken'
+  | 'lastDeliveredVerificationExpiresAt'
+  | 'verificationTokenDeliveryPending'
+  | 'verificationGeneration'
+  | 'verificationAttempt'
+  | 'verificationDeliveredAttempt'
+> {
+  const {
+    passwordHash: _ignoredHash,
+    apiToken: _ignoredToken,
+    lastDeliveredVerificationToken: _ignoredLastVerifyToken,
+    lastDeliveredVerificationExpiresAt: _ignoredLastVerifyExp,
+    verificationTokenDeliveryPending: _ignoredVerifyPending,
+    verificationGeneration: _generation,
+    verificationAttempt: _attempt,
+    verificationDeliveredAttempt: _deliveredAttempt,
+    ...safeUser
+  } = profile;
   return safeUser;
 }
 
@@ -216,6 +236,29 @@ function parseConfiguredOrigin(rawUrl?: string | null): string | null {
   }
 }
 
+export function isProductionRuntime(env?: EdgeEnv): boolean {
+  const nodeEnv = env?.NODE_ENV || (typeof process !== 'undefined' ? process.env?.NODE_ENV : undefined);
+  return String(nodeEnv || '').trim().toLowerCase() === 'production';
+}
+
+export function isLocalOriginAllowed(env?: EdgeEnv): boolean {
+  const explicit = String(
+    env?.ALLOW_LOCAL_ORIGINS ||
+      (typeof process !== 'undefined' ? process.env?.ALLOW_LOCAL_ORIGINS : undefined) ||
+      ''
+  )
+    .trim()
+    .toLowerCase();
+  if (explicit === '1' || explicit === 'true') return true;
+  return !isProductionRuntime(env);
+}
+
+export function sanitizeTrackingIdentifier(raw: unknown, fallback: string, maxLen = 64): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(/[^A-Za-z0-9._-]/g, '').slice(0, maxLen);
+  return cleaned || fallback;
+}
+
 export function isTrustedOrigin(originHeader: string | null | undefined, env?: EdgeEnv): boolean {
   if (!originHeader) return false;
   const clean = originHeader.replace(/\/+$/, '').toLowerCase();
@@ -225,9 +268,11 @@ export function isTrustedOrigin(originHeader: string | null | undefined, env?: E
     clean === 'https://voution.com' ||
     clean === 'https://www.voution.com' ||
     clean === 'https://beeloftmetric.biz.id' ||
-    clean === 'https://www.beeloftmetric.biz.id' ||
-    /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(clean)
+    clean === 'https://www.beeloftmetric.biz.id'
   ) {
+    return true;
+  }
+  if (isLocalOriginAllowed(env) && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(clean)) {
     return true;
   }
   return false;
@@ -271,6 +316,7 @@ export function getRequestOrigin(req: RouteRequest): string {
 }
 
 export function isHttpsRequest(req: RouteRequest): boolean {
+  if (isProductionRuntime(req.env)) return true;
   const origin = getRequestOrigin(req);
   return origin.startsWith('https://');
 }
@@ -567,6 +613,12 @@ export function sanitizePublicHttpsUrl(raw: string): string | null {
 
 export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string }>>;
 
+let defaultDnsLookupOverride: DnsLookupFn | null = null;
+
+export function setDefaultDnsLookupForTests(fn: DnsLookupFn | null): void {
+  defaultDnsLookupOverride = fn;
+}
+
 export async function verifyPublicHttpsUrlDns(
   raw: string,
   lookupFn?: DnsLookupFn
@@ -582,7 +634,7 @@ export async function verifyPublicHttpsUrlDns(
 
   const parsed = new URL(safe);
   const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
-  let resolver = lookupFn;
+  let resolver = lookupFn ?? defaultDnsLookupOverride ?? undefined;
   if (!resolver) {
     try {
       const dnsSpec = 'node:dns/promises';
@@ -638,23 +690,42 @@ export async function fetchWithTimeout(
   init: RequestInit = {},
   timeoutMs = 10000
 ): Promise<Response> {
-  return withFetchDeadline(url, init, timeoutMs, (response) => response);
-}
-
-export function fetchJsonWithTimeout<T>(url: string, init: RequestInit = {}, timeoutMs = 10000) {
-  return withFetchDeadline(url, init, timeoutMs, async (response) => ({
-    response,
-    body: (await response.json()) as T
-  }));
-}
-
-async function withFetchDeadline<T>(
-  url: string, init: RequestInit, timeoutMs: number, consume: (response: Response) => T | Promise<T>
-): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await consume(await fetch(url, { ...init, signal: controller.signal }));
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Fetches and decodes a JSON response while keeping the abort timeout active through body reading.
+ * Throws on network failure, timeout, truncated body read, or invalid JSON on an OK response.
+ */
+export async function fetchJsonWithTimeout<T = unknown>(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 10000
+): Promise<{ ok: boolean; status: number; data: T | null; rawText: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...init, signal: controller.signal });
+    const rawText = await res.text();
+    if (!res.ok) {
+      let errData: T | null = null;
+      if (rawText) {
+        try {
+          errData = JSON.parse(rawText) as T;
+        } catch {
+          errData = null;
+        }
+      }
+      return { ok: false, status: res.status, data: errData, rawText };
+    }
+    const parsed = JSON.parse(rawText) as T;
+    return { ok: true, status: res.status, data: parsed, rawText };
   } finally {
     clearTimeout(timer);
   }
@@ -934,7 +1005,10 @@ export async function resolveAuthContext(
     if (!options?.allowMcpOAuthToken || !bearer || !bearer.startsWith(OAUTH_ACCESS_PREFIX)) {
       return null;
     }
-    const oauthHit = await verifyOAuthAccessToken(repo, bearer, options);
+    const oauthHit = await verifyOAuthAccessToken(repo, bearer, {
+      ...options,
+      expectedOrigin: getRequestOrigin(req)
+    });
     if (oauthHit && oauthHit.user.emailVerified) {
       return {
         user: await enforceUserEntitlements(repo, oauthHit.user),

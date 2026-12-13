@@ -7,7 +7,7 @@
           <h2 id="ci-pillars-heading">Content pillars</h2>
           <p class="ci-sub">
             {{ data.totalClassifiedPosts }} {{ data.totalClassifiedPosts === 1 ? 'post' : 'posts' }} classified ·
-            Lift vs. median {{ data.scoreUnit }} ({{ formatNum(data.medianScore) }})
+            Median {{ data.scoreUnit }} lift against other topics at the same post age, account and format. At least three posts per group.
           </p>
         </div>
         <div class="ci-head-actions">
@@ -161,6 +161,7 @@
             <span v-if="group.winnerNetwork" class="ci-winner-pill">
               {{ winnerLabel(group) }}
             </span>
+            <span v-else-if="!group.winnerMetric" class="ci-tag ci-tag--muted">No comparable measurements</span>
           </div>
 
           <div class="ci-mirror-channels">
@@ -186,7 +187,8 @@
               </div>
               <div class="ci-mirror-ch-stats tabular-nums">
                 <span title="Reach">Reach <strong>{{ formatNum(ch.reach) }}</strong></span>
-                <span title="Views / Impressions">Views <strong>{{ formatNum(ch.views) }}</strong></span>
+                <span v-if="ch.impressions != null">Impressions <strong>{{ formatNum(ch.impressions) }}</strong></span>
+                <span v-if="ch.views != null">Views <strong>{{ formatNum(ch.views) }}</strong></span>
                 <span title="Engagement rate">ER <strong>{{ ch.engagementRate !== null ? `${ch.engagementRate}%` : '-' }}</strong></span>
               </div>
             </div>

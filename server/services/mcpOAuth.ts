@@ -437,9 +437,25 @@ export function parseRequestedOAuthScopes(rawScope: unknown): {
   return { valid, ignored };
 }
 
+export function normalizeMcpResource(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.search || parsed.hash) return null;
+    const cleanPath = parsed.pathname.replace(/\/+$/, '') || '';
+    return `${parsed.origin.toLowerCase()}${cleanPath}`;
+  } catch {
+    return null;
+  }
+}
+
 export async function validateAuthorizeRequestParams(
   env: EdgeEnv | undefined,
-  params: Record<string, unknown>
+  params: Record<string, unknown>,
+  expectedOrigin?: string
 ): Promise<
   | {
       ok: true;
@@ -530,10 +546,26 @@ export async function validateAuthorizeRequestParams(
     };
   }
 
-  const resource =
+  const expectedResource = expectedOrigin ? normalizeMcpResource(`${expectedOrigin.replace(/\/+$/, '')}/mcp`) : null;
+  const rawResource =
     typeof params.resource === 'string' && params.resource.trim()
       ? params.resource.trim().slice(0, 300)
       : null;
+  let resource: string | null = expectedResource;
+  if (rawResource !== null) {
+    const normalized = normalizeMcpResource(rawResource);
+    if (!normalized || (expectedResource && normalized !== expectedResource)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'invalid_target',
+        errorDescription: 'resource must match this server MCP endpoint (<origin>/mcp).',
+        safeRedirectUri: redirectUri,
+        state
+      };
+    }
+    resource = normalized;
+  }
 
   const { valid, ignored } = parseRequestedOAuthScopes(params.scope);
   return {
@@ -775,13 +807,17 @@ export async function exchangeAuthorizationCodeForTokens(params: {
     };
   }
 
-  if (claims.res && params.resource && params.resource.trim() !== claims.res) {
-    return {
-      ok: false,
-      status: 400,
-      error: 'invalid_target',
-      errorDescription: 'resource parameter does not match the authorization request.'
-    };
+  if (claims.res && params.resource) {
+    const providedRes = normalizeMcpResource(params.resource);
+    const expectedRes = normalizeMcpResource(claims.res) || claims.res;
+    if (!providedRes || providedRes !== expectedRes) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'invalid_target',
+        errorDescription: 'resource parameter does not match the authorization request.'
+      };
+    }
   }
 
   const nowMs = Date.now();
@@ -1046,7 +1082,7 @@ export async function rotateRefreshToken(params: {
 export async function verifyOAuthAccessToken(
   repo: PlatformRepository,
   rawToken: string,
-  options?: UserHydrationOptions
+  options?: UserHydrationOptions & { expectedOrigin?: string }
 ): Promise<{
   user: UserAccountRow;
   grant: McpOAuthGrant;
@@ -1058,6 +1094,13 @@ export async function verifyOAuthAccessToken(
   const grant = (user.workspace.mcpOAuthGrants ?? []).find((g) => g.id === parsed.grantId);
   if (!grant || grant.revokedAt) return null;
   if (Date.now() >= Date.parse(grant.accessExpiresAt)) return null;
+  if (options?.expectedOrigin && grant.resource) {
+    const expectedRes = normalizeMcpResource(`${options.expectedOrigin.replace(/\/+$/, '')}/mcp`);
+    const grantRes = normalizeMcpResource(grant.resource);
+    if (!expectedRes || !grantRes || grantRes !== expectedRes) {
+      return null;
+    }
+  }
   const actualHash = await sha256Hex(rawToken);
   if (!timingSafeEqualStr(actualHash, grant.accessTokenHash)) return null;
   return { user, grant };

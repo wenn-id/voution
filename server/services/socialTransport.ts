@@ -1,10 +1,10 @@
 import { mergePostRows, storeObservedPosts } from './postInventory.js';
 import { fetchJsonWithTimeout, fetchWithTimeout } from '../security/authGuard.js';
+import { DAILY_FIELDS, fieldMeasured } from './metricCoverage.js';
 import { currentAccountKey } from './metricAccounts.js';
 import type {
   BeeloftDatabase,
   Brand,
-  DailyMetricField,
   DailyMetricPoint,
   EdgeEnv,
   EvolutionPostRow,
@@ -183,14 +183,14 @@ export async function runGoogleAdsSearchStream<T>(params: {
     }
   ).catch(() => null);
   if (!result) return { ok: false, status: 503, message: 'Google Ads request or response failed' };
-  const { response: res, body: payload } = result;
+  const { data: payload } = result;
 
-  if (!res.ok) {
+  if (!result.ok) {
     const firstErr = Array.isArray(payload) ? payload[0]?.error?.message : payload?.error?.message;
     return {
       ok: false,
-      status: res.status,
-      message: firstErr || `HTTP ${res.status}`
+      status: result.status,
+      message: firstErr || `HTTP ${result.status}`
     };
   }
 
@@ -737,33 +737,22 @@ export function upsertDailyPoint(
     list.push(pt);
   }
   if (accountKey && pt.accountId === undefined) pt.accountId = accountKey;
-  const measured: DailyMetricField[] = [];
-  if (typeof patch.impressions === 'number') {
-    pt.impressions = Math.max(0, Math.round(patch.impressions));
-    measured.push('impressions');
+  // Retain field presence across partial updates. A measured zero is as real as a positive value.
+  const known = new Set(DAILY_FIELDS.filter((field) => fieldMeasured(pt, field)));
+  for (const field of DAILY_FIELDS) {
+    const value = patch[field];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue;
+    pt[field] = Math.round(value);
+    known.add(field);
   }
-  if (typeof patch.reach === 'number') {
-    pt.reach = Math.max(0, Math.round(patch.reach));
-    measured.push('reach');
+  pt.measuredFields = [...known];
+  if (pt.invalid) {
+    pt.invalid = pt.invalid.filter((field) => !known.has(field));
+    if (!pt.invalid.length) delete pt.invalid;
   }
   if (typeof patch.followers === 'number' && Number.isFinite(patch.followers)) {
-    // A profile count is an observation of the day it was read, measured zero included.
     pt.followers = Math.max(0, Math.round(patch.followers));
     pt.followersObserved = true;
-  }
-  if (typeof patch.interactions === 'number') {
-    pt.interactions = Math.max(0, Math.round(patch.interactions));
-    measured.push('interactions');
-  }
-  if (typeof patch.clicks === 'number') {
-    pt.clicks = Math.max(0, Math.round(patch.clicks));
-    measured.push('clicks');
-  }
-  // A freshly written dated measurement replaces a value that was flagged invalid by the audit migration.
-  if (pt.invalid && measured.length > 0) {
-    const remaining = pt.invalid.filter((field) => !measured.includes(field));
-    if (remaining.length > 0) pt.invalid = remaining;
-    else delete pt.invalid;
   }
   list.sort((a, b) => a.date.localeCompare(b.date));
 }

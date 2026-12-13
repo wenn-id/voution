@@ -20,6 +20,8 @@
       </div>
     </nav>
 
+    <p v-if="data.coverageNotice" class="text-sm text-muted-foreground" role="status">{{ data.coverageNotice }}</p>
+
     <!-- TAB 1: OVERVIEW -->
     <div
       v-if="activeTab === 'overview'"
@@ -194,6 +196,15 @@
               <span class="dd-delta" :data-sign="item.sign">{{ signedPercent(item.values?.deltaPct) }}</span>
             </dd>
             <dd class="dd-muted">Prev {{ metric(item.values?.previous) }}</dd>
+            <dd
+              v-if="item.values?.expectedAccountDays && item.values.comparedAccountDays !== item.values.expectedAccountDays"
+              class="dd-muted"
+            >
+              Matched {{ item.values.comparedAccountDays }} of {{ item.values.expectedAccountDays }} account-days
+              <template v-if="item.values.comparedAccountDays">
+                · Observed totals {{ metric(item.values.observedCurrent) }} vs {{ metric(item.values.observedPrevious) }}
+              </template>
+            </dd>
           </div>
         </dl>
       </article>
@@ -468,7 +479,8 @@ const compareLabels: Record<keyof EvolutionCompareSummary['metrics'], string> = 
 const compareMetrics = computed(() => (Object.keys(compareLabels) as Array<keyof typeof compareLabels>).map((key) => {
   const values = props.data.compare?.metrics?.[key];
   const delta = values?.deltaPct;
-  return { key, label: compareLabels[key], values, sign: hasNumber(delta) && delta !== 0 ? delta > 0 ? 'up' : 'down' : undefined };
+  const label = values?.unit === 'views' ? 'Views' : values?.unit === 'pageviews' ? 'Pageviews' : compareLabels[key];
+  return { key, label, values, sign: hasNumber(delta) && delta !== 0 ? delta > 0 ? 'up' : 'down' : undefined };
 }));
 
 const comparisonPeriod = computed(() => {

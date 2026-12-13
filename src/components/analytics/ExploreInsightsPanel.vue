@@ -64,7 +64,7 @@
                 Avg. {{ data.scoreUnit }} {{ metric(data.bestSlot.avgScore) }} based on {{ metric(data.bestSlot.count) }} {{ data.bestSlot.count === 1 ? 'post' : 'posts' }}
               </span>
               <button
-                v-if="blogId"
+                v-if="blogId && data.bestSlot.count >= 3 && data.bestSlot.avgScore > 0"
                 type="button"
                 class="dd-insights__action-btn"
                 @click="scheduleBestSlot"
@@ -146,7 +146,7 @@
 
         <article class="dd-card dd-insights__card">
           <h3>Top Hashtag Lift</h3>
-          <p class="dd-muted">Lift vs. channel median {{ data.scoreUnit }} (with post count context).</p>
+          <p class="dd-muted">Median {{ data.scoreUnit }} lift against other posts of the same account, format and age. Each group needs at least three posts.</p>
           <ul v-if="data.hashtagLift?.length" class="dd-insights__ranking dd-insights__scroll">
             <li v-for="item in data.hashtagLift" :key="item.hashtag">
               <div>

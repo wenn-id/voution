@@ -61,8 +61,17 @@
               </BmBadge>
             </span>
           </div>
-          <div>
+          <div class="bm-token-actions">
             <BmButton type="submit" variant="primary" :loading="saving">Save account settings</BmButton>
+            <BmButton
+              v-if="store.user && !store.user.emailVerified"
+              type="button"
+              variant="secondary"
+              :loading="resendingVerification"
+              @click="resendVerificationEmail"
+            >
+              Resend verification email
+            </BmButton>
           </div>
         </form>
       </section>
@@ -794,6 +803,7 @@ const disableTotpCode = ref('');
 const notifPrefs = ref({ weeklyDigest: true, publishFailure: true });
 const savingBrandAlerts = ref(false);
 const testingBrandAlerts = ref(false);
+const resendingVerification = ref(false);
 const brandAlertCfg = ref({
   enabled: true,
   viralBreakout: true,
@@ -1021,6 +1031,35 @@ async function saveProfile(): Promise<void> {
     errMsg.value = err instanceof Error ? err.message : 'Unable to update profile.';
   } finally {
     saving.value = false;
+  }
+}
+
+async function resendVerificationEmail(): Promise<void> {
+  resendingVerification.value = true;
+  savedMsg.value = '';
+  errMsg.value = '';
+  try {
+    const res = await apiRequest<{
+      ok?: boolean;
+      alreadyVerified?: boolean;
+      verificationEmailSent?: boolean;
+      previousLinkPreserved?: boolean;
+      message?: string;
+    }>('/api/v2/auth/resend-verification', { method: 'POST' });
+    if (res.alreadyVerified) {
+      await store.bootstrap();
+      savedMsg.value = 'Your email address is already verified.';
+    } else if (res.verificationEmailSent === false) {
+      errMsg.value = res.previousLinkPreserved
+        ? 'Unable to deliver the verification email right now. Your previous verification link remains active if unexpired; please try again later.'
+        : 'Unable to deliver the verification email right now. Please try again shortly.';
+    } else {
+      savedMsg.value = res.message || 'Verification email sent. Please check your inbox.';
+    }
+  } catch (err) {
+    errMsg.value = err instanceof Error ? err.message : 'Unable to resend verification email.';
+  } finally {
+    resendingVerification.value = false;
   }
 }
 

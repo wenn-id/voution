@@ -18,6 +18,11 @@ import {
 } from '../analytics';
 
 describe('Frontend Analytics UI helpers (Audit #8 Should-Fix #10)', () => {
+  it('keeps native delivery units on KPI cards', () => {
+    expect(shortKpiLabel({ id: 'impressions', label: 'YouTube Views' })).toBe('YouTube Views');
+    expect(shortKpiLabel({ id: 'pageviews', label: 'Pageviews' })).toBe('Pageviews');
+  });
+
   it('compactKpiNote condenses impressions, reach, audience, and engagement notes cleanly', () => {
     expect(
       compactKpiNote({

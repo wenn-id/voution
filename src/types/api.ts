@@ -68,6 +68,7 @@ export interface UserStatus {
 }
 
 export interface DailyMetricPoint {
+  deliveries?: Record<'impressions' | 'views' | 'pageviews', number | null>;
   date: string;
   /** Null on a day of the interval without any stored observation (unknown, not zero). */
   impressions: number | null;
@@ -82,7 +83,7 @@ export interface DailyMetricPoint {
   /** Oldest observation date behind the carried-forward audience stock; null = unknown. */
   followersAsOf?: string | null;
   /** Website visitors observed on this day (a daily count, not an audience stock). */
-  visitors?: number;
+  visitors?: number | null;
 }
 
 export interface EvolutionKpi {
@@ -273,6 +274,12 @@ export interface EvolutionAutoHashtagRow {
 }
 
 export interface EvolutionCompareMetric {
+  /** Full observed sums, separately from the matched values used for deltaPct. */
+  observedCurrent?: number | null;
+  observedPrevious?: number | null;
+  comparedAccountDays?: number;
+  expectedAccountDays?: number;
+  unit?: 'impressions' | 'views' | 'pageviews';
   current: number | null;
   previous: number | null;
   deltaPct: number | null;
@@ -295,7 +302,7 @@ export interface EvolutionInsightHeatmapCell {
   hourBlock: number;
   count: number;
   avgScore: number | null;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
 }
 
 export interface EvolutionInsightOutlier {
@@ -315,7 +322,7 @@ export interface EvolutionInsightOutlier {
 
 export interface EvolutionExploreInsights {
   sampleSize: number;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   medianScore: number | null;
   bestTimeHeatmap: EvolutionInsightHeatmapCell[];
   bestSlot: { dayLabel: string; hourRange: string; avgScore: number; count: number } | null;
@@ -346,6 +353,7 @@ export interface EvolutionExploreInsights {
 }
 
 export interface EvolutionDeepDiveData {
+  coverageNotice?: string | null;
   connected: boolean;
   network: NetworkKey;
   networkLabel: string;
@@ -368,6 +376,8 @@ export interface EvolutionDeepDiveData {
 }
 
 export interface EvolutionSummaryResponse {
+  deliveryUnit?: 'impressions' | 'views' | 'pageviews';
+  deliveryTotals?: Record<'impressions' | 'views' | 'pageviews', number | null>;
   connected: boolean;
   network: string;
   networkLabel?: string;
@@ -386,7 +396,9 @@ export interface EvolutionSummaryResponse {
    * periods are compared. `subset` = the periods are not equally covered; `unavailable` = nothing comparable.
    */
   comparison?: {
-    metric: 'impressions';
+    metric: 'impressions' | 'views' | 'pageviews';
+    comparedAccountDays: number;
+    expectedAccountDays: number;
     basis: 'full' | 'subset' | 'unavailable';
     changePct: number | null;
     currentValue: number;
@@ -430,15 +442,18 @@ export interface EvolutionSummaryResponse {
   }>;
   accountFilter?: string | null;
   historicalNetworks?: string[];
-  /** Reach totals are daily reach added up, not unique people for the period. */
-  reachBasis?: 'daily_sum';
+  /** Daily reach can count the same account on multiple days. */
+  reachBasis?: 'daily_sum' | 'provider_period_unique';
+  providerPeriodReach?: { value: number; since: string; until: string; metric: string } | null;
   /** Calendar of the daily rows: brand timezone, plus channels reported in the provider's own days. */
   dayConvention?: { timeZone: string; providerDays: Array<{ network: string; timeZone: string; note: string }> };
-  webUniqueVisitors?: { value: number; basis: 'period_distinct' | 'daily_sum' } | null;
+  webUniqueVisitors?: { value: number | null; basis: 'period_distinct' | 'daily_sum' } | null;
   /** Where the website days come from (raw events, materialised facts, legacy snapshot) and what is not retained. */
   webCoverage?: {
     sources: { raw: number; finalized: number; partial: number; legacy_snapshot: number };
     reachUnavailableDays: number;
+    visitorDates: string[];
+    trackedClicks: number | null;
     unretainedDays: number;
     retainedFrom: string | null;
     rawRetentionDays: number;
@@ -449,7 +464,7 @@ export interface EvolutionSummaryResponse {
    */
   webCollection?: { rejectedRequests: number; days: number } | null;
   /** Ad-network delivery, reported next to (never inside) the platform totals of the brand summary. */
-  paidTotals?: { networks: string[]; impressions: number; reach: number; interactions: number; clicks: number } | null;
+  paidTotals?: { networks: string[]; impressions: number | null; reach: number | null; interactions: number | null; clicks: number | null } | null;
   /** UMKM Command Center: calendar-month goal pace, data-backed weekly action brief, and next best slot. */
   commandCenter?: BrandCommandCenter | null;
   /** Cross-Channel Mirror Comparison and Content Pillar Intelligence for the selected window. */
@@ -485,6 +500,9 @@ export interface MirrorChannelEntry {
   publishedAt: string;
   permalink: string | null;
   reach: number | null;
+  impressions: number | null;
+  exposure: string | null;
+  interactionBasis: string | null;
   views: number | null;
   interactions: number | null;
   engagementRate: number | null;
@@ -499,7 +517,7 @@ export interface CrossChannelMirrorGroup {
   similarityPct: number;
   publishedDate: string;
   winnerNetwork: NetworkKey | null;
-  winnerMetric: 'reach' | 'views' | 'interactions' | null;
+  winnerMetric: 'reach' | 'views' | 'impressions' | 'interactions' | null;
   winnerRatio: number | null;
   channels: MirrorChannelEntry[];
 }
@@ -518,7 +536,7 @@ export interface BrandContentIntelligence {
   isDefaultPillars: boolean;
   totalClassifiedPosts: number;
   medianScore: number | null;
-  scoreUnit: 'reach' | 'views' | 'interactions';
+  scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   pillars: ContentPillarSummary[];
   topPillar: { id: string; label: string; postsCount: number; liftVsMedianPct: number | null } | null;
   postPillars: Record<string, { pillarId: string; pillarLabel: string; source: 'manual' | 'auto' | 'uncategorized' }>;
@@ -585,10 +603,10 @@ export interface BrandCommandCenter {
     network: NetworkKey;
     dayLabel: string;
     hourRange: string;
-    localDateTime: string;
+    localDateTime: string | null;
     sampleCount: number;
     avgScore: number;
-    scoreUnit: 'reach' | 'views' | 'interactions';
+    scoreUnit: 'reach' | 'views' | 'impressions' | 'interactions';
   } | null;
 }
 
@@ -660,8 +678,10 @@ export interface ReportArchiveItem {
   createdAt: string;
   status: 'READY' | 'GENERATING';
   summaryMetrics: {
-    impressions: number;
-    reach: number;
+    deliveryUnit?: 'impressions' | 'views' | 'pageviews';
+    deliveryTotals?: Record<'impressions' | 'views' | 'pageviews', number | null>;
+    impressions: number | null;
+    reach: number | null;
     followersDelta: number | null;
     postsPublished: number;
   };

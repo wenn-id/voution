@@ -86,7 +86,7 @@
           <p class="cc-sub">Data-backed next moves from your recent performance</p>
         </div>
         <span v-if="data.nextBestSlot" class="cc-slot-pill" :title="`Avg. ${data.nextBestSlot.avgScore.toLocaleString()} ${data.nextBestSlot.scoreUnit}`">
-          Best slot: {{ data.nextBestSlot.dayLabel }} {{ data.nextBestSlot.hourRange }}
+          Highest average · {{ data.nextBestSlot.dayLabel }} {{ data.nextBestSlot.hourRange }} · n={{ data.nextBestSlot.sampleCount }}<template v-if="data.nextBestSlot.sampleCount < 3"> · Small sample</template>
         </span>
       </div>
 

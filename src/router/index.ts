@@ -1,9 +1,11 @@
 import { createRouter, createWebHistory } from 'vue-router';
+import { setUnauthorizedHandler } from '@/services/api';
 import { trackAttributionEvent } from '@/services/attribution';
 import { useAppStore } from '@/stores/appStore';
 
 import { BRAND_NAME, resolveLiveOrigin } from '@/config/brand';
-import LandingView from '@/views/LandingView.vue';
+
+const LandingView = () => import('@/views/LandingView.vue');
 
 const PricingView = () => import('@/views/PricingView.vue');
 const DocsView = () => import('@/views/DocsView.vue');
@@ -91,6 +93,11 @@ const router = createRouter({
     },
     { path: '/oauth/:action', component: LoginView, meta: { ...editorialPublic, title: 'Connect Account | Voution' } },
     { path: '/legal', component: LegalView, meta: { ...editorialPublic, title: 'Privacy & Terms | Voution' } },
+    {
+      path: '/legal/data-deletion',
+      component: LegalView,
+      meta: { ...editorialPublic, title: 'Data Deletion Status | Voution' }
+    },
     { path: '/privacy', component: LegalView, meta: { ...editorialPublic, title: 'Privacy Policy | Voution' } },
     { path: '/terms', component: LegalView, meta: { ...editorialPublic, title: 'Terms of Service | Voution' } },
     { path: '/bio/:slug', component: PublicBioView, meta: { public: true, title: 'SmartLink Bio | Voution' } },
@@ -269,6 +276,28 @@ router.afterEach((to, _from, failure) => {
   if (!SENSITIVE_TELEMETRY_PREFIXES.some((prefix) => to.path.startsWith(prefix))) {
     trackAttributionEvent('route_view', to.path);
   }
+});
+
+let unauthorizedRedirectInFlight = false;
+setUnauthorizedHandler((url, err) => {
+  if (
+    url.startsWith('/api/v2/auth/') ||
+    url === '/api/admin/userstatus' ||
+    err.data?.code === 'STEP_UP_AUTH_REQUIRED'
+  ) {
+    return;
+  }
+  const store = useAppStore();
+  if (!store.isAuthenticated) return;
+  const currentRoute = router.currentRoute.value;
+  if (currentRoute.meta.public || unauthorizedRedirectInFlight) return;
+  unauthorizedRedirectInFlight = true;
+  store.clearLocalSession();
+  router
+    .push({ path: '/login', query: { next: currentRoute.fullPath } })
+    .finally(() => {
+      unauthorizedRedirectInFlight = false;
+    });
 });
 
 export default router;

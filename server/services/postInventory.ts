@@ -1,8 +1,8 @@
-import type { BeeloftDatabase, Brand, EvolutionPostRow, NetworkKey, PostDeliveryResult, PostInventoryState } from '../types.js';
-import { connectedAccountKey } from './metricAccounts.js';
+import type { PostInventoryDepth, PlatformRepository, BeeloftDatabase, Brand, EvolutionPostRow, NetworkKey, PostDeliveryResult, PostInventoryState } from '../types.js';
+import { connectedAccountKey, UNATTRIBUTED_ACCOUNT } from './metricAccounts.js';
 import { getNetworkSnapshot } from './metricSnapshots.js';
 import { buildUnmeasuredPostRow } from './postMetrics.js';
-import { brandDayOfTimestamp, localDateOf } from './reportingDay.js';
+import { brandDayOfTimestamp, localDateOf, resolveLocalDayBounds, shiftIsoDate } from './reportingDay.js';
 
 /**
  * Publication inventory: one row per (brand, provider account, network, provider post).
@@ -84,6 +84,41 @@ export function normalizeObservedPostRows(
       ...(providerPostId ? { providerPostId } : {})
     };
   });
+}
+
+// Retrieval errors travel with this request's rows, independently of the provider sync cursor.
+// Keep table-wide depth independent of the date filter and workspace merge.
+const tableDepth = new WeakMap<EvolutionPostRow[], PostInventoryDepth[]>();
+const incompleteReads = new WeakMap<EvolutionPostRow[], Set<NetworkKey>>();
+export function markInventoryIncomplete(rows: EvolutionPostRow[], network: NetworkKey): void {
+  const networks = incompleteReads.get(rows) ?? new Set<NetworkKey>();
+  networks.add(network);
+  incompleteReads.set(rows, networks);
+}
+
+export async function readPostWindow(repo: PlatformRepository, brand: Brand, dateFrom: string, dateTo: string,
+  network?: NetworkKey, compare?: { dateFrom: string; dateTo: string } | null) {
+  const first = compare && compare.dateFrom < dateFrom ? compare.dateFrom : dateFrom;
+  const last = compare && compare.dateTo > dateTo ? compare.dateTo : dateTo;
+  const bounds = resolveLocalDayBounds(first, last, brand.timezone);
+  // Include legacy date-only rows at UTC midnight. Apply exact brand dates after retrieval.
+  const rows = await repo.listPostInventory(brand.blogId, {
+    network, allPages: true, limit: 500,
+    sinceIso: [bounds.sinceIso, first + 'T00:00:00.000Z'].sort()[0],
+    untilIso: [bounds.untilInclusiveIso, last + 'T23:59:59.999Z'].sort()[1]
+  });
+  const selected = rows.filter(row => {
+    const day = postLocalDate(row, brand.timezone);
+    return day >= first && day <= last;
+  });
+  for (const net of incompleteReads.get(rows) ?? []) markInventoryIncomplete(selected, net);
+  tableDepth.set(selected, await repo.postInventoryDepth(brand.blogId, network));
+  return selected;
+}
+
+export function recentPostWindow(repo: PlatformRepository, brand: Brand, nowMs = Date.now()) {
+  const today = localDateOf(nowMs, brand.timezone);
+  return readPostWindow(repo, brand, shiftIsoDate(today, -89), today);
 }
 
 /** Publication instant of a row (date-only legacy rows resolve to their UTC midnight). */
@@ -227,6 +262,9 @@ export function premergePostInventory(
 ): EvolutionPostRow[] {
   const merged = mergePostInventoryRows(workspaceRows, tableRows);
   const snapshot = merged === workspaceRows ? merged.slice() : merged;
+  for (const net of (tableRows && incompleteReads.get(tableRows)) ?? []) markInventoryIncomplete(snapshot, net);
+  const depth = tableRows && tableDepth.get(tableRows);
+  if (depth) tableDepth.set(snapshot, depth);
   PREMERGED_INVENTORY.add(snapshot);
   return snapshot;
 }
@@ -627,12 +665,22 @@ export function describePostInventoryCoverage(
   brand: Brand,
   networks: NetworkKey[],
   dateFrom: string,
-  extraPosts?: EvolutionPostRow[]
+  extraPosts?: EvolutionPostRow[],
+  accountId?: string
 ): PostInventoryCoverage[] {
   const out: PostInventoryCoverage[] = [];
   for (const network of networks) {
     if (!POST_INVENTORY_NETWORKS.includes(network)) continue;
     if (!brand.connections[network]?.connected) continue;
+    if (extraPosts && incompleteReads.get(extraPosts)?.has(network)) {
+      out.push({ network, status: 'partial', coveredFrom: null });
+      continue;
+    }
+    // Sync cursors describe only the live account, never an earlier account's inventory.
+    if (accountId && accountId !== connectedAccountKey(brand, network)) {
+      out.push({ network, status: 'unknown', coveredFrom: null });
+      continue;
+    }
     const state = getPostInventoryState(workspace, brand.blogId, network);
     if (!state || (!state.complete && state.coveredFrom === null)) {
       out.push({ network, status: 'unknown', coveredFrom: null });
@@ -644,11 +692,16 @@ export function describePostInventoryCoverage(
     if (state.retainedFrom) {
       // Dedicated post_inventory rows survive workspace JSON trimming; only enforce retainedFrom
       // when the dedicated table does not hold rows beyond the trimmed workspace slice.
-      const tableCount = extraPosts
-        ? extraPosts.filter((r) => r.blogId === brand.blogId && r.network === network).length
-        : 0;
-      const wsCount = workspace.topPosts.filter((r) => r.blogId === brand.blogId && r.network === network).length;
-      if (tableCount <= wsCount) bounds.push(state.retainedFrom);
+      const retainedFrom = state.retainedFrom;
+      const active = accountId ?? connectedAccountKey(brand, network);
+      const matches = (row: { network: NetworkKey; accountId?: string | null }) =>
+        row.network === network && (!active || !row.accountId || row.accountId === active);
+      const inScope = (row: EvolutionPostRow) => row.blogId === brand.blogId && matches(row);
+      const depth = extraPosts && tableDepth.get(extraPosts)?.filter(matches);
+      const rows = depth ? [] : (extraPosts ?? []).filter(inScope);
+      const tableCount = depth?.reduce((sum, entry) => sum + entry.count, 0) ?? rows.length;
+      const hasOlder = depth?.some(entry => entry.oldest < retainedFrom) ?? rows.some(row => postInstant(row) < retainedFrom);
+      if (!hasOlder && tableCount <= workspace.topPosts.filter(inScope).length) bounds.push(retainedFrom);
     }
     if (bounds.length === 0) {
       out.push({ network, status: 'complete', coveredFrom: null });
@@ -675,7 +728,7 @@ export function postInventoryNotice(brand: Brand, coverage: PostInventoryCoverag
   const parts: string[] = [];
   if (partial.length > 0) {
     parts.push(
-      `${partial.map((c) => `${label(c.network)} posts are imported from ${c.coveredFrom} onward`).join('; ')}; ` +
+      `${partial.map((c) => c.coveredFrom ? `${label(c.network)} posts are imported from ${c.coveredFrom} onward` : `${label(c.network)} has unreadable post records`).join('; ')}; ` +
         'earlier posts of this period are not ranked yet'
     );
   }
@@ -707,7 +760,9 @@ export function selectPostsPublishedInWindow(
     if (row.blogId !== brand.blogId) continue;
     if (network && row.network !== network) continue;
     const expectedAccount = network ? singleAccountId : connectedAccountKey(brand, row.network);
-    if (!sameAccount(row.accountId, expectedAccount)) continue;
+    if (accountId && network) {
+      if ((row.accountId ?? connectedAccountKey(brand, network) ?? UNATTRIBUTED_ACCOUNT) !== accountId) continue;
+    } else if (!sameAccount(row.accountId, expectedAccount)) continue;
     const day = postLocalDate(row, brand.timezone);
     if (day < dateFrom || day > dateTo) continue;
     out.push({ ...row, publishedAt: day });

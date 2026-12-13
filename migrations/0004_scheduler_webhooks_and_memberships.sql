@@ -63,4 +63,4 @@ SELECT
     '2099-12-31T23:59:59.000Z'
   )
 FROM users
-WHERE role != 'ADMIN' AND plan != 'FREE' AND status = 'ACTIVE';
+WHERE role != 'ADMIN' AND plan != 'FREE' AND status = 'ACTIVE' AND json_valid(workspace_json);

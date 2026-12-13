@@ -52,6 +52,11 @@
               required
             />
           </div>
+          <TurnstileWidget
+            ref="inviteTurnstileRef"
+            v-model="inviteTurnstileToken"
+            action="accept_invite"
+          />
           <p v-if="errorMsg" class="bm-auth-error" role="alert">{{ errorMsg }}</p>
           <BmButton type="submit" variant="primary" :loading="submitting">
             {{ inviteNeedsTwoFactor ? 'Verify 2FA & join workspace' : 'Activate & join workspace' }}
@@ -226,6 +231,7 @@ import BmButton from '@/components/common/designSystem/atoms/BmButton.vue';
 import { ApiError, apiRequest } from '@/services/api';
 import { trackAttributionEvent } from '@/services/attribution';
 import { useAppStore } from '@/stores/appStore';
+import { mapOAuthErrorMessage, sanitizeNextPath } from '@/utils/safeRedirect';
 
 const route = useRoute();
 const router = useRouter();
@@ -248,6 +254,8 @@ const loginTurnstileToken = ref('');
 const loginTurnstileRef = ref<{ reset: () => void; enabled: boolean } | null>(null);
 const forgotTurnstileToken = ref('');
 const forgotTurnstileRef = ref<{ reset: () => void; enabled: boolean } | null>(null);
+const inviteTurnstileToken = ref('');
+const inviteTurnstileRef = ref<{ reset: () => void; enabled: boolean } | null>(null);
 const errorMsg = ref('');
 const statusBanner = ref('');
 const submitting = ref(false);
@@ -259,11 +267,7 @@ const mode = computed(() => {
   return 'login';
 });
 
-const nextRedirectPath = computed(() =>
-  typeof route.query.next === 'string' && route.query.next.startsWith('/') && !route.query.next.startsWith('//')
-    ? route.query.next
-    : ''
-);
+const nextRedirectPath = computed(() => sanitizeNextPath(route.query.next));
 
 const oauthTwoFactorProviderLabel = computed(() => {
   if (oauthTwoFactorProvider.value === 'google') return 'Google';
@@ -298,9 +302,10 @@ async function submitLogin(): Promise<void> {
       });
       await trackAttributionEvent('login_success', '/evolution/brandSummary');
       await store.bootstrap();
+      const safeNext = sanitizeNextPath(res.nextPath);
       const target =
-        res.nextPath && res.nextPath.startsWith('/') && !res.nextPath.startsWith('//')
-          ? res.nextPath
+        safeNext
+          ? safeNext
           : res.primaryBlogId || store.activeBlogId
             ? `/evolution/brandSummary?blogId=${res.primaryBlogId || store.activeBlogId}`
             : '/evolution/brandSummary';
@@ -354,8 +359,8 @@ async function submitLogin(): Promise<void> {
 
     await trackAttributionEvent('login_success', '/evolution/brandSummary');
     await store.bootstrap();
-    const nextPath = typeof route.query.next === 'string' ? route.query.next : '';
-    if (nextPath && nextPath.startsWith('/')) {
+    const nextPath = sanitizeNextPath(route.query.next);
+    if (nextPath) {
       await router.push(nextPath);
     } else {
       const targetBlog = res.primaryBlogId || store.activeBlogId;
@@ -421,8 +426,12 @@ async function submitResetPassword(): Promise<void> {
 }
 
 async function submitAcceptInvite(): Promise<void> {
-  submitting.value = true;
   errorMsg.value = '';
+  if (inviteTurnstileRef.value?.enabled && !inviteTurnstileToken.value) {
+    errorMsg.value = 'Please complete the human verification challenge before joining.';
+    return;
+  }
+  submitting.value = true;
   try {
     const token = String(route.query.token || '');
     const res = await apiRequest<{
@@ -434,11 +443,13 @@ async function submitAcceptInvite(): Promise<void> {
       body: JSON.stringify({
         token,
         password: newPassword.value,
-        totpCode: inviteNeedsTwoFactor.value ? inviteTotpCode.value : undefined
+        totpCode: inviteNeedsTwoFactor.value ? inviteTotpCode.value : undefined,
+        'cf-turnstile-response': inviteTurnstileToken.value || undefined
       })
     });
     if (res.requiresTwoFactor) {
       inviteNeedsTwoFactor.value = true;
+      inviteTurnstileRef.value?.reset();
       await nextTick();
       inviteTotpInput.value?.focus();
       return;
@@ -446,6 +457,7 @@ async function submitAcceptInvite(): Promise<void> {
     await store.bootstrap();
     await router.push(`/evolution/brandSummary?blogId=${res.primaryBlogId || store.activeBlogId}`);
   } catch (err) {
+    inviteTurnstileRef.value?.reset();
     errorMsg.value = err instanceof Error ? err.message : 'Unable to accept invitation.';
   } finally {
     submitting.value = false;
@@ -454,7 +466,7 @@ async function submitAcceptInvite(): Promise<void> {
 
 onMounted(async () => {
   if (typeof route.query.oauthError === 'string' && route.query.oauthError.trim()) {
-    errorMsg.value = route.query.oauthError.trim();
+    errorMsg.value = mapOAuthErrorMessage(route.query.oauthError);
     const cleanedQuery = { ...route.query };
     delete cleanedQuery.oauthError;
     router.replace({ query: cleanedQuery }).catch(() => undefined);

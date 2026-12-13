@@ -710,6 +710,7 @@ async function runAiComposer(): Promise<void> {
       '/api/v2/integrations/ai/natural-language-scheduling',
       {
         method: 'POST',
+        timeoutMs: 60_000,
         body: JSON.stringify({
           prompt: aiPrompt.value.trim(),
           network: 'linkedin',

@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import { ApiError, apiRequest } from '@/services/api';
+import { ApiError, apiRequest, bumpAuthSessionEpoch } from '@/services/api';
 import type {
   AppNotification,
   BrandConnection,
@@ -27,6 +27,7 @@ export const useAppStore = defineStore('app', () => {
   );
   const loading = ref(false);
   const bootstrapped = ref(false);
+  const bootstrapStatus = ref<'idle' | 'authenticated' | 'unauthenticated' | 'error'>('idle');
   const splashComplete = ref<boolean>(
     typeof document === 'undefined' ||
       document.documentElement.getAttribute('data-voution-splash') !== 'active'
@@ -69,11 +70,16 @@ export const useAppStore = defineStore('app', () => {
     loading.value = true;
     error.value = null;
     applyTheme(theme.value);
+    const bootController = new AbortController();
     try {
       const [status, featRes, notifRes] = await Promise.all([
-        apiRequest<UserStatus>('/api/admin/userstatus'),
-        apiRequest<{ data: Record<string, boolean> }>('/api/v2/features/check-all'),
-        apiRequest<{ data: AppNotification[] }>('/api/v2/notifications')
+        apiRequest<UserStatus>('/api/admin/userstatus', { signal: bootController.signal }),
+        apiRequest<{ data: Record<string, boolean> }>('/api/v2/features/check-all', {
+          signal: bootController.signal
+        }),
+        apiRequest<{ data: AppNotification[] }>('/api/v2/notifications', {
+          signal: bootController.signal
+        })
       ]);
 
       user.value = status;
@@ -87,19 +93,24 @@ export const useAppStore = defineStore('app', () => {
       }
 
       await refreshConnections();
+      bumpAuthSessionEpoch();
       bootstrapped.value = true;
+      bootstrapStatus.value = 'authenticated';
       return true;
     } catch (err) {
+      bootController.abort();
       if (err instanceof ApiError && err.status === 401) {
         user.value = null;
         brands.value = [];
         connections.value = [];
         notifications.value = [];
         bootstrapped.value = true;
+        bootstrapStatus.value = 'unauthenticated';
         return false;
       }
       error.value = err instanceof Error ? err.message : 'Failed to load workspace data.';
-      bootstrapped.value = true;
+      bootstrapped.value = false;
+      bootstrapStatus.value = 'error';
       return false;
     } finally {
       loading.value = false;
@@ -107,20 +118,42 @@ export const useAppStore = defineStore('app', () => {
   }
 
   async function ensureBootstrapped(): Promise<boolean> {
-    if (bootstrapped.value) {
+    if (bootstrapped.value && bootstrapStatus.value !== 'error') {
       return isAuthenticated.value;
     }
     return bootstrap();
   }
 
-  async function logout(): Promise<void> {
-    await apiRequest('/api/v2/auth/logout', { method: 'POST' }).catch(() => undefined);
+  function clearLocalSession(): void {
+    bumpAuthSessionEpoch();
     user.value = null;
     brands.value = [];
     connections.value = [];
     notifications.value = [];
     activeBlogId.value = 0;
+    bootstrapped.value = true;
+    bootstrapStatus.value = 'unauthenticated';
     window.localStorage.removeItem(ACTIVE_BRAND_KEY);
+  }
+
+  async function logout(): Promise<{ ok: boolean; error?: string }> {
+    error.value = '';
+    try {
+      await apiRequest('/api/v2/auth/logout', { method: 'POST' });
+      clearLocalSession();
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearLocalSession();
+        return { ok: true };
+      }
+      const serverErr =
+        err instanceof Error
+          ? err.message
+          : 'Could not reach the server to invalidate the session. Please try logging out again.';
+      error.value = serverErr;
+      return { ok: false, error: serverErr };
+    }
   }
 
   async function refreshConnections(): Promise<void> {
@@ -181,6 +214,7 @@ export const useAppStore = defineStore('app', () => {
     user,
     isAuthenticated,
     bootstrapped,
+    bootstrapStatus,
     brands,
     activeBlogId,
     activeBrand,
@@ -199,6 +233,7 @@ export const useAppStore = defineStore('app', () => {
     markSplashComplete,
     bootstrap,
     ensureBootstrapped,
+    clearLocalSession,
     logout,
     refreshConnections,
     setActiveBrand,
