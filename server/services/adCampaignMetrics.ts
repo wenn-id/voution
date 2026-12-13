@@ -88,6 +88,8 @@ export function readCampaign(
   const row = (meta && !c.conversionDefinition) || legacy ? { ...c, conversions: null, revenue: null } : c;
   if (!c.importGeneration || !c.metricsWindow?.since || !c.metricsWindow.until)
     return { ...row, metricsStatus: legacy ? 'stale' : 'window_unknown' };
+  const active = brand.connections[c.platform]?.accountId;
+  if (c.providerAccountId && active && active !== c.providerAccountId) return { ...row, metricsStatus: 'stale' };
   if (c.importGeneration !== published)
     return {
       ...row,
@@ -104,5 +106,5 @@ export function readCampaign(
     return { ...row, metricsStatus: 'window_mismatch' };
   const measured = interval ? selectRange(row, interval.dateFrom, interval.dateTo, interval.preset) : row;
   if (!measured) return { ...row, metricsStatus: 'window_mismatch' };
-  return { ...measured, metricsStatus: stale ? 'stale' : 'current' };
+  return { ...measured, ...(meta && !c.conversionDefinition ? { conversions:null, revenue:null } : {}), metricsStatus: stale ? 'stale' : 'current' };
 }

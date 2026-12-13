@@ -345,7 +345,7 @@ export async function recordBrandWebEvent(params: {
     eventName: params.eventName || 'page_view',
     utmSource: params.utmSource || null,
     utmMedium: params.utmMedium || null,
-    ...(typeof params.utmContent==='string' && /^[a-zA-Z0-9._:-]{1,120}$/.test(params.utmContent) ? {utmContent:params.utmContent} : {}),
+    ...(typeof params.utmContent==='string' && /^[a-zA-Z0-9._:\/-]{1,256}$/.test(params.utmContent) ? {utmContent:params.utmContent} : {}),
     referrer: sanitizeTelemetryReferrer(params.referrer),
     countryCode: country.code,
     countryName: country.name,

@@ -367,7 +367,7 @@ export function buildReportPdfBytes(params: {
     const archivedRows = Array.isArray(report.dailyRows) ? report.dailyRows : null;
     const series = (archivedRows ?? []).slice(-REPORT_DAILY_ROW_LIMIT);
     lines.push('0.094 0.086 0.082 rg');
-    lines.push(drawTextLine({ font: 'F2', size: 12, x: 48, y: 492, text: archivedRows && archivedRows.length>REPORT_DAILY_ROW_LIMIT ? 'Daily excerpt (last 12 days). Full interval follows.' : 'Recent Daily Telemetry Breakdown' }));
+    lines.push(drawTextLine({ font: 'F2', size: 12, x: 48, y: 492, text: archivedRows && archivedRows.length>REPORT_DAILY_ROW_LIMIT ? (sections?.some(s=>s.name===SECTION_DAILY) && report.calculationVersion ? 'Daily excerpt (last 12 days). Full interval follows.' : 'Daily excerpt (last 12 days)') : 'Recent Daily Telemetry Breakdown' }));
     lines.push('0.898 0.875 0.839 RG 0.8 w');
     lines.push('48 484 m 564 484 l S');
 

@@ -1,3 +1,4 @@
+import { fieldMeasured } from '../metricCoverage.js';
 import type { AdCampaign, AdCampaignDailyPoint, BeeloftDatabase, Brand } from '../../types.js';
 import { randomToken } from '../../security/crypto.js';
 import { shiftIsoDate } from '../reportingDay.js';
@@ -193,6 +194,7 @@ export function publishCampaigns(
   const key = String(brand.blogId);
   const current = currentAccountKey(workspace, brand.blogId, platform);
   const series = (workspace.metricsSeries[key] ??= {});
+  const previousReach = new Map((series[platform] ?? []).filter(p => (p.accountId ?? current) === current && fieldMeasured(p, 'reach')).map(p => [p.date,p.reach]));
   series[platform] = (series[platform] ?? []).filter(
     (pt) => pt.date < since || pt.date > until || (pt.accountId ?? current) !== current
   );
@@ -200,7 +202,7 @@ export function publishCampaigns(
     upsertDailyPoint(workspace, brand.blogId, platform, day.date, {
       impressions: day.impressions,
       clicks: day.clicks,
-      reach: day.reach,
+      reach: day.reach ?? (platform === 'tiktokAds' ? previousReach.get(day.date) : undefined),
       interactions: day.interactions ?? day.clicks
     });
   }

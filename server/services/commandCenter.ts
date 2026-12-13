@@ -392,7 +392,7 @@ export async function buildBrandCommandCenter(params: {
         kind: 'planner',
         label: 'Remix in Planner',
         network: composerNet,
-        suggestedLocalTime: nextBestSlot?.localDateTime ?? undefined,
+        suggestedLocalTime: nextBestSlot?.network === composerNet ? nextBestSlot.localDateTime ?? undefined : undefined,
         aiPrompt: `Create a fresh ${formatName} follow-up for ${composerNet} inspired by our top performing post: "${hook}". Keep a strong opening hook and clear call to action.`,
         sourcePostId: bestItem.row.id
       }
@@ -456,7 +456,7 @@ export async function buildBrandCommandCenter(params: {
         kind: 'planner',
         label: 'Create post now',
         network: defaultNet,
-        suggestedLocalTime: nextBestSlot?.localDateTime ?? undefined,
+        suggestedLocalTime: nextBestSlot?.network === defaultNet ? nextBestSlot.localDateTime ?? undefined : undefined,
         aiPrompt: `Create a quick, engaging ${defaultNet} update for ${brand.name} to re-engage followers this week.`
       }
     });

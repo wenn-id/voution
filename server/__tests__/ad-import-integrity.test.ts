@@ -86,6 +86,7 @@ function tiktok() {
         {
           dimensions: { stat_time_day: date },
           metrics: {
+            reach: state.mode === 'reach' ? 75 : state.mode === 'reachZero' ? 0 : undefined,
             spend: 50 * pages,
             clicks: 50 * pages,
             impressions: 5000 * pages
@@ -282,13 +283,28 @@ it('A13 | reject unsupported and partially covered dates, retain verified zero-d
   });
 });
 
+it('preserves omitted TikTok reach and accepts measured zero', async () => {
+  const f = await setup('tiktokAds');
+  const mock = tiktok();
+  for (const [mode, expected] of [
+    ['reach', 75],
+    ['ok', 75],
+    ['reachZero', 0]
+  ] as const) {
+    mock.mode = mode;
+    const { workspace } = await f.refresh();
+    expect(workspace.metricsSeries[String(f.h.blogId)].tiktokAds?.[0].reach).toBe(expected);
+  }
+});
+
 function google() {
   const state = { mode: 'ok', queries: [] as string[] };
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) => {
     const query = JSON.parse(String(init?.body)).query as string;
     state.queries.push(query);
     const stream = (results: unknown[]) => Response.json([{ results }]);
-    const customer = { id: accountId, currencyCode: 'USD' };
+    if (state.mode === 'malformedEmpty') return Response.json({ requestId: null, fieldMask: null });
+    const customer = { id: accountId, currencyCode: 'USD', timeZone: 'America/New_York' };
     const campaign = { id: '251', status: 'ENABLED' };
     const metrics = {
       costMicros: '50000000',
@@ -298,6 +314,15 @@ function google() {
       conversionsValue: 300
     };
     const action = (id: string) => 'customers/' + accountId + '/conversionActions/' + id;
+    const zero = {
+      segments: { date: '2026-12-08' },
+      metrics: { ...metrics, conversions: 0, conversionsValue: 0 }
+    };
+    if (state.mode === 'zeroDay' && query.includes('FROM customer WHERE'))
+      return stream([
+        { customer, segments: { date }, metrics },
+        { customer, ...zero }
+      ]);
     if (query.includes('FROM customer WHERE'))
       return stream([
         {
@@ -311,6 +336,7 @@ function google() {
         }
       ]);
     if (query.includes('campaign_budget.amount_micros')) {
+      if (state.mode === 'zeroDay') return stream([{ campaign, customer }]);
       const catalog = Array.from({ length: 251 }, (_, i) => ({
         campaign: { id: String(i + 1), status: 'ENABLED' },
         customer
@@ -344,6 +370,7 @@ function google() {
         }))
       );
     const row = { campaign, segments: { date }, metrics };
+    if (state.mode === 'zeroDay') return stream([row, { campaign, ...zero }]);
     if (state.mode === 'fail') return new Response(null, { status: 503 });
     if (state.mode === 'partial')
       return Response.json([{ results: [row] }, { error: { message: 'failed' } }]);
@@ -391,6 +418,7 @@ it('Google Ads | incomplete queries and excluded account spend cannot overwrite 
     'partial',
     'invalid',
     'empty',
+    'malformedEmpty',
     'missingMeta',
     'excluded',
     'conversionMismatch',
@@ -450,4 +478,34 @@ it('A13 | preserve covered history but reject a range spanning an import gap', a
     spend: null
   });
   expect((await f.report('2026-12-09', '2027-01-20')).status).toBe('unavailable');
+});
+
+it('reconciles fresh Google purchase windows and includes verified zero days in ROAS', async () => {
+  const f = await setup('googleAds');
+  google().mode = 'zeroDay';
+  await f.refresh();
+  expect((await f.read('days=7')).campaigns[0]).toMatchObject({ spend: 100, revenue: 200, roas: 2 });
+  const res = await f.h.post('/api/v2/evolution/review', {
+    blogId: f.h.blogId,
+    action: 'reconcile',
+    network: 'googleAds',
+    dateFrom: date,
+    dateTo: date,
+    rows: [
+      {
+        accountId,
+        date,
+        unit: 'revenue',
+        currency: 'USD',
+        timezone: 'America/New_York',
+        attributionWindow: 'click 30d, view 1d',
+        value: 200
+      }
+    ]
+  });
+  expect(res.json().data.differences[0]).toMatchObject({ local: 200, delta: 0 });
+  await f.h.mutate((_, b) => {
+    b.connections.googleAds.accountId = 'another';
+  });
+  expect((await f.read()).campaigns[0].metricsStatus).toBe('stale');
 });

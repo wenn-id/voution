@@ -183,7 +183,7 @@ function shortCaption(title: string | undefined): string {
 
 function logAlert(brand:Brand,key:string,state:'triggered'|'suppressed',reason:string,at:string) {
   const history=brand.alertHistory ??= [];
-  if(history.some(item=>item.key===key && item.state===state && item.reason===reason)) return;
+  if(state==='suppressed' && history.some(item=>item.key===key && item.state===state && item.reason===reason)) return;
   history.unshift({id:at+'-'+key+'-'+state,key,state,reason,at});
   brand.alertHistory=history.slice(0,200);
 }
@@ -277,7 +277,6 @@ export function evaluateBrandAlerts(params: {
         continue;
       }
       const dedupeKey = `drop:${net}:${currentAcct}:${lastDay}`;
-      if (ledger[dedupeKey]) { suppress(dedupeKey,'Already sent for this observation'); continue; }
       const recent3 = measuredDays.slice(-3);
       const prior7 = measuredDays.slice(0, 7);
       const recentAvg = recent3.reduce((acc, p) => acc + p.reach, 0) / recent3.length;
@@ -286,6 +285,7 @@ export function evaluateBrandAlerts(params: {
 
       const dropPct = Math.round(((priorAvg - recentAvg) / priorAvg) * 100);
       if (recentAvg <= priorAvg / 2) {
+        if (ledger[dedupeKey]) { suppress(dedupeKey,'Already sent for this observation'); continue; }
         const label = brand.connections[net]?.label ?? net;
         out.push({
           dedupeKey,
@@ -307,9 +307,8 @@ export function evaluateBrandAlerts(params: {
     for (const conn of Object.values(brand.connections)) {
       if (!conn.connected || conn.network === 'web') continue;
       const dedupeKey = `health:${conn.network}:${today}`;
-      if (ledger[dedupeKey]) { suppress(dedupeKey,'Already sent for this observation'); continue; }
-
       if (conn.verified === false) {
+        if (ledger[dedupeKey]) { suppress(dedupeKey,'Already sent for this observation'); continue; }
         out.push({
           dedupeKey,
           category: 'sync_health',
@@ -324,6 +323,7 @@ export function evaluateBrandAlerts(params: {
       if (cred?.expiresAt) {
         const expMs = Date.parse(cred.expiresAt);
         if (Number.isFinite(expMs) && expMs - nowMs <= TOKEN_EXPIRY_WARNING_MS) {
+        if (ledger[dedupeKey]) { suppress(dedupeKey,'Already sent for this observation'); continue; }
           const expired = expMs <= nowMs;
           const hoursLeft = Math.max(1, Math.round((expMs - nowMs) / 3600000));
           out.push({

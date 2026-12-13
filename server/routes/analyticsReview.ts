@@ -16,6 +16,7 @@ import {
 import { backtestDrops, cohorts } from '../services/analyticsEvidence.js';
 import { journeys, importOrders, validExport, reconcile } from '../services/analyticsImports.js';
 import {
+  countPublicationsInRange,
   describePostInventoryCoverage,
   POST_INVENTORY_NETWORKS,
   postInventoryNotice,
@@ -46,7 +47,7 @@ export function registerAnalyticsReview(app: RouteRegistry, repo: PlatformReposi
     };
     const network = q.network || 'brandSummary';
     if (network !== 'brandSummary' && !isNetworkKey(network)) return bad('Unsupported network.');
-    const accountId = q.accountId || undefined;
+    const accountId = q.accountId?.trim() || undefined;
     if (accountId && (network === 'brandSummary' || network === 'web'))
       return bad('Choose a provider before selecting an account.');
     const timeZone = brand.timezone;
@@ -115,15 +116,19 @@ export function registerAnalyticsReview(app: RouteRegistry, repo: PlatformReposi
       accountId
     );
     const notice = postInventoryNotice(brand, coverage);
+    const count = net
+      ? rows.length
+      : countPublicationsInRange(workspace, brand.blogId, dateFrom, dateTo, brand.timezone, inventory)
+          .publications;
     if (network !== 'web')
       facts.push({
         ...facts[0],
         field: 'contentCount',
         formula: 'Distinct posts published in this window',
         unit: 'posts',
-        value: rows.length,
+        value: count,
         measured: notice ? 0 : range.days,
-        status: notice ? 'partial' : rows.length ? 'measured' : 'measured zero',
+        status: notice ? 'partial' : count ? 'measured' : 'measured zero',
         last:
           rows
             .map((p) => p.publishedAt)
@@ -143,6 +148,16 @@ export function registerAnalyticsReview(app: RouteRegistry, repo: PlatformReposi
         previousFrom: previous.dateFrom,
         previousTo: previous.dateTo,
         accounts: [...new Set(ids.filter(Boolean))],
+        engagementField:
+          current.engagement.organicSocial &&
+          (!current.engagement.web ||
+            current.engagement.organicSocial.denominator !== null ||
+            current.engagement.organicSocial.numerator > 0 ||
+            current.engagement.organicSocial.uncoveredInteractions > 0)
+            ? 'engagement.organicSocial'
+            : current.engagement.web
+              ? 'engagement.web'
+              : 'engagement.paid',
         facts,
         health,
         backtests,
@@ -177,8 +192,8 @@ export function registerAnalyticsReview(app: RouteRegistry, repo: PlatformReposi
       return { error: 'Invalid attribution interval.' };
     }
     const bounds = resolveLocalDayBounds(range.dateFrom, range.dateTo, brand.timezone);
-    const since = new Date(Date.parse(bounds.sinceIso) - lookback * 86400000).toISOString();
-    const events = await repo.listWebEventsSince(brand.blogId, since, 10001);
+    const since = new Date(Date.parse(bounds.sinceIso) - (lookback + 1) * 86400000).toISOString();
+    const events = await repo.listWebEventsSince(brand.blogId, since, 10001, bounds.untilExclusiveIso);
     if (events.length > 10000) {
       reply.code(422);
       return { error: 'Event coverage exceeds 10,000 rows. Revenue withheld.' };
@@ -237,6 +252,25 @@ export function registerAnalyticsReview(app: RouteRegistry, repo: PlatformReposi
       return { error: access.error };
     }
     const { brand, owner } = access;
+    if (body.action === 'removeComparison') {
+      const result = await runAtomicUserMutation(repo, owner.userId, (fresh) => {
+        const reports = fresh.workspace.reportsHistory;
+        const match = reports.find(
+          (r) => r.blogId === brand.blogId && r.templateId === 'reconciliation' && r.id === body.id
+        );
+        if (!match) return { save: false, value: false };
+        const original = match.originalReportId ?? match.id;
+        fresh.workspace.reportsHistory = reports.filter(
+          (r) =>
+            r.blogId !== brand.blogId ||
+            r.templateId !== 'reconciliation' ||
+            (r.originalReportId ?? r.id) !== original
+        );
+        return { save: true, value: true };
+      });
+      if (!result?.value) reply.code(404);
+      return { data: !!result?.value };
+    }
     if (body.action === 'orders' || body.action === 'dismiss') {
       const result = await runAtomicUserMutation(repo, owner.userId, (fresh) => {
         const target = fresh.workspace.brands.find((b) => b.blogId === brand.blogId && !b.deleted);
@@ -339,12 +373,18 @@ export function registerAnalyticsReview(app: RouteRegistry, repo: PlatformReposi
     const saved = await runAtomicUserMutation(repo, owner.userId, (fresh) => {
       if (!fresh.workspace.brands.some((b) => b.blogId === brand.blogId && !b.deleted))
         return { save: false, value: false };
+      const comparisons = fresh.workspace.reportsHistory.filter((r) => r.templateId === 'reconciliation');
+      if (new TextEncoder().encode(JSON.stringify([...comparisons, ...reports])).length > 600000)
+        return { save: false, value: false };
       fresh.workspace.reportsHistory.unshift(...reports);
       return { save: true, value: true };
     });
     if (!saved?.value) {
       reply.code(409);
-      return { error: 'Could not archive comparison.' };
+      return {
+        error:
+          'Could not archive comparison. Remove old reconciliation pairs in Reports to free archive space.'
+      };
     }
     return { data: { differences, archives: reports.map((r) => ({ id: r.id, title: r.title })) } };
   });

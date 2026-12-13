@@ -129,6 +129,7 @@
                 <td class="tabular-nums">{{ rep.summaryMetrics.reach?.toLocaleString() ?? '—' }}</td>
                 <td><BmBadge tone="success">{{ rep.status }}</BmBadge></td>
                 <td>
+                  <BmButton v-if="rep.originalReportId" variant="secondary" size="sm" @click="removeComparison(rep)">Delete pair</BmButton>
                   <BmButton variant="secondary" size="sm" @click="downloadReport(rep)">
                     Download PDF
                   </BmButton>
@@ -653,6 +654,18 @@ async function toggleArchiveCamp(id: string): Promise<void> {
     await loadReports();
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : 'Unable to update campaign archive state.';
+  }
+}
+
+async function removeComparison(rep: ReportArchiveItem) {
+  if (!window.confirm('Delete both the original and corrected comparison reports?')) return;
+  try {
+    await apiRequest('/api/v2/evolution/review', {method:'POST', body:JSON.stringify({
+      action:'removeComparison', blogId:store.activeBlogId, id:rep.id
+    })});
+    await loadReports();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : 'Unable to delete comparison.';
   }
 }
 

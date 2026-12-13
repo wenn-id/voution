@@ -20,7 +20,9 @@ Under **Reconcile**, upload a JSON array of 1 to 366 unique daily records, norma
 ]
 ```
 
-Use the native delivery unit, reach, clicks or interactions. For ad spend and revenue include `currency`, such as `"USD"`. Revenue also requires a verifiable `attributionWindow` matching the imported value. Unknown dimensions or incomplete coverage withhold corrections. An unexplained numeric difference stays unverified.
+Use the native delivery unit, reach, clicks or interactions. For ad spend and revenue include `currency`, such as `"USD"`. Revenue also requires a verifiable `attributionWindow` matching the imported value. Google Ads imports can verify a single purchase window such as `click 30d, view 1d`. Meta and TikTok imports currently lack verified attribution windows, so their revenue corrections are unavailable. Unknown dimensions or incomplete coverage withhold corrections. An unexplained numeric difference stays unverified.
+
+The workspace reserves a maximum of 600,000 bytes for reconciliation reports. In Reports, use **Delete pair** on a corrected sheet to reclaim space for both versions.
 
 The two versioned PDFs in Reports preserve original values and eligible corrections separately. They do not overwrite provider imports. New brand reports can include channel totals, up to ten posts ranked by measured reach, coverage and a full daily interval after the 12-day preview. CSV exports keep definitions in the first data row. MCP brand summaries include the calculation version and metric evidence.
 
@@ -36,7 +38,7 @@ The two versioned PDFs in Reports preserve original values and eligible correcti
 ]
 ```
 
-Each batch accepts up to 500 orders with a limit of 5,000 per brand. Identical replays are safe. A conflict on the same transaction ID rejects the batch. The brand-wide view groups confirmed orders by post, current pillar, source and currency. The last preceding same-session click within 1, 7 or 30 days wins. Orders without reliable matches remain unknown. Lookups use retained events and posts published since 90 days before the lookback began. Results are withheld if the event query exceeds 10,000 records.
+Each batch accepts up to 500 orders with a limit of 5,000 per brand. Identical replays are safe. A conflict on the same transaction ID rejects the batch. The brand-wide view groups confirmed orders by post, current pillar, source and currency. An untagged click can inherit a same-session tag for up to 24 hours after landing. The last preceding same-session click within 1, 7 or 30 days wins. Orders without reliable matches remain unknown. Lookups use retained events and posts published since 90 days before the lookback began. Results are withheld if the event query exceeds 10,000 records.
 
 ## Rollout
 

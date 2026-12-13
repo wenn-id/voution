@@ -61,7 +61,7 @@ export function journeys(
   const days = lookback * 86400000;
   const touches = new Map<string, WebEventRow[]>();
   const visitors = new Map<string, Set<string>>();
-  const landing = new Map<string, string>();
+  const landing = new Map<string, WebEventRow>();
   let clicks = 0,
     unknownClicks = 0;
   for (const event of [...events].sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
@@ -75,10 +75,15 @@ export function journeys(
     const set = visitors.get(key) ?? new Set<string>();
     set.add(event.visitorId);
     visitors.set(key, set);
-    if (event.utmContent) landing.set(key, event.utmContent);
+    if (event.utmContent) landing.set(key, event);
     else if (event.eventType === 'pageview' && event.utmSource) landing.delete(key);
     if (event.eventType !== 'click' && event.eventType !== 'smartlink_click') continue;
-    const tag = event.utmContent ?? landing.get(key);
+    const entry = landing.get(key);
+    const tag =
+      event.utmContent ??
+      (entry && Date.parse(event.createdAt) - Date.parse(entry.createdAt) <= 86400000
+        ? entry.utmContent
+        : null);
     const post = tag ? byId.get(tag) : undefined;
     const valid = post && post.publishedTime && Date.parse(post.publishedTime) <= Date.parse(event.createdAt);
     if (event.createdAt >= since) {

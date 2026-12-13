@@ -1,3 +1,4 @@
+import { beginMetricAccount } from '../metricAccounts.js';
 import type { BeeloftDatabase, NetworkKey } from '../../types.js';
 import { upsertTopPosts } from '../socialTransport.js';
 
@@ -35,6 +36,18 @@ export function mergeSyncedBrandState(
       if (!attempt || (live && live.at > attempt.at)) {
         touched.delete(net);
         continue;
+      }
+      const src = sourceBrand.connections[net];
+      const dst = targetBrand.connections[net];
+      if (!dst.connected || (src.accountId && dst.accountId && src.accountId !== dst.accountId)) {
+        touched.delete(net);
+        continue;
+      }
+      if (net === 'googleAds' && src.accountId && !dst.accountId) {
+        beginMetricAccount(targetWorkspace, targetBrand, net, src.accountId, src.accountHandle, attempt.at);
+        dst.accountId = src.accountId;
+        dst.accountHandle = src.accountHandle;
+        targetBrand.googleAdsLoginCustomerId = sourceBrand.googleAdsLoginCustomerId;
       }
       const marker = sourceBrand[`${net}Import`];
       if (attempt.status !== 'complete' || !marker || marker.completedAt !== attempt.at) {

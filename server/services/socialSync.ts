@@ -133,7 +133,13 @@ function ensureAccountAudience(
   return snap.audience;
 }
 
-export async function syncSingleChannel(params: {
+// OAuth setup consumes a human-readable detail. Channel refreshes also need the outcome.
+export async function syncSingleChannel(params: Parameters<typeof runChannelImport>[0]): Promise<string | null> {
+  const outcome = await runChannelImport(params);
+  return outcome && typeof outcome === 'object' ? outcome.failed : outcome;
+}
+
+async function runChannelImport(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
   workspace: BeeloftDatabase;
@@ -143,7 +149,7 @@ export async function syncSingleChannel(params: {
   skipHistoricalBackfill?: boolean;
   rebackfill?: boolean;
   retryDates?: string[];
-}): Promise<string | null> {
+}): Promise<string | {failed:string} | null> {
   const { workspace, brand, network } = params;
   const currentAccountId = connectedAccountKey(brand, network);
   const cred = await ensureFreshOAuthCredential({
@@ -187,7 +193,7 @@ export async function syncSingleChannel(params: {
         const dj = (await res.json().catch(() => ({}))) as {
           data?: Array<{ name: string; total_value?: { value?: number } }>;
         };
-        if('error' in dj || !Array.isArray(dj.data)) return null;
+        if(!dj || typeof dj !== 'object' || 'error' in dj || !Array.isArray(dj.data) || dj.data.some(m=>!m || typeof m.name !== 'string')) return null;
         const pick = (name: string) => {
           const value = (dj.data ?? []).find((m) => m.name === name)?.total_value?.value;
           return returnedNumber(value) ?? null;
@@ -197,7 +203,7 @@ export async function syncSingleChannel(params: {
       if (params.retryDates) {
         const snap = getNetworkSnapshot(workspace,brand.blogId,network);
         const pending = snap.instagramDaily;
-        if (!pending || currentAccountId !== cred.accountId) return null;
+        if (!pending || currentAccountId !== cred.accountId) return {failed:'Pending account changed. Refresh import health.'};
         const selected = params.retryDates.filter(d=>pending.pendingViews.includes(d)||pending.pendingInteractions.includes(d));
         let recovered = 0;
         for (const d of selected) {
@@ -225,7 +231,12 @@ export async function syncSingleChannel(params: {
         if (pending.pendingViews.length) missing.push('daily views');
         if (pending.pendingInteractions.length) missing.push('daily interactions');
         if (snap.coverage?.objectsObserved != null) snap.coverage.objectsCovered = Math.max(0,snap.coverage.objectsObserved-pending.pendingDays);
+        const previousFailure = snap.failureReason;
         recordSyncStatus(snap,nowIso,missing);
+        if (!recovered) {
+          snap.failureReason = previousFailure || 'No pending fields restored';
+          return {failed: snap.failureReason};
+        }
         return recovered+' fields restored, '+pending.pendingDays+' pending';
       }
 
@@ -443,6 +454,8 @@ export async function syncSingleChannel(params: {
       const daysPending = candidates.filter(missing).length;
       const attempts = Object.fromEntries(candidates.filter(missing).map(d =>
         [d, pendingDays.includes(d) ? nowIso : igSnap.instagramDaily?.attempts?.[d] ?? '']));
+      if (!igSnap.lastCompleteAt && igSnap.lastSync?.status === 'complete' && !igSnap.instagramDaily?.pendingDays)
+        igSnap.lastCompleteAt = igSnap.lastSync.at;
       igSnap.instagramDaily = { pendingViews: candidates.filter(d => !views(d)),
         pendingInteractions: candidates.filter(d => !interactions(d)), pendingDays: daysPending, attempts };
       recordCoverage(
@@ -520,7 +533,7 @@ export async function syncSingleChannel(params: {
           'instagram',
           new Set(mediaItems.map((m) => m.id)),
           IG_MEDIA_INSIGHT_SOURCE,
-          nowIso,
+          new Date().toISOString(),
           'ext-ig-',
           igTablePosts
         );
@@ -531,6 +544,7 @@ export async function syncSingleChannel(params: {
           IG_MEDIA_INSIGHT_BUDGET
         );
         type IgMediaInsightValues = {
+          observedAt: string;
           reach: number | null;
           views: number | null;
           saved: number | null;
@@ -569,6 +583,7 @@ export async function syncSingleChannel(params: {
               const avgMs = pick('ig_reels_avg_watch_time');
               const totalMs = pick('ig_reels_video_view_total_time');
               mediaInsights.set(m.rowId, {
+                observedAt: new Date().toISOString(),
                 reach: pick('reach'),
                 views: pick('views'),
                 saved: pick('saved'),
@@ -637,7 +652,7 @@ export async function syncSingleChannel(params: {
               interactionKinds,
               followersAtSync: followers ?? null,
               source: fresh || carried ? IG_MEDIA_INSIGHT_SOURCE : 'instagram:/media (public counts only)',
-              observedAt: fresh ? nowIso : (carried?.observedAt ?? nowIso)
+              observedAt: fresh ? fresh.observedAt : (carried?.observedAt ?? nowIso)
             }
           );
         });
@@ -662,7 +677,7 @@ export async function syncSingleChannel(params: {
               ...(fresh.totalWatchTimeSec !== null ? { totalWatchTimeSec: fresh.totalWatchTimeSec } : {})
             },
             IG_MEDIA_INSIGHT_SOURCE,
-            nowIso,
+            fresh.observedAt,
             igTablePosts
           );
           if (updated) igInsightUpdates.push(updated);
@@ -769,7 +784,7 @@ export async function syncSingleChannel(params: {
                   interactionKinds: repliesVal !== null && repliesVal !== undefined ? ['replies'] : [],
                   followersAtSync: followers ?? null,
                   source: si || carriedSt ? IG_STORY_INSIGHT_SOURCE : 'instagram:/stories',
-                  observedAt: si ? nowIso : (carriedSt?.observedAt ?? nowIso)
+                  observedAt: si ? new Date().toISOString() : (carriedSt?.observedAt ?? nowIso)
                 }
               );
             });
@@ -1226,7 +1241,7 @@ export async function syncSingleChannel(params: {
                 : [],
               followersAtSync: followers ?? null,
               source: hasReactionsOrComments ? 'facebook:/{page-id}/posts' : 'facebook:/{page-id}/posts (no post insights)',
-              observedAt: nowIso
+              observedAt: new Date().toISOString()
             }
           );
         });
@@ -1323,7 +1338,7 @@ export async function syncSingleChannel(params: {
                 durationSec: typeof r.length === 'number' && Number.isFinite(r.length) ? r.length : null,
                 followersAtSync: followers ?? null,
                 source: 'facebook:/{page-id}/video_reels',
-                observedAt: nowIso
+                observedAt: new Date().toISOString()
               }
             )
           );
@@ -1583,7 +1598,7 @@ export async function syncSingleChannel(params: {
       const previousCampaigns=workspace.adCampaigns.slice();
       const storedCursor = brand.metaAdsSyncCursor ?? null;
       const cursorIsResumable = Boolean(
-        (storedCursor?.nextUrl || storedCursor?.after) &&
+        (storedCursor?.dailyUrl || storedCursor?.nextUrl || storedCursor?.after) &&
           storedCursor?.generationId &&
           storedCursor.startedAt?.slice(0, 10) === nowIso.slice(0, 10)
       );
@@ -1592,7 +1607,7 @@ export async function syncSingleChannel(params: {
       const generationStartedAt = savedCursor?.startedAt ?? nowIso;
       if (!cursorIsResumable) brand.metaAdsStaging = [];
       const staging = (brand.metaAdsStaging ??= []);
-      const resumedFromCursor = Boolean(savedCursor?.nextUrl || savedCursor?.after);
+      const resumedFromCursor = Boolean(savedCursor);
       const campaignsSyncedPrior = resumedFromCursor ? Number(savedCursor?.syncedSoFar || 0) : 0;
       const baseCampaignsPath = `${encodeURIComponent(cred.accountId)}/campaigns?fields=id,name,status,objective,daily_budget,insights.date_preset(last_30d){impressions,clicks,spend,account_currency,actions,action_values}&limit=50&access_token=${encodeURIComponent(cred.accessToken)}`;
       // Graph paging links can include the bearer token. Keep only public query parameters
@@ -1607,7 +1622,7 @@ export async function syncSingleChannel(params: {
         if (resume) url.searchParams.set('access_token', cred.accessToken);
         return url.href;
       };
-      let nextCampUrl: string | null = savedCursor?.nextUrl
+      let nextCampUrl: string | null = savedCursor?.dailyUrl ? null : savedCursor?.nextUrl
         ? campaignPageUrl(savedCursor.nextUrl, true)
         : savedCursor?.after
           ? metaGraphUrl(`${baseCampaignsPath}&after=${encodeURIComponent(savedCursor.after)}`, params.env)
@@ -1742,7 +1757,8 @@ export async function syncSingleChannel(params: {
             clicks,
             conversions,
             revenue,
-            ...(conversionDefinition ? { conversionDefinition } : {}),
+            conversionDefinition: conversionDefinition || undefined,
+            dailyCoverage: undefined,
             // The interval these figures cover, as returned by the provider with the insights row.
             metricsWindow: {
               since: stats?.date_start ?? null,
@@ -1771,7 +1787,7 @@ export async function syncSingleChannel(params: {
         const nextUrlCandidate = cj.paging?.next?.trim() || null;
         const nextAfterCursor = cj.paging?.cursors?.after?.trim() || null;
         if (nextUrlCandidate) {
-          nextCampUrl = nextUrlCandidate;
+          nextCampUrl = campaignPageUrl(nextUrlCandidate, true);
           nextAfterToken = nextAfterCursor;
         } else if (nextAfterCursor && (cj.data?.length ?? 0) > 0) {
           nextCampUrl = metaGraphUrl(
@@ -1810,7 +1826,7 @@ export async function syncSingleChannel(params: {
               startedAt: generationStartedAt
             }
           : null;
-        return `${totalImpr.toLocaleString()} ad impressions (30d: ${insightNote}), ${campaignsSynced} campaigns synced (partial: campaign sync failed with ${campaignsError}${currencyNote})`;
+        return {failed: `${insightNote}, partial: campaign sync failed with ${campaignsError}${currencyNote}`};
       }
       if (hasMoreCampaigns && nextCampUrl) {
         brand.metaAdsSyncCursor = {
@@ -1861,6 +1877,13 @@ export async function syncSingleChannel(params: {
         `${encodeURIComponent(cred.accountId)}/insights?level=campaign&fields=campaign_id,date_start,impressions,clicks,spend,actions,action_values,account_currency&time_increment=1&date_preset=last_30d&limit=500&access_token=${encodeURIComponent(cred.accessToken)}`,
         params.env
       );
+      if (savedCursor?.dailyUrl) {
+        campDailyUrl = campaignPageUrl(savedCursor.dailyUrl, true);
+        for (const r of generationRows) {
+          if (r.externalId && r.dailyMetrics?.length)
+            dailyByCampaign.set(r.externalId, new Map(r.dailyMetrics.map(p=>[p.date,p])));
+        }
+      }
       let campDailyPages = 0;
       let campDailySucceeded = false;
       while (campDailyUrl && campDailyPages < 4) {
@@ -1900,7 +1923,24 @@ export async function syncSingleChannel(params: {
           });
         }
         campDailyPages += 1;
-        campDailyUrl = cdJson.paging?.next?.trim() || null;
+        const nextDaily = cdJson.paging?.next?.trim();
+        try {
+          campDailyUrl = nextDaily ? campaignPageUrl(nextDaily, true) : null;
+        } catch {
+          campDailySucceeded = false;
+          break;
+        }
+      }
+      if (campDailySucceeded && campDailyUrl && campDailyPages === 4 && insightsComplete) {
+        const dailyUrl = campaignPageUrl(campDailyUrl);
+        brand.metaAdsStaging = generationRows.map(r => ({
+          ...r, dailyMetrics: [...(dailyByCampaign.get(r.externalId ?? '')?.values() ?? [])]
+        }));
+        brand.metaAdsSyncCursor = { dailyUrl, generationId, startedAt:generationStartedAt,
+          updatedAt:nowIso, syncedSoFar:totalSyncedAcrossBatches };
+        workspace.adCampaigns = previousCampaigns;
+        recordSyncStatus(metaSnap, nowIso, [...unavailable, 'campaign daily pages remaining']);
+        return insightNote + ' - campaign daily continuation pending';
       }
       if (!campDailySucceeded || campDailyUrl || !insightsComplete) {
         workspace.adCampaigns=previousCampaigns;
@@ -1908,7 +1948,7 @@ export async function syncSingleChannel(params: {
         brand.metaAdsStaging=[];
         recordSyncStatus(metaSnap,nowIso,[...unavailable,'campaigns']);
         metaSnap.failureReason=!insightsComplete?'Account insights incomplete':'Campaign daily page '+(campDailyPages+1)+' incomplete';
-        return insightNote+' - '+metaSnap.failureReason;
+        return {failed: insightNote+' - '+metaSnap.failureReason};
       }
       recordSyncStatus(metaSnap,nowIso,unavailable);
       if (dailyByCampaign.size > 0) {
@@ -1937,6 +1977,10 @@ export async function syncSingleChannel(params: {
         for (const r of generationRows) {
           if (!r.metricsWindow?.since || !r.metricsWindow?.until) {
             r.metricsWindow = { since: genSince, until: genUntil, preset: 'last_30d' };
+            if (genSince && genUntil && !r.spend && !r.clicks && !r.impressions && !dailyByCampaign.has(r.externalId ?? '')) {
+              r.dailyCoverage = [{ since:genSince, until:genUntil }];
+              r.dailyMetrics = [];
+            }
           }
         }
       }
@@ -2082,7 +2126,7 @@ export async function syncSingleChannel(params: {
                 }>;
               };
               const posts: EvolutionPostRow[] = (vj.items ?? []).map((v) => {
-                const views = Number(v.statistics?.viewCount || 0);
+                const views = returnedNumber(v.statistics?.viewCount) ?? null;
                 const likes = Number(v.statistics?.likeCount || 0);
                 const comments = Number(v.statistics?.commentCount || 0);
                 const inter = likes + comments;
@@ -2106,7 +2150,7 @@ export async function syncSingleChannel(params: {
                   interactionKinds: ['likes', 'comments'],
                   followersAtSync: subscribers ?? null,
                   source: 'youtube:videos.statistics',
-                  observedAt: nowIso
+                  observedAt: new Date().toISOString()
                 });
               });
               syncedVideos = posts.length;
@@ -2300,7 +2344,7 @@ export async function syncSingleChannel(params: {
             interactionKinds: ['likes', 'reposts', 'replies'],
             followersAtSync: followers ?? null,
             source: 'bluesky:app.bsky.feed.getAuthorFeed',
-            observedAt: nowIso
+            observedAt: new Date().toISOString()
           });
         });
         postCount = posts.length;
@@ -2411,7 +2455,7 @@ export async function syncSingleChannel(params: {
               interactionKinds: ['likes', 'retweets', 'replies'],
               followersAtSync: followers ?? null,
               source: 'x:tweets.public_metrics',
-              observedAt: nowIso
+              observedAt: new Date().toISOString()
             });
           });
           postCount = xFirstPage.length;
@@ -2545,7 +2589,7 @@ export async function syncSingleChannel(params: {
             interactionKinds: ['likes', 'comments', 'shares'],
             followersAtSync: followers ?? null,
             source: 'tiktok:video.list',
-            observedAt: nowIso
+            observedAt: new Date().toISOString()
           });
         });
         postCount = ttFirstPage.length;
@@ -2601,17 +2645,17 @@ export async function syncSingleChannel(params: {
         'threads',
         new Set(thItems.map((p) => p.id)),
         TH_INSIGHT_SOURCE,
-        nowIso,
+        new Date().toISOString(),
         'ext-th-',
         thTablePosts
       );
       const thTargets = pickInsightTargets(
         [...thItems, ...thStoredOnly],
-        (rowId) => findStoredPost(workspace, brand.blogId, 'threads', rowId),
+        (rowId) => findStoredPost(workspace, brand.blogId, 'threads', rowId) ?? thTablePosts.find(p=>p.id===rowId),
         TH_INSIGHT_SOURCE,
         TH_INSIGHT_BUDGET
       );
-      const thInsights = new Map<string, { views: number | null; interactions: number | null }>();
+      const thInsights = new Map<string, { observedAt:string; views: number | null; interactions: number | null }>();
       await Promise.all(
         [...thItems, ...thStoredOnly]
           .filter((p) => thTargets.has(p.rowId))
@@ -2630,6 +2674,7 @@ export async function syncSingleChannel(params: {
             };
             const parts = ['likes', 'replies', 'reposts', 'quotes'].map(pick);
             thInsights.set(p.rowId, {
+              observedAt: new Date().toISOString(),
               views: pick('views'),
               interactions: parts.every((v) => v !== null) ? parts.reduce<number>((sum, v) => sum + (v ?? 0), 0) : null
             });
@@ -2657,7 +2702,7 @@ export async function syncSingleChannel(params: {
             interactions: fresh ? fresh.interactions : (carried?.interactions ?? null),
             interactionKinds: ['likes', 'replies', 'reposts', 'quotes'],
             source: fresh || carried ? TH_INSIGHT_SOURCE : 'threads:/me/threads (no insights yet)',
-            observedAt: fresh ? nowIso : (carried?.observedAt ?? nowIso)
+            observedAt: fresh ? fresh.observedAt : (carried?.observedAt ?? nowIso)
           }
         );
       });
@@ -2673,7 +2718,7 @@ export async function syncSingleChannel(params: {
           stored.id,
           { impressions: fresh.views, impressionsUnit: fresh.views === null ? null : 'views', interactions: fresh.interactions },
           TH_INSIGHT_SOURCE,
-          nowIso,
+          fresh.observedAt,
           thTablePosts
         );
         if (updated) thInsightUpdates.push(updated);
@@ -2872,7 +2917,7 @@ export async function syncSingleChannel(params: {
               impressionsUnit: 'views',
               followersAtSync: followers ?? null,
               source: 'twitch:helix/videos',
-              observedAt: nowIso
+              observedAt: new Date().toISOString()
             }
           );
         });
@@ -3176,7 +3221,7 @@ export async function syncSingleChannel(params: {
       recordSyncStatus(getNetworkSnapshot(workspace, brand.blogId, network), nowIso, missing);
       const reason = err instanceof IncompleteImport ? err.message : 'Invalid response or network failure';
       getNetworkSnapshot(workspace, brand.blogId, network).failureReason = reason;
-      return reason + partialNote(missing);
+      return { failed: reason + partialNote(missing) };
     }
     return null;
   }
@@ -3250,7 +3295,7 @@ export async function syncBrandChannelMetrics(params: {
       continue;
     }
 
-    const resultDetail = await syncSingleChannel({
+    const resultDetail = await runChannelImport({
       repo: params.repo,
       env: params.env,
       workspace: params.workspace,
@@ -3262,7 +3307,17 @@ export async function syncBrandChannelMetrics(params: {
       rebackfill: params.rebackfill
     });
 
-    if (resultDetail) {
+    if (resultDetail && typeof resultDetail === 'object') {
+      skippedNetworks.push(conn.network);
+      details[conn.network] = resultDetail.failed;
+    } else if (resultDetail) {
+      const snapshot = params.workspace.metricSnapshots?.[String(params.brand.blogId)]?.[conn.network];
+      if ((conn.network === 'googleAds' || conn.network === 'tiktokAds') && snapshot?.lastSync?.status === 'partial') {
+        skippedNetworks.push(conn.network);
+        partialNetworks.push(conn.network);
+        details[conn.network] = resultDetail;
+        continue;
+      }
       conn.verified = true;
       conn.lastSync = nowIso;
       syncedNetworks.push(conn.network);

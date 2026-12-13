@@ -868,10 +868,10 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return this.data.webEvents.some((e) => e.blogId === blogId && this.isExternalBrandWebEvent(e));
   }
 
-  async listWebEventsSince(blogId: number, sinceIso: string, limit = 500): Promise<WebEventRow[]> {
+  async listWebEventsSince(blogId: number, sinceIso: string, limit = 500, untilExclusive = "9999-12-31T23:59:59.999Z"): Promise<WebEventRow[]> {
     await this.ensureReady();
     return this.data.webEvents
-      .filter((e) => e.blogId === blogId && e.createdAt >= sinceIso)
+      .filter((e) => e.blogId === blogId && e.createdAt >= sinceIso && e.createdAt < untilExclusive)
       .slice(0, limit);
   }
 

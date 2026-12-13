@@ -1,6 +1,7 @@
 import type { DailyMetricPoint, EvolutionPostRow, PostCheckpoint } from '../types.js';
 import { fieldMeasured } from './metricCoverage.js';
 import { localDateOf, shiftIsoDate } from './reportingDay.js';
+import { resolveSafeTimeZone } from './timezone.js';
 import { score, type ScoreUnit } from './postEvidence.js';
 
 const marks = ['24h', '7d'] as const;
@@ -103,6 +104,7 @@ export function validateSlot(
 ) {
   const missing = { supported: false, sample: 0, baseline: null, lift: null, spread: null };
   if (unit === 'interactions') return missing;
+  zone = resolveSafeTimeZone(zone);
   const formatter = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', timeZone: zone, hourCycle: 'h23' });
   const samples = rows.flatMap((row) => {
     const snap = row.checkpoints?.['24h'];
@@ -145,7 +147,11 @@ export function validateSlot(
       group.push(item.value);
       cells.set(item.cell, group);
     }
-    if ([...cells.values()].some((v) => v.length >= 3 && median(v) > median(a))) continue;
+    // Select using training weeks only. Break ties by weekday and time.
+    const winner = [...cells]
+      .filter(([, v]) => v.length >= 3)
+      .sort(([i, x], [j, y]) => median(y) - median(x) || i - j)[0];
+    if (!winner || winner[0] !== day * 6 + block) continue;
     const base = median(d);
     baselines.push(base);
     lifts.push(...c.map((v) => (v / base - 1) * 100));

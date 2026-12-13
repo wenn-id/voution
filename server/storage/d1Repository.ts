@@ -3719,13 +3719,13 @@ export class D1PlatformRepository implements PlatformRepository {
     return Boolean(row?.hit);
   }
 
-  async listWebEventsSince(blogId: number, sinceIso: string, limit = 500): Promise<WebEventRow[]> {
+  async listWebEventsSince(blogId: number, sinceIso: string, limit = 500, untilExclusive = "9999-12-31T23:59:59.999Z"): Promise<WebEventRow[]> {
     await this.ensureReady();
     const res = await this.db
       .prepare(
-        `SELECT * FROM web_events WHERE blog_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT ?`
+        `SELECT * FROM web_events WHERE blog_id = ? AND created_at >= ? AND created_at < ? ORDER BY created_at DESC LIMIT ?`
       )
-      .bind(blogId, sinceIso, limit)
+      .bind(blogId, sinceIso, untilExclusive, limit)
       .all<Record<string, unknown>>();
     return res.results.map(mapWebEventRow);
   }

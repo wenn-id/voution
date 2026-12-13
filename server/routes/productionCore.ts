@@ -2541,6 +2541,10 @@ export function registerProductionCoreRoutes(
 
     // Run all provider HTTP calls against an isolated workspace copy, then commit ONLY synced
     // channel fields atomically so concurrent Planner/Inbox/Settings edits are never overwritten.
+    const originalAccount = access.brand.connections.instagram.accountId;
+    const originalSnapshot = access.owner.workspace.metricSnapshots?.[String(access.brand.blogId)]?.instagram;
+    const originalAttempt = originalSnapshot?.lastSync?.at;
+    const originalPending = JSON.stringify(originalSnapshot?.instagramDaily);
     const scratch = structuredClone(access.owner.workspace);
     const scratchBrand = scratch.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
     if (!scratchBrand) {
@@ -2575,10 +2579,9 @@ export function registerProductionCoreRoutes(
           if(retryDates){
             const key=String(access.brand.blogId);
             const live=fresh.workspace.metricSnapshots?.[key]?.instagram;
-            const initial=access.owner.workspace.metricSnapshots?.[key]?.instagram;
             const current=fresh.workspace.brands.find(b=>b.blogId===access.brand.blogId&&!b.deleted);
-            if(!current?.connections.instagram.connected || current.connections.instagram.accountId!==access.brand.connections.instagram.accountId ||
-              live?.lastSync?.at!==initial?.lastSync?.at || JSON.stringify(live?.instagramDaily)!==JSON.stringify(initial?.instagramDaily)){
+            if(!current?.connections.instagram.connected || current.connections.instagram.accountId!==originalAccount ||
+              live?.lastSync?.at!==originalAttempt || JSON.stringify(live?.instagramDaily)!==originalPending){
               return {save:false,value:null};
             }
           }

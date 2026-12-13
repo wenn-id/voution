@@ -201,7 +201,11 @@ export async function importGoogleCampaigns(ctx: GoogleContext) {
   for (const [id, info] of metadata) {
     const attribution = windows.get(id);
     info.attributionWindow = attribution?.size ? [...attribution].sort().join(' / ') : 'unknown';
-    if (attribution && attribution.size > 1) {
+    if (attribution?.size === 1 && !info.attributionWindow.includes('unknown')) {
+      for (const day of daily.get(id) ?? []) {
+        if (day.conversions === 0 && day.conversionValue === 0 && day.revenue === null) day.revenue = 0;
+      }
+    } else if (attribution && attribution.size > 1) {
       for (const day of daily.get(id) ?? []) day.revenue = null;
     }
   }

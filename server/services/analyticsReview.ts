@@ -79,9 +79,9 @@ export function metricFacts(
   accountId?: string
 ) {
   const brandView = scope === 'brandSummary';
-  const health = importHealth(workspace, brand).find(
-    (h) => h.network === scope && (!accountId || accountId === h.account)
-  );
+  const imports = importHealth(workspace, brand);
+  const ig = imports.find((h) => h.network === 'instagram');
+  const health = imports.find((h) => h.network === scope && (!accountId || accountId === h.account));
   const calendar = brandView
     ? [
         m.dayConvention.timeZone,
@@ -126,10 +126,10 @@ export function metricFacts(
             : 'Sum of measured account-days';
     const unit = field === 'impressions' ? m.deliveryUnit : visitors ? 'visitors' : field;
     const pending =
-      (field === 'impressions'
-        ? health?.pendingViews
+      (field === 'impressions' && (!brandView || unit === 'views')
+        ? (brandView ? ig : health)?.pendingViews
         : field === 'interactions'
-          ? health?.pendingInteractions
+          ? (brandView ? ig : health)?.pendingInteractions
           : []
       )?.filter((d) => d >= m.dateFrom && d <= m.dateTo) ?? [];
     const unsupported =
@@ -177,7 +177,11 @@ export function metricFacts(
   });
   for (const unit of ['impressions', 'views', 'pageviews'] as const) {
     const value = m.deliveryTotals[unit];
-    if (unit === m.deliveryUnit || value === null) continue;
+    const pending =
+      unit === 'views' && brandView
+        ? (ig?.pendingViews.filter((d) => d >= m.dateFrom && d <= m.dateTo) ?? [])
+        : [];
+    if (unit === m.deliveryUnit || (value == null && !pending.length)) continue;
     const dates = m.series.filter((p) => p.deliveries?.[unit] != null);
     facts.push({
       ...facts[0],
@@ -186,15 +190,25 @@ export function metricFacts(
       value,
       last: dates.at(-1)?.date ?? null,
       measured: dates.length,
-      status: value === 0 ? 'measured zero' : 'measured',
-      excluded: days - dates.length + ' days without ' + unit
+      status: value == null ? 'pending' : value === 0 ? 'measured zero' : 'measured',
+      excluded:
+        days -
+        dates.length +
+        ' days without ' +
+        unit +
+        (pending.length ? '. Pending ' + pending.join(', ') : '')
     });
   }
   if (scope !== 'web') {
+    const contributors = m.deltaEvidence ?? [];
+    const dates = [...new Set(contributors.flatMap((a) => a.dates))].sort();
     const value = m.followersDeltaAvailable ? m.followersDelta : null;
     facts.push({
       ...facts[4],
       field: 'followersDelta',
+      accounts: contributors.map((a) => a.account),
+      measured: dates.length,
+      last: dates.at(-1) ?? null,
       value,
       unit: 'followers',
       formula: 'Closing stock minus opening stock for accounts with both observations',
@@ -217,37 +231,27 @@ export function metricFacts(
   }
   for (const [name, set] of Object.entries(m.engagement)) {
     if (!set || typeof set === 'string') continue;
-    const sources =
-      name === 'web'
-        ? (m.webDays ?? [])
-        : m.accounts
-            .filter(
-              (a) =>
-                set.networks.includes(a.network) &&
-                !set.excludedAccounts.some((e) => e.network === a.network && e.accountId === a.accountId)
-            )
-            .flatMap((a) => a.series);
-    const paired = [
-      ...new Set(
-        sources
-          .filter(
-            (p) =>
-              fieldMeasured(p, 'interactions') &&
-              (set.denominatorKind === 'followers' ||
-                (set.denominatorKind === 'daily reach'
-                  ? fieldMeasured(p, 'reach') && p.reach > 0
-                  : fieldMeasured(p, 'impressions')))
-          )
-          .map((p) => p.date)
-      )
-    ].sort();
+    const contributes = (p: CanonicalBrandMetrics['series'][number]) =>
+      fieldMeasured(p, 'interactions') &&
+      (set.denominatorKind === 'followers' ||
+        (set.denominatorKind === 'daily reach'
+          ? fieldMeasured(p, 'reach') && p.reach > 0
+          : fieldMeasured(p, 'impressions')));
+    const included = m.accounts.filter(
+      (a) =>
+        set.networks.includes(a.network) &&
+        !set.excludedAccounts.some((e) => e.network === a.network && e.accountId === a.accountId) &&
+        a.series.some(contributes)
+    );
+    const sources = name === 'web' ? (m.webDays ?? []) : included.flatMap((a) => a.series);
+    const paired = [...new Set(sources.filter(contributes).map((p) => p.date))].sort();
     facts.push({
       field: 'engagement.' + name,
       value: set.rate,
       formula: `${set.numerator} interactions / ${set.denominator ?? 'unknown'} ${set.denominatorKind} x 100`,
       unit: '%',
       source: name,
-      accounts: identity,
+      accounts: name === 'web' ? ['Website'] : included.map((a) => a.network + '/' + a.accountId),
       calendar,
       last: paired.at(-1) ?? null,
       measured: paired.length,

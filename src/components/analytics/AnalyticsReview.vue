@@ -7,6 +7,7 @@ import type { journeys, reconcile } from '../../../server/services/analyticsImpo
 import type { Brand } from '../../../server/types';
 
 type Review = {
+  engagementField?: string;
   accounts: string[];
   version: string;
   dateFrom: string;
@@ -105,7 +106,7 @@ async function load() {
   comparison.value = undefined;
   if (active.value === 'Attribution') await reloadOrders();
   if (field.value === 'engagement')
-    field.value = res.data.facts.find((f) => f.field.startsWith('engagement.'))?.field ?? 'engagement';
+    field.value = res.data.engagementField ?? res.data.facts.find((f) => f.field.startsWith('engagement.'))?.field ?? 'engagement';
 }
 function inspect(id: string) {
   if (!panel.value || busy.value) return;
@@ -369,7 +370,7 @@ function show(tab: string) {
           <p>
             Choose an authorized provider export normalized to a JSON array of daily totals. Each row
             specifies its own account. Uploading archives the original and corrected sheets. Incompatible rows
-            stay uncorrected.
+            stay uncorrected. Revenue requires a verified attribution window. TikTok and Meta imports do not provide one.
           </p>
           <code
             >[{"accountId":"123","date":"2026-12-01","unit":"reach","timezone":"America/Los_Angeles","currency":null,"attributionWindow":null,"value":100}]</code

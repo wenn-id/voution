@@ -259,6 +259,7 @@ export interface Brand {
   alertLedger?: Record<string, string>;
   alertHistory?: Array<{id:string; at:string; state:'triggered'|'dismissed'|'suppressed'; reason:string; key:string}>;
   metaAdsSyncCursor?: {
+    dailyUrl?: string;
     nextUrl?: string;
     after?: string;
     syncedSoFar?: number;
@@ -2216,7 +2217,7 @@ export interface PlatformRepository {
    */
   insertWebEventOnce(ev: WebEventRow): Promise<boolean>;
   hasBrandWebEvents(blogId: number): Promise<boolean>;
-  listWebEventsSince(blogId: number, sinceIso: string, limit?: number): Promise<WebEventRow[]>;
+  listWebEventsSince(blogId: number, sinceIso: string, limit?: number, untilExclusive?: string): Promise<WebEventRow[]>;
   /**
    * Number of production website / SmartLink events of a brand since `sinceIso`: one filtered count
    * with the same producer predicate as every other brand aggregate, never a capped sample.

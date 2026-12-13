@@ -74,6 +74,7 @@ for (const [store, create] of REPOS) {
     expect(res.statusCode).toBe(200);
     const d = res.json().data;
     expect(d.dateTo).toBe('2026-12-09');
+    expect((await h.get(url.replace('=abc', '=%20abc%20'))).json().data.facts).toEqual(d.facts);
     expect(d.comparison[0]).toMatchObject({
       paired: 1,
       expected: 2,
@@ -100,6 +101,25 @@ for (const [store, create] of REPOS) {
       'Sum of measured account-days'
     );
   });
+  it(store + ' tracks only contributing followers and exposes pending brand views', async () => {
+    const h = await setup();
+    await h.mutate((ws, b) => {
+      const snap = getNetworkSnapshot(ws, b.blogId, 'instagram');
+      snap.instagramDaily!.pendingViews = ['2026-12-08'];
+    });
+    const url = api + '?blogId=' + h.blogId + '&dateFrom=2026-12-08&dateTo=2026-12-08';
+    const facts = (await h.get(url)).json().data.facts;
+    expect(facts).toContainEqual(
+      expect.objectContaining({
+        unit: 'views',
+        status: 'pending',
+        excluded: expect.stringContaining('2026-12-08')
+      })
+    );
+    expect(facts).toContainEqual(
+      expect.objectContaining({ field: 'followersDelta', last: null, measured: 0, accounts: [] })
+    );
+  });
   it(store + ' restores only pending fields and cannot duplicate a day on replay', async () => {
     const h = await setup();
     await h.repo.saveOAuthCredential({
@@ -123,6 +143,13 @@ for (const [store, create] of REPOS) {
         ]
       })
     );
+    for (const malformed of [null, { data: [null] }]) {
+      fetch.mockResolvedValueOnce(Response.json(malformed));
+      const failed = (await h.post(url, payload)).json().data;
+      expect(failed.syncedNetworks).toEqual([]);
+      expect(failed.skippedNetworks).toContain('instagram');
+    }
+    fetch.mockClear();
     expect((await h.post(url, payload)).statusCode).toBe(200);
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(String(fetch.mock.calls[0][0])).toContain('total_interactions');
@@ -179,17 +206,25 @@ for (const [store, create] of REPOS) {
       expect(stored[1].originalReportId).toBe(stored[0].id);
       expect(stored[1].calculationVersion).toBeTruthy();
       expect((await h.get('/api/v2/reports/' + stored[1].id + '/download')).body).toContain('Corrected 45');
+      expect(
+        (await h.post(api, { blogId: h.blogId, action: 'removeComparison', id: stored[1].id })).statusCode
+      ).toBe(200);
+      expect((await h.workspace()).reportsHistory.some((r) => r.templateId === 'reconciliation')).toBe(false);
       expect((await h.get('/api/v2/reports/' + report.id + '/download')).body).toEqual(pdf);
     }
   );
   it(store + ' joins a tagged click to a confirmed order and never double-counts a replay', async () => {
     const h = await setup();
+    const postId = 'ext-bsky-at://did:plc:example/app.bsky.feed.post/abc';
+    await h.mutate((ws) => {
+      ws.topPosts.find((p) => p.id === 'post-123')!.id = postId;
+    });
     const common = {
       blogId: h.blogId,
       visitorId: 'v',
       sessionId: 's1',
       path: '/bio/shop',
-      utmContent: 'post-123',
+      utmContent: postId,
       eventName: 'Buy',
       utmSource: 'instagram',
       utmMedium: 'social',
@@ -221,7 +256,7 @@ for (const [store, create] of REPOS) {
       buttonId: 'btn',
       ...tracking,
       utmSource: 'instagram',
-      utmContent: 'post-123'
+      utmContent: postId
     });
     expect(click.statusCode).toBe(200);
     vi.setSystemTime(new Date(now));
@@ -231,6 +266,9 @@ for (const [store, create] of REPOS) {
       eventType: 'machine',
       createdAt: '2026-12-03T10:00:00.000Z'
     });
+    expect(
+      await h.repo.listWebEventsSince(h.blogId, '2026-12-03', 1, '2026-12-03T10:00:00.000Z')
+    ).toHaveLength(0);
     const order = {
       transactionId: 'sale1',
       sessionId: tracking.sessionId,
@@ -249,7 +287,7 @@ for (const [store, create] of REPOS) {
     const d = (await h.get(url)).json().data;
     expect(d.clicks).toBe(1);
     expect(d.groups).toMatchObject([
-      { post: 'post-123', orders: 1, revenue: 49, currency: 'USD' },
+      { post: postId, orders: 1, revenue: 49, currency: 'USD' },
       { post: 'Unknown', currency: 'EUR' }
     ]);
     expect((await h.get(url + '&lookback=1')).json().data.groups[0].post).toBe('Unknown');
@@ -300,6 +338,9 @@ it('requires lift on later weeks, rejects reversals, and backtests drops without
       sample('a' + i, shiftIsoDate('2026-10-05', 7 * i), 25, i < 4 ? 200 : later),
       sample('b' + i, shiftIsoDate('2026-10-06', 7 * i), 25, 100)
     ]).flat();
+  expect(validateSlot(data(150), 'reach', ' UTC ', 1, 3)).toEqual(
+    validateSlot(data(150), 'reach', 'UTC', 1, 3)
+  );
   expect(validateSlot(data(150), 'reach', 'UTC', 1, 3)).toMatchObject({
     supported: true,
     lift: 50,
@@ -341,6 +382,8 @@ it('keeps the published Meta generation across a failed daily page, then recover
     updatedAt: now
   });
   const url = '/api/v2/brands/' + h.blogId + '/sync';
+  const dailyPages: number[] = [];
+  let paginate = false;
   let spend = 35,
     fail = false;
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
@@ -359,6 +402,15 @@ it('keeps the published Meta generation across a failed daily page, then recover
       return Response.json({
         data: [{ id: 'camp', name: 'Store', status: 'ACTIVE', insights: { data: [stats] } }]
       });
+    if (q.get('level') === 'campaign' && paginate) {
+      const page = Number(q.get('page') || 1);
+      dailyPages.push(page);
+      uri.searchParams.set('page', String(page + 1));
+      return Response.json({
+        data: [{ ...stats, campaign_id: 'camp', date_start: '2026-12-0' + page }],
+        paging: page < 5 ? { next: uri.href } : undefined
+      });
+    }
     if (q.get('level') === 'campaign')
       return fail
         ? new Response(null, { status: 503 })
@@ -411,4 +463,12 @@ it('keeps the published Meta generation across a failed daily page, then recover
     { delta: null },
     { delta: null }
   ]);
+  paginate = true;
+  spend = 90;
+  expect((await refresh()).generation).toBe(recovered.generation);
+  expect(dailyPages).toEqual([1, 2, 3, 4]);
+  const completed = await refresh();
+  expect(dailyPages).toEqual([1, 2, 3, 4, 5]);
+  expect(completed.generation).not.toBe(recovered.generation);
+  expect(completed.ads[0].dailyMetrics).toHaveLength(5);
 });

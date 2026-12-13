@@ -207,7 +207,7 @@ export async function runGoogleAdsSearchStream<T>(params: {
     // A failed chunk can follow successful results inside HTTP 200. Discard the entire stream.
     if (!chunk || typeof chunk !== 'object' || chunk.error || 'partialFailureError' in chunk ||
         'partial_failure_error' in chunk || 'nextPageToken' in chunk ||
-        (!Array.isArray(chunk.results) && !(chunk.results === undefined && 'fieldMask' in chunk && 'requestId' in chunk))) {
+        (!Array.isArray(chunk.results) && !(chunk.results === undefined && 'fieldMask' in chunk && 'requestId' in chunk && typeof chunk.fieldMask === 'string' && chunk.fieldMask.trim() && typeof chunk.requestId === 'string' && chunk.requestId.trim()))) {
       return { ok: false, status: 502, message: 'Incomplete Google Ads stream' };
     }
     for (const row of chunk.results ?? []) rows.push(row);
