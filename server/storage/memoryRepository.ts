@@ -1,5 +1,6 @@
 import { referrerHostLabel } from '../services/referrerHost.js';
-import { mergePostRowPair, postInstant, postInventoryKeyOf } from '../services/postInventory.js';
+import { inferContentKind } from '../services/contentInsights.js';
+import { mergePostRowPair, postInstant, postInventoryKeyOf, postLocalDate } from '../services/postInventory.js';
 import {
   WEB_FACT_BUCKET_MS,
   factBucketOf,
@@ -55,6 +56,7 @@ import {
   type PendingFlowDeliveryRow,
   type PlatformGlobalMeta,
   type PlatformRepository,
+  type PostInventoryDepth,
   type PruneSummary,
   type RateLimitResult,
   type RealtimeAggregation,
@@ -826,6 +828,34 @@ export class MemoryPlatformRepository implements PlatformRepository {
       store[key] = prev ? mergePostRowPair(prev, { ...row }) : { ...row };
     }
     await this.flush();
+  }
+
+  async postInventoryDepth(blogId: number, network?: NetworkKey) {
+    await this.ensureReady();
+    const depth = new Map<string, PostInventoryDepth>();
+    for (const row of Object.values(this.data.postInventory ?? {})) {
+      if (row.blogId !== blogId || (network && row.network !== network)) continue;
+      const key = `${row.network}:${row.accountId ?? ''}`;
+      const instant = postInstant(row);
+      const entry = depth.get(key) ?? { network: row.network, accountId: row.accountId ?? null, oldest: instant, count: 0 };
+      entry.count++;
+      if (instant < entry.oldest) entry.oldest = instant;
+      depth.set(key, entry);
+    }
+    return [...depth.values()];
+  }
+
+  async earliestStoryDay(blogId: number, network: NetworkKey, timezone: string, accountId?: string) {
+    await this.ensureReady();
+    let oldest: string | null = null;
+    for (const row of Object.values(this.data.postInventory ?? {})) {
+      if (row.blogId !== blogId || row.network !== network) continue;
+      if (accountId && row.accountId && row.accountId !== accountId) continue;
+      if (inferContentKind(row) !== 'story') continue;
+      const day = postLocalDate(row, timezone);
+      if (day && (!oldest || day < oldest)) oldest = day;
+    }
+    return oldest;
   }
 
   async listPostInventory(

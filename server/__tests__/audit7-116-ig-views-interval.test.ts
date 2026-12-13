@@ -85,6 +85,30 @@ describe('audit #116: Instagram range views are never spread across days by reac
     const h = await createSyncHarness('a116-c@beeloft.id', 'instagram');
     await h.sync(instagram({ reach: {}, rangeTotal: 1000, dayViews: {} }));
     expect(sumField(await h.series(), 'impressions')).toBe(0);
+    const dates = ['2026-12-03', '2026-12-02'];
+    for (const day of dates) {
+      expect(h.seenUrls.some(url => url.includes('metric=views') && url.includes(`until=${dayEnd(day)}`))).toBe(true);
+    }
+    expect((await h.snapshot())?.instagramDaily).toMatchObject({ pendingViews: dates, pendingInteractions: dates });
+    await h.app.close();
+  });
+
+  it('ignores both combined and standalone completions from a disconnected account', async () => {
+    setToday('2026-12-04T10:00:00.000Z');
+    const h = await createSyncHarness('a116-switch@beeloft.id', 'instagram');
+    await h.sync(instagram({ reach: {}, rangeTotal: 100, dayViews: { '2026-12-03': 100 } }));
+    const user = (await h.repo.getUserById(h.userId))!;
+    user.workspace.brands.find(b => b.blogId === h.blogId)!.connections.instagram.accountId = 'new';
+    const ledger = user.workspace.metricSnapshots![String(h.blogId)].instagram!.totals;
+    const old = { ...ledger['day:2026-12-03'], accountId: 'old' };
+    ledger['day:2026-12-03'] = { ...old, metric: 'insights.views,total_interactions (total_value)' };
+    ledger['day:2026-12-02'] = { ...old, accountId: undefined };
+    ledger['interactions:2026-12-02'] = { ...old, metric: 'insights.total_interactions', unit: 'interactions' };
+    await h.repo.saveUser(user);
+    h.cred.accountId = 'new';
+    await h.sync(instagram({ reach: {}, rangeTotal: 0, dayViews: {} }));
+    const dates = ['2026-12-03', '2026-12-02'];
+    expect((await h.snapshot())?.instagramDaily).toMatchObject({ pendingViews: dates, pendingInteractions: dates });
     await h.app.close();
   });
 

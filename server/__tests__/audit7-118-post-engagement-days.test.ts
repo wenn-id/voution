@@ -40,7 +40,7 @@ describe('audit #118: post engagement is not repeated across sync days', () => {
         const q = new URL(url).searchParams;
         const until = Number(q.get('until'));
         if (until - Number(q.get('since')) !== 86400) return { data: [{ name: 'views', total_value: { value: 300 } }] };
-        const inter = until === end('2026-12-01') ? 5 : 9;
+        const inter = until === end('2026-12-01') ? 5 : until === end('2026-12-02') ? 9 : 3;
         return { data: [{ name: 'views', total_value: { value: 100 } }, { name: 'total_interactions', total_value: { value: inter } }] };
       }
       if (url.includes('/media?fields=')) {
@@ -57,7 +57,9 @@ describe('audit #118: post engagement is not repeated across sync days', () => {
     // #129: a period ending Dec 1 08:00Z is the provider (Pacific) day of Nov 30.
     expect(rows.find((r) => r.date === '2026-11-30')?.interactions).toBe(5);
     expect(rows.find((r) => r.date === '2026-12-01')?.interactions).toBe(9);
-    expect(sumField(rows, 'interactions')).toBe(14); // never 74 or 148
+    // The second sync checks Dec 2 independently of the missing reach bucket.
+    expect(rows.find((r) => r.date === '2026-12-02')?.interactions).toBe(3);
+    expect(sumField(rows, 'interactions')).toBe(17); // never 74 or 148
     await h.app.close();
   });
 
