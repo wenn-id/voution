@@ -54,6 +54,12 @@ Multi-tenant social media analytics, **11-platform live publishing**, self-hoste
 - Brand summaries expose separate `deliveryTotals` for impressions, views and website pageviews. The legacy `impressions` KPI ID and chart slot use the headline `deliveryUnit`. Read `series[].deliveries` for the native daily counts. CSV uses the native header and appends other measured units. MCP returns separate named totals.
 - Changes compare the same account on matching day offsets. Deep-dive comparisons show the paired values, coverage and full observed sums separately. A zero baseline or no shared days yields no percentage.
 
+#### Campaign spend and ROAS
+
+TikTok Ads and Google Ads refresh 30 days at a time and retain up to 90 days of confirmed coverage. A refresh replaces the overlapping dates only after all requests succeed and campaign delivery reconciles to the account. A failed refresh keeps the previous campaign rows visible as stale and excludes them from current totals and new reports. Older imports need one successful refresh to establish coverage. Check `totals.available`, `totals.warnings` and each campaign’s `metricsStatus` before displaying results.
+
+Missing payment values leave revenue and ROAS unavailable. Only spend with reported purchase value contributes to ROAS. Google Ads keeps all conversion value in `conversionValue` and counts only purchase actions with variable values and known attribution windows toward revenue. Lead values and fixed estimates are excluded. Totals with incompatible purchase definitions, currencies or windows have no blended ROAS.
+
 ### 5. Universal AI Agent Connector (Remote MCP + OAuth 2.1 PKCE + OpenAPI 3.1)
 - Works with **Antigravity**, **Cursor**, **Claude (1-click OAuth 2.1 Remote Connector & Code/Desktop)**, **ChatGPT (Custom MCP & GPT Actions)**, **n8n**, and any JSON-RPC 2.0 MCP client.
 - **OAuth 2.1 + PKCE (`S256`) + Dynamic Client Registration:** Full RFC 9728 (`/.well-known/oauth-protected-resource`), RFC 8414 (`/.well-known/oauth-authorization-server`), RFC 7591 (`POST /oauth/register`), browser consent UI (`/oauth/consent`) with granular scope + **per-brand** access restriction, rotating 30-day refresh tokens with reuse detection, and RFC 7009 (`POST /oauth/revoke`) alongside static Bearer tokens (`VOUTION_API_TOKEN`).

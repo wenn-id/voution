@@ -1454,6 +1454,10 @@ export interface SmartLink {
 }
 
 export interface AdCampaignDailyPoint {
+  /** Purchase attribution at the time this delivery was measured. */
+  attributionWindow?: string;
+  /** All conversion value, including leads. Never used as purchase revenue. */
+  conversionValue?: number | null;
   date: string;
   spend: number;
   impressions: number;
@@ -1473,7 +1477,13 @@ export interface AdCampaign {
   spend: number;
   impressions: number;
   clicks: number;
-  /** Purchases under `conversionDefinition`; null = the provider did not report conversions. */
+  /** Proven daily intervals, including days with no delivery, scoped to a provider account. */
+  dailyCoverage?: Array<{ since: string; until: string }>;
+  providerAccountId?: string;
+  conversionValue?: number | null;
+  revenueDefinition?: string;
+  attributionWindow?: string;
+  /** Conversions under `conversionDefinition`; null = the provider did not report conversions. */
   conversions: number | null;
   /** Purchase value in the campaign currency's major units; null = not reported. */
   revenue: number | null;
