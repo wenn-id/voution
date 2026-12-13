@@ -2164,6 +2164,7 @@ export type ChunkedCollectionKey =
   | 'plannerPosts'
   | 'deletedPosts'
   | 'inboxThreads'
+  | 'reportsHistory'
   | 'threadMessages';
 
 export interface UserHydrationOptions {

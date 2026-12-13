@@ -893,7 +893,8 @@ export async function resolveAuthContext(
     const chunks: UserHydrationOptions['chunks'] =
       path.startsWith('/mcp') || path.includes('/delete-profile') ? 'all' :
       path.includes('/inbox/threads') ? ['inboxThreads', 'threadMessages'] :
-      /\/(planner|tasks|evolution|reports|hashtags|reporting|autolists|restore-brand)(\/|$)/.test(path)
+      /\/reports(\/|$)/.test(path) ? ['reportsHistory', 'plannerPosts', 'deletedPosts'] :
+      /\/(planner|tasks|evolution|hashtags|reporting|autolists|restore-brand)(\/|$)/.test(path)
         ? ['plannerPosts', 'deletedPosts'] : 'none';
     options = { ...options, chunks };
   }

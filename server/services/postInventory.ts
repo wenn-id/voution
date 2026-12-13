@@ -849,8 +849,7 @@ export function countPublicationsInRange(
         if (r.status !== 'PUBLISHED') continue;
         if (!inRange(brandDayOfTimestamp(r.attemptedAt, timeZone))) continue;
         const candidates = [
-          ...(r.providerPostId ? [`${r.network}|pid:${r.providerPostId}`] : []),
-          `${r.network}|at:${r.attemptedAt}`,
+          r.providerPostId ? `${r.network}|pid:${r.providerPostId}` : `${r.network}|at:${r.attemptedAt}`,
           `${r.network}|planner:${p.id}`
         ];
         if (resolve(candidates).isNew) {

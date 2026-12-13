@@ -19,8 +19,21 @@ export function mergeSyncedBrandState(
 
   const targetBrand = targetWorkspace.brands.find((b) => b.blogId === blogId && !b.deleted);
   const sourceBrand = syncedWorkspace.brands.find((b) => b.blogId === blogId);
-  if (targetBrand && sourceBrand) {
+  if (targetBrand && sourceBrand && !sourceBrand.deleted) {
     for (const net of touched) {
+      const src = sourceBrand.connections[net];
+      const dst = targetBrand.connections[net];
+      // A disconnect clears lastSync, so check connection identity before any writes.
+      const discovering =
+        (net === 'googleAds' && !dst?.accountId) ||
+        (net === 'gmb' && !dst?.accountId?.startsWith('locations/') && src?.accountId?.startsWith('locations/')) ||
+        (net === 'linkedin' && !dst?.accountId?.startsWith('urn:li:organization:') &&
+          src?.accountId?.startsWith('urn:li:organization:'));
+      if (!src?.connected || !dst?.connected || src.connectAttemptId !== dst.connectAttemptId ||
+          (!discovering && src.accountId !== dst.accountId)) {
+        touched.delete(net);
+        continue;
+      }
       const key = String(blogId);
       const live = targetWorkspace.metricSnapshots?.[key]?.[net]?.lastSync;
       const attempt = syncedWorkspace.metricSnapshots?.[key]?.[net]?.lastSync;
@@ -39,10 +52,6 @@ export function mergeSyncedBrandState(
       }
       const src = sourceBrand.connections[net];
       const dst = targetBrand.connections[net];
-      if (!dst.connected || (src.accountId && dst.accountId && src.accountId !== dst.accountId)) {
-        touched.delete(net);
-        continue;
-      }
       if (net === 'googleAds' && src.accountId && !dst.accountId) {
         beginMetricAccount(targetWorkspace, targetBrand, net, src.accountId, src.accountHandle, attempt.at);
         dst.accountId = src.accountId;
@@ -86,6 +95,8 @@ export function mergeSyncedBrandState(
       if (srcConn.accountHandle) dstConn.accountHandle = srcConn.accountHandle;
       if (srcConn.accountId) dstConn.accountId = srcConn.accountId;
     }
+  } else {
+    return;
   }
 
   // Replace metricsSeries rows belonging to (blogId, touchedNetworks) while leaving all other brands/channels untouched.

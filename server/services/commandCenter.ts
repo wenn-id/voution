@@ -1,3 +1,4 @@
+import { resolveSafeTimeZone } from './timezone.js';
 import type {
   ActionBriefItem,
   BeeloftDatabase,
@@ -229,7 +230,7 @@ export async function buildBrandCommandCenter(params: {
 }): Promise<BrandCommandCenter> {
   const { repo, workspace, brand } = params;
   const nowMs = params.nowMs ?? Date.now();
-  const timeZone = brand.timezone || 'UTC';
+  const timeZone = resolveSafeTimeZone(brand.timezone);
   const bounds = computeMonthBounds(timeZone, nowMs);
   const goals = normalizeMonthlyGoals(brand.monthlyGoals);
   const lookbackStart = shiftIsoDate(bounds.today, -29);

@@ -1,3 +1,7 @@
+import { readCampaign } from '../services/adCampaignMetrics.js';
+import { mergeSyncedBrandState } from '../services/sync/brandStateMerge.js';
+import { endMetricAccount } from '../services/metricAccounts.js';
+import { buildBrandCommandCenter } from '../services/commandCenter.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createBrandHarness, REPOS, type BrandHarness } from './audit7Batch7Harness.js';
 import { setToday } from './auditSyncHarness.js';
@@ -67,6 +71,30 @@ for (const [store, create] of REPOS) {
     ]);
     return h;
   };
+  it(store + ' normalizes the timezone for scored posts and rejects superseded refreshes', async () => {
+    const h = await setup();
+    const workspace = await h.workspace();
+    const brand = workspace.brands.find(b => b.blogId === h.blogId)!;
+    brand.timezone = ' UTC ';
+    const center = await buildBrandCommandCenter({ repo: h.repo, workspace, brand });
+    expect(center.nextBestSlot).toBeTruthy();
+
+    const scratch = structuredClone(workspace);
+    const conn = brand.connections.instagram;
+    endMetricAccount(workspace, brand, 'instagram', now);
+    Object.assign(conn, { connected: false, accountId: null, lastSync: null });
+    workspace.metricsSeries[String(h.blogId)].instagram = [];
+    for (const state of [
+      { connected: false, accountId: null },
+      { connected: true, accountId: 'other' },
+      { connected: true, accountId: 'abc', connectAttemptId: 'new' }
+    ]) {
+      Object.assign(conn, state);
+      const before = structuredClone(workspace);
+      mergeSyncedBrandState(workspace, scratch, h.blogId, ['instagram']);
+      expect(workspace).toEqual(before);
+    }
+  });
   it(store + ' compares matching offsets and inspects zero, missing and carried values', async () => {
     const h = await setup();
     const url = api + '?blogId=' + h.blogId + '&network=instagram&accountId=abc&days=2&completed=1';
@@ -202,6 +230,11 @@ for (const [store, create] of REPOS) {
       expect(paired.differences[1].corrected).toBeNull();
       expect(paired.differences[1].reason).toMatch(/timezone.*currency.*attribution/);
       expect((await h.post(api, { ...params, rows: [row, row] })).statusCode).toBe(400);
+      if (store === 'D1') {
+        const partial = (await h.repo.getUserById(h.userId, { chunks: 'none' }))!;
+        expect(partial.workspace.reportsHistory).toEqual([]);
+        await h.repo.saveUser(partial);
+      }
       const stored = (await h.workspace()).reportsHistory;
       expect(stored[1].originalReportId).toBe(stored[0].id);
       expect(stored[1].calculationVersion).toBeTruthy();
@@ -471,4 +504,18 @@ it('keeps the published Meta generation across a failed daily page, then recover
   expect(dailyPages).toEqual([1, 2, 3, 4, 5]);
   expect(completed.generation).not.toBe(recovered.generation);
   expect(completed.ads[0].dailyMetrics).toHaveLength(5);
+
+  const ws = await h.workspace();
+  const brand = ws.brands.find(b => b.blogId === h.blogId)!;
+  const campaign = completed.ads[0];
+  const unverified = {
+    ...campaign,
+    conversionDefinition: undefined,
+    metricsWindow: { since: '2026-12-01', until: '2026-12-05', preset: 'custom' },
+    dailyMetrics: campaign.dailyMetrics!.map(day => ({ ...day, revenue: 42, conversions: 1 }))
+  };
+  const interval = { dateFrom: '2026-12-02', dateTo: '2026-12-02', preset: 'custom' };
+  expect(readCampaign(ws, brand, unverified, interval)).toMatchObject({
+    metricsStatus: 'current', conversions: null, revenue: null
+  });
 });

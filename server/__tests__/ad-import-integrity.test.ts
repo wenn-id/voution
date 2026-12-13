@@ -1,3 +1,4 @@
+import { getNetworkSnapshot, recordSyncStatus } from '../services/metricSnapshots.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createBrandHarness, REPOS } from './audit7Batch7Harness.js';
 import { mergeSyncedBrandState, syncSingleChannel } from '../services/socialSync.js';
@@ -64,6 +65,22 @@ async function setup(network: 'tiktokAds' | 'googleAds', backend = 0, loginAt = 
   };
   return { refresh, read, report, commit, brandOf, h };
 }
+
+it('retains a discovered Google account when its first campaign report fails', async () => {
+  const { h, brandOf, commit } = await setup('googleAds', 1);
+  await h.mutate((_, brand) => { brand.connections.googleAds.accountId = null; });
+  const scratch = await h.workspace();
+  const source = brandOf(scratch);
+  Object.assign(source.connections.googleAds, { accountId, accountHandle: 'Store' });
+  source.googleAdsLoginCustomerId = '9876543210';
+  recordSyncStatus(getNetworkSnapshot(scratch, h.blogId, 'googleAds'), now, ['campaigns']);
+  await commit(scratch);
+  const live = await h.workspace();
+  expect(brandOf(live).connections.googleAds).toMatchObject({ accountId, accountHandle: 'Store' });
+  expect(brandOf(live).googleAdsLoginCustomerId).toBe('9876543210');
+  expect(brandOf(live).googleAdsImport).toBeFalsy();
+  expect(live.metricSnapshots?.[String(h.blogId)]?.googleAds?.lastSync?.status).toBe('partial');
+});
 
 function tiktok() {
   const state = { mode: 'ok', requests: [] as string[] };
