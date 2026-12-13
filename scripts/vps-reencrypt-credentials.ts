@@ -20,6 +20,8 @@ const MAX_REENCRYPT_PASSES = 5;
 
 async function main(): Promise<number> {
   const verifyOnly = process.argv.includes('--verify-only');
+  const verifyReadable = process.argv.includes('--verify-readable');
+  const isReadOnlyMode = verifyOnly || verifyReadable;
   const dbPath = (process.env.SQLITE_DB_PATH || '').trim();
   if (!dbPath) {
     console.error('SQLITE_DB_PATH is not set. Load the service environment first.');
@@ -36,25 +38,41 @@ async function main(): Promise<number> {
     .map((k) => k.trim())
     .filter(Boolean);
 
-  // --verify-only opens the database read-only: SQLite rejects any write, and the adapter skips
-  // directory creation, journal-mode changes and the checkpoint on close.
-  const handle = createFileSqliteD1Adapter(dbPath, { readOnly: verifyOnly });
+  // --verify-only / --verify-readable open the database read-only: SQLite rejects any write, and
+  // the adapter skips directory creation, journal-mode changes and the checkpoint on close.
+  const handle = createFileSqliteD1Adapter(dbPath, { readOnly: isReadOnlyMode });
   try {
     const repo = new D1PlatformRepository(handle.db, {
       encryptionKey: enc.encryptionKey,
       previousEncryptionKeys: previousKeys,
       requireEncryptionKey: true
     });
-    let report = await repo.verifyStoredCredentialEncryption({ readOnly: verifyOnly });
+    let report = await repo.verifyStoredCredentialEncryption({
+      readOnly: isReadOnlyMode,
+      allowPreviousKeys: verifyReadable
+    });
     const remaining = () =>
       report.notOnPrimaryKey.oauthCredentials + report.notOnPrimaryKey.totpSecrets + report.notOnPrimaryKey.oauthApps;
 
-    if (!verifyOnly) {
+    if (!isReadOnlyMode) {
       for (let pass = 1; pass <= MAX_REENCRYPT_PASSES && remaining() > 0; pass += 1) {
         const updated = await repo.reencryptStoredCredentials();
         console.log(`re-encrypt pass ${pass}: updated ${JSON.stringify(updated)}`);
         report = await repo.verifyStoredCredentialEncryption();
       }
+    }
+
+    if (verifyReadable) {
+      console.log(`values checked with configured primary + fallback keys: ${report.checked}`);
+      console.log(`unreadable with configured keys: ${JSON.stringify(report.notOnPrimaryKey)}`);
+      if (remaining() > 0) {
+        console.error(
+          'Some stored credentials could not be decrypted with APP_ENCRYPTION_KEY and APP_ENCRYPTION_KEY_PREVIOUS.'
+        );
+        return 1;
+      }
+      console.log('All stored credentials decrypt cleanly with the configured key set.');
+      return 0;
     }
 
     console.log(`values checked with the primary key only: ${report.checked}`);

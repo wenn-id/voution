@@ -82,7 +82,7 @@ function loadTurnstileApi(): Promise<TurnstileGlobal> {
 
 const props = defineProps<{
   modelValue: string;
-  action: 'signup' | 'login' | 'forgot_password';
+  action: 'signup' | 'login' | 'forgot_password' | 'accept_invite';
 }>();
 
 const emit = defineEmits<{

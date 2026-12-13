@@ -817,6 +817,7 @@ async function draftAiReply(): Promise<void> {
       `/api/v2/inbox/threads/${encodeURIComponent(selectedThread.value.id)}/draft-ai`,
       {
         method: 'POST',
+        timeoutMs: 60_000,
         body: JSON.stringify({
           instruction: aiInstruction.value.trim() || undefined,
           autoFlagHandoff: false

@@ -1,10 +1,16 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setDefaultDnsLookupForTests } from '../security/authGuard.js';
 import { buildPostRow } from '../services/postMetrics.js';
 import { evaluateBrandAlerts, recordAlertsInWorkspace } from '../services/proactiveAlerts.js';
 import { upsertDailyPoint, upsertTopPosts } from '../services/socialTransport.js';
 import { createSyncHarness, setToday } from './auditSyncHarness.js';
 
+beforeEach(() => {
+  setDefaultDnsLookupForTests(async () => [{ address: '93.184.216.34' }]);
+});
+
 afterEach(() => {
+  setDefaultDnsLookupForTests(null);
   vi.restoreAllMocks();
   vi.useRealTimers();
 });

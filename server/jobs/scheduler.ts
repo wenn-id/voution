@@ -32,7 +32,13 @@ import {
 import { zonedLocalToUtcIso } from '../services/timezone.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
-import type { EdgeEnv, MaintenanceStepSummary, PlatformRepository, PruneSummary } from '../types.js';
+import {
+  SavePreconditionError,
+  type EdgeEnv,
+  type MaintenanceStepSummary,
+  type PlatformRepository,
+  type PruneSummary
+} from '../types.js';
 
 export interface SchedulerRunSummary {
   checkedUsers: number;
@@ -92,9 +98,9 @@ export async function runScheduledJobs(
       !Number.isFinite(lastMs) ||
       nowMs - lastMs >= RETENTION_PRUNE_MAX_INTERVAL_MS ||
       pruneState.deferredTicks >= RETENTION_PRUNE_MAX_DEFERRED_TICKS;
-    if (pruneOverdue && estStmts + 11 <= stmtBudget) {
+    if (pruneOverdue && estStmts + 15 <= stmtBudget) {
       prunedRecords = await repo.pruneExpiredRecords(WEB_EVENT_RETENTION_DAYS);
-      estStmts += 11;
+      estStmts += 15;
     }
   }
 
@@ -318,6 +324,168 @@ export async function runScheduledJobs(
       continue;
     }
 
+    // LOW-38: Do not blast severely overdue posts all at once after prolonged downtime unless
+    // the post already has an in-flight provider job/retry receipt.
+    const rawMaxLateHours = env?.MAX_SCHEDULE_LATENESS_HOURS?.trim();
+    let effectiveMaxLateHours = 24;
+    if (rawMaxLateHours !== undefined && rawMaxLateHours !== '') {
+      const parsed = Number(rawMaxLateHours);
+      if (parsed === 0) {
+        effectiveMaxLateHours = 0;
+      } else if (Number.isFinite(parsed) && parsed > 0) {
+        effectiveMaxLateHours = parsed;
+      } else {
+        console.warn(
+          `[scheduler] ignoring invalid MAX_SCHEDULE_LATENESS_HOURS="${rawMaxLateHours}"; keeping default 24h limit.`
+        );
+      }
+    }
+    const maxLatenessMs = effectiveMaxLateHours > 0 ? effectiveMaxLateHours * 3600 * 1000 : 0;
+    const hasActiveDeliveryState = (post.deliveryResults ?? []).some(
+      (d) =>
+        d.status === 'PROCESSING' ||
+        d.status === 'RETRY' ||
+        d.status === 'PUBLISHED' ||
+        d.status === 'UNCONFIRMED'
+    );
+    const hasArchivedConfirmedReceiptForPost = async (
+      workspace: typeof user.workspace,
+      targetBrand: typeof brand,
+      target: typeof post
+    ): Promise<boolean> => {
+      if (!target.networks.length) return false;
+      const targetRev = await computePlannerPostRevision(postToRevisionInput(target));
+      const targetAccounts = resolvePostDestinationAccountIds(targetBrand, target.networks);
+      const revPrefix = `${target.id}-rev-`;
+      const archived = [
+        ...workspace.plannerPosts.filter((p) => p.id.startsWith(revPrefix)),
+        ...workspace.deletedPosts.filter((p) => p.id === target.id || p.id.startsWith(revPrefix))
+      ];
+      const coveredNetworks = new Set<string>();
+      for (const candidate of archived) {
+        const candidateRev = await computePlannerPostRevision(postToRevisionInput(candidate));
+        if (candidateRev !== targetRev) continue;
+        for (const d of candidate.deliveryResults ?? []) {
+          const expectedAcc = targetAccounts?.[d.network];
+          const receiptMatchesAccount = (r: { status: string; accountId?: string }) =>
+            r.status === 'PUBLISHED' &&
+            (expectedAcc
+              ? typeof r.accountId === 'string' && r.accountId === expectedAcc
+              : !r.accountId);
+          if (
+            receiptMatchesAccount(d) ||
+            (d.supersededAccountReceipts ?? []).some((s) => receiptMatchesAccount(s))
+          ) {
+            coveredNetworks.add(d.network);
+          }
+        }
+      }
+      // Exempt from lateness cutoff ONLY if every destination is already confirmed for its current connected account.
+      return target.networks.every((net) => coveredNetworks.has(net));
+    };
+    const hasArchivedConfirmed =
+      maxLatenessMs > 0 && nowMs - dueMs > maxLatenessMs && !hasActiveDeliveryState
+        ? await hasArchivedConfirmedReceiptForPost(user.workspace, brand, post)
+        : false;
+    if (maxLatenessMs > 0 && nowMs - dueMs > maxLatenessMs && !hasActiveDeliveryState && !hasArchivedConfirmed) {
+      let missedOutcome: Awaited<ReturnType<typeof runAtomicUserMutation<{ save: boolean; value: { markedFailed: boolean } }>>> = null;
+      let claimLostDuringMissed = false;
+      try {
+        missedOutcome = await runAtomicUserMutation(
+          repo,
+          due.userId,
+          async (fresh) => {
+            const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+            if (!targetPost || targetPost.status !== 'SCHEDULED') {
+              return { save: false, value: { markedFailed: false } };
+            }
+            const liveBrand = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId && !b.deleted);
+            if (!liveBrand) {
+              return { save: false, value: { markedFailed: false } };
+            }
+            const liveDueIso = zonedLocalToUtcIso(targetPost.scheduledAt, liveBrand.timezone || 'UTC');
+            const liveDueMs = liveDueIso ? Date.parse(liveDueIso) : Number.NaN;
+            const liveActiveDelivery = (targetPost.deliveryResults ?? []).some(
+              (d) =>
+                d.status === 'PROCESSING' ||
+                d.status === 'RETRY' ||
+                d.status === 'PUBLISHED' ||
+                d.status === 'UNCONFIRMED'
+            );
+            if (
+              !Number.isFinite(liveDueMs) ||
+              nowMs - liveDueMs <= maxLatenessMs ||
+              liveActiveDelivery ||
+              (await hasArchivedConfirmedReceiptForPost(fresh.workspace, liveBrand, targetPost))
+            ) {
+              return { save: false, value: { markedFailed: false } };
+            }
+            targetPost.status = 'FAILED';
+            targetPost.notes = `Missed scheduled window (more than ${effectiveMaxLateHours}h overdue); move to Trash and restore to Draft, or create a new post in Planner.`;
+            fresh.workspace.notifications.unshift({
+              id: `ntf-missed-${targetPost.id}-${nowMs}`,
+              blogId: targetPost.blogId,
+              title: 'Scheduled post missed its window',
+              body: `"${targetPost.text.slice(0, 64)}" was more than ${effectiveMaxLateHours}h overdue and was not published automatically. Move it to Trash and restore to Draft, or create a new post in Planner.`,
+              category: 'unread',
+              createdAt: nowIso,
+              read: false
+            });
+            fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+            return { save: true, value: { markedFailed: true } };
+          },
+          {
+            hydration: { chunks: ['plannerPosts', 'deletedPosts'] },
+            saveOptions: { requireScheduledPostClaim: { postId: due.postId, claimToken } }
+          }
+        );
+      } catch (err) {
+        if (err instanceof SavePreconditionError && err.code === 'SCHEDULE_CLAIM_LOST') {
+          claimLostDuringMissed = true;
+        } else {
+          throw err;
+        }
+      }
+      estStmts += 13;
+      if (claimLostDuringMissed) {
+        continue;
+      }
+      let latest = missedOutcome?.user ?? null;
+      let claimReleased = !latest;
+      for (let attempt = 0; latest && attempt < 3; attempt += 1) {
+        const livePost = latest.workspace.plannerPosts.find((p) => p.id === due.postId);
+        const liveBrand = latest.workspace.brands.find((b) => b.blogId === livePost?.blogId && !b.deleted);
+        const nextAt =
+          livePost?.status === 'SCHEDULED' && liveBrand
+            ? zonedLocalToUtcIso(livePost.scheduledAt, liveBrand.timezone || 'UTC')
+            : null;
+        const releaseStatus = nextAt ? 'SCHEDULED' : livePost?.status === 'PUBLISHED' ? 'PUBLISHED' : 'FAILED';
+        const finalized = await repo.finalizeScheduledPost(
+          due.postId,
+          claimToken,
+          releaseStatus,
+          nextAt ?? undefined,
+          latest.version ?? 0
+        );
+        estStmts += 1;
+        if (finalized !== false) {
+          claimReleased = true;
+          break;
+        }
+        if (attempt === 2 || (isGlobalCron && estStmts + 4 + flowReserve > stmtBudget)) break;
+        latest = await repo.getUserById(due.userId, { chunks: ['plannerPosts'] });
+        estStmts += 2;
+      }
+      if (!claimReleased && missedOutcome?.user) {
+        await repo.releaseScheduledPostClaimFromCommittedPost(due.postId, claimToken);
+        estStmts += 1;
+      }
+      if (missedOutcome?.value?.markedFailed) {
+        failedCount += 1;
+      }
+      continue;
+    }
+
     // Snapshot the exact post content/media/destinations/schedule being dispatched so a concurrent
     // editor modification while provider calls are in flight is NEVER overwritten as PUBLISHED.
     const dispatchedSnapshot = {
@@ -436,6 +604,13 @@ export async function runScheduledJobs(
     }
 
     const isApprovalGatedDispatch = post.lastEditedVia === 'api_token';
+    const savedProgressReceiptKeys = new Set<string>();
+    const receiptKey = (d: {
+      network: string;
+      status: string;
+      providerPostId?: string;
+      providerJobId?: string;
+    }) => `${d.network}:${d.status}:${d.providerPostId || d.providerJobId || ''}`;
     let res: Awaited<ReturnType<typeof publishPostToConnectedNetworks>>;
     try {
       res = await publishPostToConnectedNetworks({
@@ -448,7 +623,7 @@ export async function runScheduledJobs(
         expectedDestinationAccountIds,
         requirePinnedDestinationAccounts: isApprovalGatedDispatch,
         onDestinationResult: async (partialResults) => {
-          await runAtomicUserMutation(
+          const progSaved = await runAtomicUserMutation(
             repo,
             due.userId,
             async (fresh) => {
@@ -474,6 +649,11 @@ export async function runScheduledJobs(
             },
             { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
           );
+          if (progSaved?.value) {
+            for (const item of partialResults) {
+              savedProgressReceiptKeys.add(receiptKey(item));
+            }
+          }
           estStmts += 12;
         }
       });
@@ -515,103 +695,260 @@ export async function runScheduledJobs(
 
     // Persist immediately per post so an interruption never loses completed delivery records,
     // while strictly binding delivery status to the dispatched revision and preserving concurrent reschedules or trashed receipts.
-    const persisted = await runAtomicUserMutation(
-      repo,
-      due.userId,
-      async (fresh) => {
-        const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
-        const revShort = dispatchedRevision.slice(0, 8);
-        const receiptPostId = `${due.postId}-rev-${revShort}`;
-        let concurrentlyEdited = false;
-        let rescheduleAtIso: string | null = null;
+    let persisted: Awaited<ReturnType<typeof runAtomicUserMutation<{ save: true; value: { rescheduleAtIso: string | null; publishedRows: ReturnType<typeof recordPublishedDeliveries> } }>>> = null;
+    try {
+      persisted = await runAtomicUserMutation(
+        repo,
+        due.userId,
+        async (fresh) => {
+          const targetPost = fresh.workspace.plannerPosts.find((p) => p.id === due.postId);
+          const revShort = dispatchedRevision.slice(0, 8);
+          const receiptPostId = `${due.postId}-rev-${revShort}`;
+          let concurrentlyEdited = false;
+          let rescheduleAtIso: string | null = null;
 
-        if (targetPost) {
-          // Separate connection changes from actual post edits: an unchanged post whose channel
-          // disconnected/reconnected mid-flight keeps its delivery status and is NEVER re-queued.
-          const livePostOnlyRev = await computePlannerPostRevision(postToRevisionInput(targetPost));
-          concurrentlyEdited = livePostOnlyRev !== dispatchedPostOnlyRevision;
+          if (targetPost) {
+            // Separate connection changes from actual post edits: an unchanged post whose channel
+            // disconnected/reconnected mid-flight keeps its delivery status and is NEVER re-queued.
+            const livePostOnlyRev = await computePlannerPostRevision(postToRevisionInput(targetPost));
+            concurrentlyEdited = livePostOnlyRev !== dispatchedPostOnlyRevision;
 
-          if (concurrentlyEdited) {
-            // Preserve the newer edited draft/reschedule intact (do NOT mark the edited caption PUBLISHED)
-            // and store a separate immutable historical record for the older dispatched revision!
-            const existingReceipt = fresh.workspace.plannerPosts.find((p) => p.id === receiptPostId);
-            const mergedRevReceipts = mergeDeliveryResults(
-              existingReceipt?.deliveryResults ?? dispatchedSnapshot.deliveryResults,
-              res.deliveryResults
-            );
-            if (existingReceipt) {
-              existingReceipt.status = finalStatus;
-              existingReceipt.notes = res.summaryNote;
-              existingReceipt.deliveryResults = mergedRevReceipts;
+            if (concurrentlyEdited) {
+              // Preserve the newer edited draft/reschedule intact (do NOT mark the edited caption PUBLISHED)
+              // and store a separate immutable historical record for the older dispatched revision!
+              const existingReceipt = fresh.workspace.plannerPosts.find((p) => p.id === receiptPostId);
+              const mergedRevReceipts = mergeDeliveryResults(
+                existingReceipt?.deliveryResults ?? dispatchedSnapshot.deliveryResults,
+                res.deliveryResults
+              );
+              if (existingReceipt) {
+                existingReceipt.status = finalStatus;
+                existingReceipt.notes = res.summaryNote;
+                existingReceipt.deliveryResults = mergedRevReceipts;
+              } else {
+                fresh.workspace.plannerPosts.push({
+                  ...dispatchedSnapshot,
+                  id: receiptPostId,
+                  status: finalStatus,
+                  notes: `Published earlier revision (${revShort}) while a newer draft edit was saved: ${res.summaryNote}`,
+                  deliveryResults: mergedRevReceipts
+                });
+              }
+              targetPost.notes = `Earlier revision (${revShort}) was ${finalStatus.toLowerCase()} during edit; this newer draft remains ${targetPost.status}.`;
+              if (targetPost.status === 'SCHEDULED') {
+                const liveBrand = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId && !b.deleted);
+                if (liveBrand) {
+                  rescheduleAtIso =
+                    zonedLocalToUtcIso(targetPost.scheduledAt, liveBrand.timezone || 'UTC') ||
+                    targetPost.scheduledAt;
+                }
+              }
             } else {
-              fresh.workspace.plannerPosts.push({
+              if (retryAt) rescheduleAtIso = retryAt;
+              targetPost.status = retryAt ? 'SCHEDULED' : finalStatus;
+              targetPost.notes = res.summaryNote;
+              targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, res.deliveryResults);
+            }
+          } else {
+            // Post was moved to trash (or permanently removed) while provider call was in flight:
+            // persist accepted receipts onto deletedPosts AND an immutable revision record so restore never double-sends!
+            const trashedPost = fresh.workspace.deletedPosts.find((p) => p.id === due.postId);
+            if (trashedPost) {
+              trashedPost.deliveryResults = mergeDeliveryResults(trashedPost.deliveryResults, res.deliveryResults);
+              const trashedPostOnlyRev = await computePlannerPostRevision(postToRevisionInput(trashedPost));
+              if (trashedPostOnlyRev === dispatchedPostOnlyRevision) {
+                trashedPost.status = finalStatus;
+                trashedPost.notes = res.summaryNote;
+              }
+            }
+            const hasAnyPublished = res.deliveryResults.some((d) => d.status === 'PUBLISHED');
+            if (hasAnyPublished) {
+              const existingRevIdx = fresh.workspace.plannerPosts.findIndex((p) => p.id === receiptPostId);
+              const revRecord = {
                 ...dispatchedSnapshot,
                 id: receiptPostId,
                 status: finalStatus,
-                notes: `Published earlier revision (${revShort}) while a newer draft edit was saved: ${res.summaryNote}`,
-                deliveryResults: mergedRevReceipts
-              });
+                notes: `Published revision (${revShort}) recorded after post was moved to trash: ${res.summaryNote}`,
+                deliveryResults: mergeDeliveryResults(dispatchedSnapshot.deliveryResults, res.deliveryResults)
+              };
+              if (existingRevIdx >= 0) fresh.workspace.plannerPosts[existingRevIdx] = revRecord;
+              else fresh.workspace.plannerPosts.push(revRecord);
             }
-            targetPost.notes = `Earlier revision (${revShort}) was ${finalStatus.toLowerCase()} during edit; this newer draft remains ${targetPost.status}.`;
-            if (targetPost.status === 'SCHEDULED') {
-              const liveBrand = fresh.workspace.brands.find((b) => b.blogId === targetPost.blogId && !b.deleted);
-              if (liveBrand) {
-                rescheduleAtIso =
-                  zonedLocalToUtcIso(targetPost.scheduledAt, liveBrand.timezone || 'UTC') ||
-                  targetPost.scheduledAt;
+          }
+
+          const publishedRows = recordPublishedDeliveries(fresh.workspace, {
+            blogId: dispatchedSnapshot.blogId,
+            plannerPostId: due.postId,
+            rowIdStem: concurrentlyEdited || !targetPost ? `tp-${due.postId}-${revShort}` : `tp-${due.postId}`,
+            text: dispatchedSnapshot.text,
+            media: dispatchedSnapshot.media,
+            deliveries: res.deliveryResults,
+            fallbackIso: nowIso
+          });
+
+          if (!retryAt && !fresh.workspace.notifications.some((n) => n.id === notification.id)) {
+            fresh.workspace.notifications.unshift(notification);
+          }
+          fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+          return { save: true, value: { rescheduleAtIso, publishedRows } };
+        },
+        { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
+      );
+    } catch (persistErr) {
+      // Classify each outbound delivery:
+      // - PUBLISHED / UNCONFIRMED / PROCESSING that were NOT durably recorded in progress are UNSAFE
+      //   to requeue immediately (requeueing could duplicate a live post or drop an uncertain send).
+      // - PROCESSING jobs whose providerJobId WAS durably saved in progress remain safely pollable.
+      const isUnrecordedUnsafeDelivery = (d: (typeof res.deliveryResults)[number]): boolean => {
+        if (d.status !== 'PUBLISHED' && d.status !== 'UNCONFIRMED' && d.status !== 'PROCESSING') {
+          return false;
+        }
+        if (d.status === 'PROCESSING' && d.providerJobId && savedProgressReceiptKeys.has(receiptKey(d))) {
+          return false;
+        }
+        return !savedProgressReceiptKeys.has(receiptKey(d));
+      };
+      const unsafeDeliveries = res.deliveryResults.filter(isUnrecordedUnsafeDelivery);
+      const hasUnrecordedUnsafeSend = unsafeDeliveries.length > 0;
+      const unsafeNetworks = new Set(unsafeDeliveries.map((d) => d.network));
+      const dispatchedContentOnlyRevision = await computePlannerPostRevision({
+        ...postToRevisionInput(dispatchedSnapshot),
+        scheduledAt: ''
+      });
+
+      let latestForReconcile = await repo
+        .getUserById(due.userId, { chunks: ['plannerPosts'] })
+        .catch(() => null);
+      const inspectLiveSchedule = async (u: typeof latestForReconcile) => {
+        const livePost = u?.workspace.plannerPosts.find((p) => p.id === due.postId) ?? null;
+        const liveBrand = livePost
+          ? u?.workspace.brands.find((b) => b.blogId === livePost.blogId && !b.deleted) ?? null
+          : null;
+        const liveRev = livePost ? await computePlannerPostRevision(postToRevisionInput(livePost)) : null;
+        const liveContentRev = livePost
+          ? await computePlannerPostRevision({ ...postToRevisionInput(livePost), scheduledAt: '' })
+          : null;
+        const isSameRevision = liveRev === dispatchedPostOnlyRevision;
+        // A time-only edit leaves content + unsafe destination unchanged, so releasing it would duplicate the send!
+        const stillMatchesUnsafePayload = Boolean(
+          livePost &&
+            liveContentRev === dispatchedContentOnlyRevision &&
+            livePost.networks.some((net) => unsafeNetworks.has(net))
+        );
+        const liveNextAt =
+          livePost?.status === 'SCHEDULED' && liveBrand
+            ? zonedLocalToUtcIso(livePost.scheduledAt, liveBrand.timezone || 'UTC') || livePost.scheduledAt
+            : null;
+        return { livePost, liveBrand, isSameRevision, stillMatchesUnsafePayload, liveNextAt };
+      };
+
+      if (hasUnrecordedUnsafeSend) {
+        console.error(
+          '[scheduler] failed to persist unrecorded/unconfirmed provider delivery receipts; reconciling hold:',
+          due.postId,
+          persistErr
+        );
+        let holdConfirmed = false;
+        let claimWasLost = false;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (latestForReconcile) {
+            const state = await inspectLiveSchedule(latestForReconcile);
+            if (
+              state.livePost &&
+              state.livePost.status === 'SCHEDULED' &&
+              !state.isSameRevision &&
+              !state.stillMatchesUnsafePayload &&
+              state.liveNextAt
+            ) {
+              // User replaced content or destinations with a distinct post while this older send failed:
+              // preserve the newer schedule without holding it.
+              const releasedNewer = await repo.finalizeScheduledPost(
+                due.postId,
+                claimToken,
+                'SCHEDULED',
+                state.liveNextAt,
+                latestForReconcile.version ?? 0
+              );
+              estStmts += 1;
+              if (releasedNewer) {
+                holdConfirmed = true;
+                break;
+              }
+            } else {
+              // Use RECONCILE_HOLD so ordinary workspace saves of unrelated posts never rebuild this
+              // row back to SCHEDULED until the user explicitly moves/reconciles it in Planner.
+              const held = await repo.finalizeScheduledPost(
+                due.postId,
+                claimToken,
+                'RECONCILE_HOLD',
+                undefined,
+                latestForReconcile.version ?? 0
+              );
+              estStmts += 1;
+              if (held) {
+                holdConfirmed = true;
+                break;
               }
             }
+            latestForReconcile = await repo
+              .getUserById(due.userId, { chunks: ['plannerPosts'] })
+              .catch(() => null);
           } else {
-            if (retryAt) rescheduleAtIso = retryAt;
-            targetPost.status = retryAt ? 'SCHEDULED' : finalStatus;
-            targetPost.notes = res.summaryNote;
-            targetPost.deliveryResults = mergeDeliveryResults(targetPost.deliveryResults, res.deliveryResults);
+            const heldFallback = await repo.finalizeScheduledPost(due.postId, claimToken, 'RECONCILE_HOLD');
+            estStmts += 1;
+            if (heldFallback) {
+              holdConfirmed = true;
+            } else {
+              claimWasLost = true;
+            }
+            break;
           }
-        } else {
-          // Post was moved to trash (or permanently removed) while provider call was in flight:
-          // persist accepted receipts onto deletedPosts AND an immutable revision record so restore never double-sends!
-          const trashedPost = fresh.workspace.deletedPosts.find((p) => p.id === due.postId);
-          if (trashedPost) {
-            trashedPost.deliveryResults = mergeDeliveryResults(trashedPost.deliveryResults, res.deliveryResults);
-            const trashedPostOnlyRev = await computePlannerPostRevision(postToRevisionInput(trashedPost));
-            if (trashedPostOnlyRev === dispatchedPostOnlyRevision) {
-              trashedPost.status = finalStatus;
-              trashedPost.notes = res.summaryNote;
+        }
+        if (claimWasLost) {
+          console.warn('[scheduler] publish claim was lost before reconciliation hold could be written:', due.postId);
+          continue;
+        }
+        if (!holdConfirmed) {
+          throw new Error(
+            `Failed to hold unrecorded outbound publish for post ${due.postId}: ${
+              persistErr instanceof Error ? persistErr.message : String(persistErr)
+            }`
+          );
+        }
+      } else {
+        console.error(
+          '[scheduler] failed to persist retryable/pollable publish outcome; releasing claim with backoff:',
+          due.postId,
+          persistErr
+        );
+        let released = false;
+        if (latestForReconcile) {
+          const state = await inspectLiveSchedule(latestForReconcile);
+          if (state.livePost && state.livePost.status === 'SCHEDULED') {
+            const targetTime = state.isSameRevision && retryAt ? retryAt : state.liveNextAt ?? undefined;
+            const finalized = await repo
+              .finalizeScheduledPost(
+                due.postId,
+                claimToken,
+                'SCHEDULED',
+                targetTime,
+                latestForReconcile.version ?? 0
+              )
+              .catch(() => false);
+            estStmts += 1;
+            if (finalized) {
+              released = true;
             }
           }
-          const hasAnyPublished = res.deliveryResults.some((d) => d.status === 'PUBLISHED');
-          if (hasAnyPublished) {
-            const existingRevIdx = fresh.workspace.plannerPosts.findIndex((p) => p.id === receiptPostId);
-            const revRecord = {
-              ...dispatchedSnapshot,
-              id: receiptPostId,
-              status: finalStatus,
-              notes: `Published revision (${revShort}) recorded after post was moved to trash: ${res.summaryNote}`,
-              deliveryResults: mergeDeliveryResults(dispatchedSnapshot.deliveryResults, res.deliveryResults)
-            };
-            if (existingRevIdx >= 0) fresh.workspace.plannerPosts[existingRevIdx] = revRecord;
-            else fresh.workspace.plannerPosts.push(revRecord);
-          }
         }
-
-        const publishedRows = recordPublishedDeliveries(fresh.workspace, {
-          blogId: dispatchedSnapshot.blogId,
-          plannerPostId: due.postId,
-          rowIdStem: concurrentlyEdited || !targetPost ? `tp-${due.postId}-${revShort}` : `tp-${due.postId}`,
-          text: dispatchedSnapshot.text,
-          media: dispatchedSnapshot.media,
-          deliveries: res.deliveryResults,
-          fallbackIso: nowIso
-        });
-
-        if (!retryAt && !fresh.workspace.notifications.some((n) => n.id === notification.id)) {
-          fresh.workspace.notifications.unshift(notification);
+        if (!released) {
+          await repo.releaseScheduledPostClaimFromCommittedPost(due.postId, claimToken).catch(() => undefined);
+          estStmts += 1;
         }
-        fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
-        return { save: true, value: { rescheduleAtIso, publishedRows } };
-      },
-      { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
-    );
+      }
+      failedCount += 1;
+      continue;
+    }
     estStmts += 13;
 
     const rescheduleAtIso = persisted?.value?.rescheduleAtIso ?? null;
@@ -724,9 +1061,9 @@ export async function runScheduledJobs(
   }
 
   if (options.pruneExpired && !prunedRecords) {
-    if (estStmts + 11 <= stmtBudget) {
+    if (estStmts + 15 <= stmtBudget) {
       prunedRecords = await repo.pruneExpiredRecords(WEB_EVENT_RETENTION_DAYS);
-      estStmts += 11;
+      estStmts += 15;
     } else {
       await repo.recordRetentionPruneDeferred();
       estStmts += 2;

@@ -75,10 +75,13 @@ Pilih salah satu provider:
 - **Stripe Checkout (USD)**:
   - `STRIPE_SECRET_KEY`: Secret key Stripe (`sk_live_...`)
   - `STRIPE_WEBHOOK_SECRET`: Signing secret webhook Stripe (`whsec_...`) ke `https://voution.com/api/v2/webhooks/billing/stripe`
-  - **Event Stripe yang wajib diaktifkan**:
+  - **Event Stripe yang wajib diaktifkan** (untuk endpoint baru maupun yang sudah aktif):
     - `checkout.session.completed` (pembayaran instan kartu/dompet)
     - `checkout.session.async_payment_succeeded` (aktivasi paket untuk pembayaran tertunda seperti SEPA, ACH, atau transfer bank)
     - `checkout.session.async_payment_failed` (menandai order gagal dan melepas kupon jika pembayaran tertunda ditolak)
+    - `checkout.session.expired` (menandai sesi checkout kedaluwarsa dan melepas kupon yang ditahan)
+    - `charge.refunded` (menyesuaikan atau menjeda benefit paket jika pembayaran di-refund)
+    - `charge.dispute.created` (menyesuaikan atau menjeda benefit paket jika terjadi dispute/chargeback)
 
 ### OAuth2 Sosial Media & Auto-Publish API
 Setel Redirect URI di portal developer masing-masing platform ke `https://voution.com/api/v2/oauth/<network>/callback`:

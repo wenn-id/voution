@@ -47,7 +47,11 @@ export function resolveVpsMediaConfig(
   if (!rawUrl || !secret || secret.length < 24) return null;
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    const host = parsed.hostname.toLowerCase();
+    const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+      return null;
+    }
     return { baseUrl: rawUrl.replace(/\/+$/, ''), secret };
   } catch {
     return null;
@@ -307,6 +311,8 @@ function resolveMultipartSigningSecret(
   backend: 'r2' | 'vps' = 'r2'
 ): string | null {
   if (backend === 'vps') {
+    const uploadSecret = env?.MEDIA_UPLOAD_TOKEN_SECRET?.trim();
+    if (uploadSecret && uploadSecret.length >= 24) return uploadSecret;
     const vps = resolveVpsMediaConfig(env);
     return vps ? vps.secret : null;
   }

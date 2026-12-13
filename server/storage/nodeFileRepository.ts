@@ -69,7 +69,8 @@ export class NodeFilePlatformRepository extends MemoryPlatformRepository {
       await fs.mkdir(path.dirname(this.filePath), { recursive: true });
       const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
       try {
-        await fs.writeFile(tmpPath, serialized, 'utf-8');
+        await fs.writeFile(tmpPath, serialized, { encoding: 'utf-8', mode: 0o600 });
+        await fs.chmod(tmpPath, 0o600).catch(() => {});
         await fs.rename(tmpPath, this.filePath);
       } catch (err) {
         await fs.unlink(tmpPath).catch(() => {});

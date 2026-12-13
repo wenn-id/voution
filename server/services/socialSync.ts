@@ -102,6 +102,20 @@ function ensureAccountAudience(
   return snap.audience;
 }
 
+function sanitizeAllowedPagingNextUrl(rawUrl: string | undefined | null, allowedHosts: readonly string[]): string | null {
+  const candidate = rawUrl?.trim();
+  if (!candidate) return null;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!allowedHosts.includes(host)) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 export async function syncSingleChannel(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
@@ -1466,9 +1480,13 @@ export async function syncSingleChannel(params: {
           insightDays += 1;
           upsertDailyPoint(workspace, brand.blogId, 'metaAds', row.date_start.slice(0, 10), patch);
         }
-        const nextInsightUrl = insightPage.paging?.next?.trim() || null;
-        if (!nextInsightUrl) {
+        const rawNextInsightUrl = insightPage.paging?.next;
+        if (!rawNextInsightUrl) {
           insightsComplete = true;
+          break;
+        }
+        const nextInsightUrl = sanitizeAllowedPagingNextUrl(rawNextInsightUrl, ['graph.facebook.com']);
+        if (!nextInsightUrl) {
           break;
         }
         if (insightPages >= MAX_META_INSIGHT_PAGES) break;
@@ -1684,7 +1702,7 @@ export async function syncSingleChannel(params: {
         }
 
         campaignPages += 1;
-        const nextUrlCandidate = cj.paging?.next?.trim() || null;
+        const nextUrlCandidate = sanitizeAllowedPagingNextUrl(cj.paging?.next, ['graph.facebook.com']);
         const nextAfterCursor = cj.paging?.cursors?.after?.trim() || null;
         if (nextUrlCandidate) {
           nextCampUrl = nextUrlCandidate;
@@ -1815,7 +1833,7 @@ export async function syncSingleChannel(params: {
           });
         }
         campDailyPages += 1;
-        campDailyUrl = cdJson.paging?.next?.trim() || null;
+        campDailyUrl = sanitizeAllowedPagingNextUrl(cdJson.paging?.next, ['graph.facebook.com']);
       }
       if (campDailySucceeded && dailyByCampaign.size > 0) {
         for (const r of generationRows) {
@@ -2164,7 +2182,13 @@ export async function syncSingleChannel(params: {
 
     if (network === 'youtube') {
       const isApiKey = cred.accessToken.startsWith('apikey:');
-      const apiKey = isApiKey ? cred.accessToken.slice('apikey:'.length) : '';
+      const rawKeyPart = isApiKey ? cred.accessToken.slice('apikey:'.length) : '';
+      const apiKey = isApiKey
+        ? rawKeyPart === 'platform'
+          ? (params.env?.YOUTUBE_API_KEY || '').trim()
+          : rawKeyPart
+        : '';
+      if (isApiKey && !apiKey) return null;
       const chUrl = isApiKey
         ? `https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&id=${encodeURIComponent(cred.accountId || '')}&key=${encodeURIComponent(apiKey)}`
         : 'https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&mine=true';

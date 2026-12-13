@@ -5,6 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Run as a dedicated unprivileged account once `/mnt/voutio-media` ownership is migrated
+# (`sudo useradd -r -s /usr/sbin/nologin voutio-media && sudo chown -R voutio-media:voutio-media /mnt/voutio-media`).
 User=ubuntu
 Group=ubuntu
 WorkingDirectory=/opt/voutio-media
@@ -15,7 +17,7 @@ ExecStart=/bin/sh /opt/voutio-media/start-media.sh
 Restart=on-failure
 RestartSec=3
 
-# Hardening & polite resource limits for ffmpeg ARM64 transcodes (keeps Waydroid/hermes/9router safe)
+# Hardening & polite resource limits for ffmpeg ARM64 transcodes (keeps sibling services safe)
 Nice=10
 MemoryMax=1536M
 TasksMax=128
@@ -23,6 +25,13 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+SystemCallArchitectures=native
 ReadWritePaths=/mnt/voutio-media
 
 [Install]

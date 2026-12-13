@@ -20,6 +20,13 @@ async function start() {
   let sqliteHandle: FileSqliteD1Handle | null = null;
   let repo: PlatformRepository;
 
+  const isProd = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+  if (isProd && !env.TURNSTILE_SITE_KEY && !env.TURNSTILE_SECRET_KEY) {
+    console.warn(
+      '[voution-api] WARNING: TURNSTILE_SITE_KEY/TURNSTILE_SECRET_KEY are not set in production; Turnstile human verification is bypassed.'
+    );
+  }
+
   if (SQLITE_DB_PATH) {
     const encStartup = resolveSqliteEncryptionStartup(
       env.APP_ENCRYPTION_KEY,
@@ -39,6 +46,11 @@ async function start() {
       requireEncryptionKey: encStartup.requireEncryptionKey
     });
   } else {
+    if (isProd && process.env.ALLOW_PLAINTEXT_LOCAL_FILE_DB !== '1') {
+      throw new Error(
+        'SQLITE_DB_PATH is required in production (NODE_ENV=production). Refusing to start on plaintext JSON file storage.'
+      );
+    }
     repo = new NodeFilePlatformRepository();
   }
 

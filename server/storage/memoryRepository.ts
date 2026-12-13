@@ -312,10 +312,28 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (consumeResetHash && !resetHit) {
         throw new SavePreconditionError('RESET_TOKEN_CONSUMED', 'Password reset token was already used or expired.');
       }
+      const reqScheduleClaim = options?.requireScheduledPostClaim;
+      if (reqScheduleClaim?.postId && reqScheduleClaim.claimToken) {
+        const hasClaim = (this.data.scheduledPosts ?? []).some(
+          (sp) =>
+            sp.postId === reqScheduleClaim.postId &&
+            sp.userId === copy.userId &&
+            sp.claimToken === reqScheduleClaim.claimToken
+        );
+        if (!hasClaim) {
+          throw new SavePreconditionError('SCHEDULE_CLAIM_LOST', 'Scheduled post publish claim is no longer held.');
+        }
+      }
 
       const pos = this.data.users.findIndex((u) => u.userId === copy.userId);
-      if (pos < 0 && this.data.users.some((u) => u.email.trim().toLowerCase() === copy.email)) {
+      if (this.data.users.some((u) => u.userId !== copy.userId && u.email.trim().toLowerCase() === copy.email)) {
         throw new Error('Email already registered.');
+      }
+      if (
+        !isNonAuthenticableApiToken(copy.apiToken) &&
+        this.data.users.some((u) => u.userId !== copy.userId && u.apiToken === copy.apiToken)
+      ) {
+        throw new Error('API token already assigned to another account.');
       }
       if (pos >= 0) {
         const currentVersion =
@@ -346,14 +364,28 @@ export class MemoryPlatformRepository implements PlatformRepository {
         options?.upsertOAuthCredential && options.upsertOAuthCredential.userId === copy.userId
           ? { ...options.upsertOAuthCredential }
           : null;
+      const disconnect = options?.disconnectCredential;
+      const removedCred = disconnect && this.data.oauthCredentials.find(
+        c => c.blogId === disconnect.blogId && c.network === disconnect.network
+      );
+      if (disconnect && ((removedCred?.updatedAt ?? null) !== disconnect.updatedAt ||
+          (removedCred && removedCred.userId !== copy.userId))) {
+        throw new WorkspaceConflictError(copy.userId);
+      }
       const prevOAuthCred = upsertCred
         ? this.data.oauthCredentials.find(
             (c) => c.blogId === upsertCred.blogId && c.network === upsertCred.network
           ) ?? null
         : null;
 
+      const prevUserResets = options?.deleteAllPasswordResetsForUser
+        ? this.data.passwordResets.filter((r) => r.userId === copy.userId)
+        : null;
       if (resetHit) {
         resetHit.used = true;
+      }
+      if (options?.deleteAllPasswordResetsForUser) {
+        this.data.passwordResets = this.data.passwordResets.filter((r) => r.userId !== copy.userId);
       }
 
       const nextVersion = expectedVersion + 1;
@@ -382,8 +414,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
           domain: brand.websiteDomain || null,
           updatedAt: now
         };
-        if (existingIdx >= 0) this.data.brandsIndex[existingIdx] = idxRow;
-        else this.data.brandsIndex.push(idxRow);
+        if (existingIdx >= 0) {
+          if (this.data.brandsIndex[existingIdx].userId === copy.userId) {
+            this.data.brandsIndex[existingIdx] = idxRow;
+          }
+        } else {
+          this.data.brandsIndex.push(idxRow);
+        }
       }
 
       this.data.publicSmartlinks = this.data.publicSmartlinks.filter((s) => s.userId !== copy.userId);
@@ -443,6 +480,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       if (pos >= 0) this.data.users[pos] = copy;
       else this.data.users.push(copy);
 
+      if (removedCred) this.data.oauthCredentials = this.data.oauthCredentials.filter(c => c !== removedCred);
       if (upsertCred) {
         this.data.oauthCredentials = this.data.oauthCredentials.filter(
           (c) => !(c.blogId === upsertCred.blogId && c.network === upsertCred.network)
@@ -450,18 +488,34 @@ export class MemoryPlatformRepository implements PlatformRepository {
         this.data.oauthCredentials.push(upsertCred);
       }
 
-      // Sync scheduledPosts index ONLY for active brands (preserve active PUBLISHING claims)
+      // Sync scheduledPosts index ONLY for active brands (preserve active PUBLISHING claims and
+      // RECONCILE_HOLD rows while the post remains SCHEDULED in plannerPosts).
       if (!this.data.scheduledPosts) this.data.scheduledPosts = [];
-      const publishingIds = new Set(
+      const scheduledActiveIds = new Set(
+        copy.workspace.plannerPosts
+          .filter((p) => p.status === 'SCHEDULED' && activeBrands.has(p.blogId))
+          .map((p) => p.id)
+      );
+      const preservedIds = new Set(
         this.data.scheduledPosts
-          .filter((sp) => sp.userId === copy.userId && sp.status === 'PUBLISHING')
+          .filter(
+            (sp) =>
+              sp.userId === copy.userId &&
+              (sp.status === 'PUBLISHING' ||
+                (sp.status === 'RECONCILE_HOLD' && scheduledActiveIds.has(sp.postId)))
+          )
           .map((sp) => sp.postId)
       );
       this.data.scheduledPosts = this.data.scheduledPosts.filter(
-        (sp) => !(sp.userId === copy.userId && sp.status !== 'PUBLISHING')
+        (sp) =>
+          !(
+            sp.userId === copy.userId &&
+            sp.status !== 'PUBLISHING' &&
+            !(sp.status === 'RECONCILE_HOLD' && scheduledActiveIds.has(sp.postId))
+          )
       );
       for (const post of copy.workspace.plannerPosts) {
-        if (post.status !== 'SCHEDULED' || publishingIds.has(post.id) || !activeBrands.has(post.blogId)) continue;
+        if (post.status !== 'SCHEDULED' || preservedIds.has(post.id) || !activeBrands.has(post.blogId)) continue;
         const normalizedIso =
           zonedLocalToUtcIso(post.scheduledAt, brandTz.get(post.blogId) || 'UTC') ||
           post.scheduledAt;
@@ -495,6 +549,12 @@ export class MemoryPlatformRepository implements PlatformRepository {
       } catch (flushErr) {
         // Durable snapshot write failed: revert ONLY this user's mutation, OAuth upsert, and reset
         // consumption BEFORE releasing persistLock so no other save ever captures provisional state.
+        if (prevUserResets) {
+          this.data.passwordResets = [
+            ...this.data.passwordResets.filter((r) => r.userId !== copy.userId),
+            ...prevUserResets
+          ];
+        }
         if (resetHit) {
           resetHit.used = false;
           // A prune that overlapped this save may have dropped the provisionally-used row; put it
@@ -506,6 +566,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
             this.data.passwordResets.push(resetHit);
           }
         }
+        if (removedCred) this.data.oauthCredentials.push(removedCred);
         if (upsertCred) {
           // Restore the previous credential ONLY when the provisional upsert is still the stored
           // row. Credential writes and deletes serialize on persistLock, so a different row (or
@@ -595,9 +656,19 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async createPasswordReset(reset: PasswordResetRow): Promise<void> {
     await this.ensureReady();
-    this.data.passwordResets = this.data.passwordResets.filter((r) => r.tokenHash !== reset.tokenHash);
-    this.data.passwordResets.push({ ...reset });
-    await this.flush();
+    await this.withPersistLock(async () => {
+      const prev = this.data.passwordResets;
+      this.data.passwordResets = [
+        ...prev.filter((r) => r.tokenHash !== reset.tokenHash),
+        { ...reset }
+      ];
+      try {
+        await this.flushUnlocked();
+      } catch (err) {
+        this.data.passwordResets = prev;
+        throw err;
+      }
+    });
   }
 
   async getPasswordReset(tokenHash: string): Promise<PasswordResetRow | null> {
@@ -613,6 +684,23 @@ export class MemoryPlatformRepository implements PlatformRepository {
       hit.used = true;
       await this.flush();
     }
+  }
+
+  async deleteUserPasswordResets(userId: number): Promise<void> {
+    await this.ensureReady();
+    await this.withPersistLock(async () => {
+      const prevResets = this.data.passwordResets;
+      const filtered = prevResets.filter((r) => r.userId !== userId);
+      if (filtered.length !== prevResets.length) {
+        this.data.passwordResets = filtered;
+        try {
+          await this.flushUnlocked();
+        } catch (err) {
+          this.data.passwordResets = prevResets;
+          throw err;
+        }
+      }
+    });
   }
 
   async createInvitation(inv: InvitationRow, memberId?: string): Promise<void> {
@@ -1155,6 +1243,13 @@ export class MemoryPlatformRepository implements PlatformRepository {
     });
   }
 
+  async listReconciliationHolds(userId: number): Promise<string[]> {
+    await this.ensureReady();
+    return (this.data.scheduledPosts ?? [])
+      .filter(row => row.userId === userId && row.status === 'RECONCILE_HOLD')
+      .map(row => row.postId);
+  }
+
   async listDueScheduledPosts(
     nowIso: string,
     options?: { onlyUserId?: number; staleSeconds?: number; limit?: number }
@@ -1248,7 +1343,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       const staleIso = new Date(nowMs - staleSeconds * 1000).toISOString();
 
       const existing = scheduledPosts.find((p) => p.postId === params.postId && p.userId === params.userId);
-      if (existing?.status === 'PUBLISHED') return null;
+      if (existing?.status === 'PUBLISHED' || existing?.status === 'RECONCILE_HOLD') return null;
       if (existing?.status === 'PUBLISHING' && existing.claimedAt && existing.claimedAt > staleIso) return null;
       const row = existing ?? {
         postId: params.postId,
@@ -1284,7 +1379,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
   async finalizeScheduledPost(
     postId: string,
     claimToken: string,
-    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED',
+    finalStatus: 'PUBLISHED' | 'FAILED' | 'SCHEDULED' | 'RECONCILE_HOLD',
     rescheduleAtIso?: string,
     expectedWorkspaceVersion?: number
   ): Promise<boolean> {
@@ -1826,12 +1921,14 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async claimPaymentOrderFulfillment(
     orderId: string,
-    staleSeconds = 60
-  ): Promise<'claimed' | 'already_paid' | 'in_progress' | 'not_found'> {
+    staleSeconds = 60,
+    explicitClaimToken?: string
+  ): Promise<'claimed' | 'already_paid' | 'already_reversed' | 'in_progress' | 'not_found'> {
     await this.ensureReady();
     const order = this.data.paymentOrders.find((p) => p.orderId === orderId);
     if (!order) return 'not_found';
     if (order.status === 'PAID') return 'already_paid';
+    if (order.status === 'REVERSED') return 'already_reversed';
 
     if (!this.data.billingFulfillmentLocks) this.data.billingFulfillmentLocks = [];
     const nowMs = Date.now();
@@ -1846,30 +1943,48 @@ export class MemoryPlatformRepository implements PlatformRepository {
     }
     this.data.billingFulfillmentLocks.push({
       orderId,
-      claimToken: randomToken('clm', 10),
+      claimToken: explicitClaimToken?.trim() || randomToken('clm', 10),
       claimedAt: nowIso
     });
     await this.flush();
     return 'claimed';
   }
 
-  async completePaymentOrderFulfillment(orderId: string, paidAt: string): Promise<void> {
+  async completePaymentOrderFulfillment(
+    orderId: string,
+    paidAt: string,
+    claimToken?: string
+  ): Promise<boolean> {
     await this.ensureReady();
+    if (claimToken) {
+      const lock = (this.data.billingFulfillmentLocks ?? []).find(
+        (l) => l.orderId === orderId && l.claimToken === claimToken
+      );
+      if (!lock) return false;
+    }
     const order = this.data.paymentOrders.find((p) => p.orderId === orderId);
-    if (order) {
-      order.status = 'PAID';
-      order.paidAt = paidAt;
-      const redemptions = this.data.couponRedemptions ??= [];
-      if (order.couponCode && !redemptions.some((item) => item.orderId === orderId)) {
-        redemptions.push({ orderId, couponCode: order.couponCode, userId: order.userId, createdAt: paidAt });
+    if (!order || order.status === 'REVERSED') {
+      if (this.data.billingFulfillmentLocks) {
+        this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter((l) =>
+          claimToken ? !(l.orderId === orderId && l.claimToken === claimToken) : l.orderId !== orderId
+        );
+        await this.flush();
       }
+      return false;
+    }
+    order.status = 'PAID';
+    order.paidAt = paidAt;
+    const redemptions = this.data.couponRedemptions ??= [];
+    if (order.couponCode && !redemptions.some((item) => item.orderId === orderId)) {
+      redemptions.push({ orderId, couponCode: order.couponCode, userId: order.userId, createdAt: paidAt });
     }
     if (this.data.billingFulfillmentLocks) {
-      this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter(
-        (l) => l.orderId !== orderId
+      this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter((l) =>
+        claimToken ? !(l.orderId === orderId && l.claimToken === claimToken) : l.orderId !== orderId
       );
     }
     await this.flush();
+    return true;
   }
 
   async failPendingPaymentOrder(orderId: string, status: 'FAILED' | 'EXPIRED'): Promise<string | null> {
@@ -1884,11 +1999,38 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return order.couponCode;
   }
 
-  async releasePaymentOrderFulfillment(orderId: string): Promise<void> {
+  async markPaymentOrderReversed(
+    orderId: string
+  ): Promise<{ couponCode: string | null; previousStatus: PaymentOrderRow['status'] | null }> {
+    await this.ensureReady();
+    return this.withPersistLock(async () => {
+      const order = this.data.paymentOrders.find((item) => item.orderId === orderId);
+      const previousStatus = order?.status ?? null;
+      const couponCode = order?.couponCode ?? null;
+      if (this.data.billingFulfillmentLocks) {
+        this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter(
+          (l) => l.orderId !== orderId
+        );
+      }
+      if (order) {
+        // Release coupon holds only for unsettled orders (paidAt === null); settled orders retain their redemption across reversal retries.
+        if (order.status !== 'PAID' && !order.paidAt) {
+          this.data.couponRedemptions = (this.data.couponRedemptions ?? []).filter(
+            (item) => item.orderId !== orderId
+          );
+        }
+        order.status = 'REVERSED';
+      }
+      await this.flushUnlocked();
+      return { couponCode, previousStatus };
+    });
+  }
+
+  async releasePaymentOrderFulfillment(orderId: string, claimToken?: string): Promise<void> {
     await this.ensureReady();
     if (this.data.billingFulfillmentLocks) {
-      this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter(
-        (l) => l.orderId !== orderId
+      this.data.billingFulfillmentLocks = this.data.billingFulfillmentLocks.filter((l) =>
+        claimToken ? !(l.orderId === orderId && l.claimToken === claimToken) : l.orderId !== orderId
       );
       await this.flush();
     }
@@ -1906,7 +2048,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
       const cutoff = new Date(Date.now() - 24 * 3600_000).toISOString();
       const previous = this.data.couponRedemptions ?? [];
       const active = previous.filter(row => row.couponCode !== code || row.createdAt > cutoff ||
-        this.data.paymentOrders.some(order => order.orderId === row.orderId && order.status === 'PAID') ||
+        this.data.paymentOrders.some(order => order.orderId === row.orderId && (order.status === 'PAID' || Boolean(order.paidAt))) ||
         this.data.billingFulfillmentLocks?.some(lock => lock.orderId === row.orderId));
       const existing = active.find(row => row.orderId === params.orderId);
       const sameCode = active.filter(row => row.couponCode === code);
@@ -1947,19 +2089,75 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   async recordInvoice(invoice: InvoiceItem): Promise<void> {
     await this.ensureReady();
-    if (!this.data.invoices) this.data.invoices = [];
-    const orderId =
-      invoice.orderId ?? (invoice.id.startsWith('INV-') ? invoice.id.slice(4) : null);
-    const exists = this.data.invoices.some(
-      (i) => i.id === invoice.id || (orderId !== null && i.orderId === orderId)
-    );
-    if (exists) return;
-    this.data.invoices.unshift({
-      ...invoice,
-      orderId,
-      createdAt: invoice.createdAt || new Date().toISOString()
+    await this.withPersistLock(async () => {
+      if (!this.data.invoices) this.data.invoices = [];
+      const orderId =
+        invoice.orderId ?? (invoice.id.startsWith('INV-') ? invoice.id.slice(4) : null);
+      const exists = this.data.invoices.some(
+        (i) => i.id === invoice.id || (orderId !== null && i.orderId === orderId)
+      );
+      if (exists) return;
+      this.data.invoices.unshift({
+        ...invoice,
+        orderId,
+        createdAt: invoice.createdAt || new Date().toISOString()
+      });
+      try {
+        await this.flushUnlocked();
+      } catch (error) {
+        this.data.invoices.shift();
+        throw error;
+      }
     });
-    await this.flush();
+  }
+
+  async markInvoiceRefunded(orderId: string, fallbackInvoice?: InvoiceItem): Promise<void> {
+    await this.ensureReady();
+    if (!orderId) return;
+    await this.withPersistLock(async () => {
+      const prevInvoices = (this.data.invoices ?? []).map((inv) => ({ ...inv }));
+      const prevMetaInvoices = (this.data.globalMeta.invoices ?? []).map((inv) => ({ ...inv }));
+      let found = false;
+      let changed = false;
+      for (const inv of this.data.invoices ?? []) {
+        if (inv.orderId === orderId || inv.id === `INV-${orderId}`) {
+          found = true;
+          if (inv.status !== 'REFUNDED') {
+            inv.status = 'REFUNDED';
+            changed = true;
+          }
+        }
+      }
+      for (const inv of this.data.globalMeta.invoices ?? []) {
+        if (inv.orderId === orderId || inv.id === `INV-${orderId}`) {
+          found = true;
+          if (inv.status !== 'REFUNDED') {
+            inv.status = 'REFUNDED';
+            changed = true;
+          }
+        }
+      }
+      if (!found && fallbackInvoice) {
+        if (!this.data.invoices) this.data.invoices = [];
+        this.data.invoices.unshift({
+          ...fallbackInvoice,
+          id: fallbackInvoice.id || `INV-${orderId}`,
+          orderId,
+          status: 'REFUNDED',
+          createdAt: fallbackInvoice.createdAt || new Date().toISOString()
+        });
+        changed = true;
+      }
+      if (changed) {
+        try {
+          await this.flushUnlocked();
+        } catch (err) {
+          this.data.invoices = prevInvoices;
+          this.data.globalMeta.invoices = prevMetaInvoices;
+          throw err;
+        }
+      }
+    });
   }
 
   async listInvoicesPage(options?: { limit?: number; offset?: number }): Promise<{
@@ -2261,6 +2459,30 @@ export class MemoryPlatformRepository implements PlatformRepository {
     next.invoices = [];
     this.data.globalMeta = next;
     await this.flush();
+  }
+
+  async updateGlobalMeta<T>(
+    mutator: (meta: PlatformGlobalMeta) => { save: boolean; value: T } | Promise<{ save: boolean; value: T }>
+  ): Promise<{ meta: PlatformGlobalMeta; value: T }> {
+    await this.ensureReady();
+    return this.withPersistLock(async () => {
+      const prevMeta = this.data.globalMeta;
+      const copy = JSON.parse(JSON.stringify(prevMeta)) as PlatformGlobalMeta;
+      copy.invoices = [];
+      const outcome = await mutator(copy);
+      if (!outcome.save) {
+        return { meta: copy, value: outcome.value };
+      }
+      copy.invoices = [];
+      this.data.globalMeta = copy;
+      try {
+        await this.flushUnlocked();
+      } catch (err) {
+        this.data.globalMeta = prevMeta;
+        throw err;
+      }
+      return { meta: copy, value: outcome.value };
+    });
   }
 
   async incrementApiCallCounter(): Promise<number> {

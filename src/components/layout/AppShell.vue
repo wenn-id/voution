@@ -267,6 +267,7 @@
         </nav>
 
         <div class="bm-account-footer">
+          <p v-if="logoutError" class="bm-error-text" role="alert">{{ logoutError }}</p>
           <BmButton variant="danger" @click="handleLogout">Log out</BmButton>
         </div>
       </aside>
@@ -326,6 +327,7 @@ const addBrandOpen = ref(false);
 const paletteOpen = ref(false);
 const newBrandName = ref('');
 const addBrandError = ref('');
+const logoutError = ref('');
 const creatingBrand = ref(false);
 const notifTab = ref('update');
 
@@ -421,7 +423,12 @@ async function submitNewBrand(): Promise<void> {
 }
 
 async function handleLogout(): Promise<void> {
-  await store.logout();
+  logoutError.value = '';
+  const res = await store.logout();
+  if (!res.ok) {
+    logoutError.value = res.error || 'Could not log out. Please try again.';
+    return;
+  }
   userDrawerOpen.value = false;
   await router.push('/login');
 }

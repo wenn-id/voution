@@ -3,7 +3,8 @@ main = "worker/index.ts"
 compatibility_date = "2025-11-01"
 
 # Primary production traffic now runs on the Oracle ARM64 VPS (voution-api.service + SQLite WAL).
-# Keep Worker routes and cron triggers disabled so Cloudflare stays standby without duplicating scheduled jobs.
+# Keep Worker routes, workers.dev preview host, and cron triggers disabled so Cloudflare stays standby without duplicating scheduled jobs.
+workers_dev = false
 routes = []
 
 [assets]
@@ -21,6 +22,7 @@ run_worker_first = [
 ]
 
 [vars]
+NODE_ENV = "production"
 PUBLIC_APP_URL = "https://voution.com"
 MEDIA_SERVER_URL = "https://media.voution.com"
 

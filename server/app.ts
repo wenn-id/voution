@@ -36,10 +36,15 @@ export function envFromNodeProcess(overrides?: EdgeEnv): EdgeEnv {
   const p = (process.env ?? {}) as Record<string, string | undefined>;
   return {
     PUBLIC_APP_URL: p.PUBLIC_APP_URL,
+    NODE_ENV: p.NODE_ENV,
+    ALLOW_LOCAL_ORIGINS: p.ALLOW_LOCAL_ORIGINS,
     TRUSTED_PROXY_IPS: p.TRUSTED_PROXY_IPS,
     TRUST_CF_CONNECTING_IP: p.TRUST_CF_CONNECTING_IP,
     MEDIA_SERVER_URL: p.MEDIA_SERVER_URL,
     MEDIA_SERVER_SECRET: p.MEDIA_SERVER_SECRET,
+    MEDIA_UPLOAD_TOKEN_SECRET: p.MEDIA_UPLOAD_TOKEN_SECRET,
+    ENABLE_WORKER_CRON: p.ENABLE_WORKER_CRON,
+    MAX_SCHEDULE_LATENESS_HOURS: p.MAX_SCHEDULE_LATENESS_HOURS,
     ALLOW_EPHEMERAL_MEMORY_FALLBACK: p.ALLOW_EPHEMERAL_MEMORY_FALLBACK,
     ADMIN_BOOTSTRAP_TOKEN: p.ADMIN_BOOTSTRAP_TOKEN,
     APP_ENCRYPTION_KEY: p.APP_ENCRYPTION_KEY,
@@ -197,7 +202,13 @@ export async function buildApp(
   });
   await app.register(cookie);
 
-  app.setErrorHandler((err, _req, reply) => {
+  const redactLogMessage = (raw: string): string =>
+    raw
+      .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1[REDACTED]')
+      .replace(/((?:token|secret|password|api_?key|authorization|cookie)\s*[=:]\s*)[^\s&;,]+/gi, '$1[REDACTED]')
+      .slice(0, 400);
+
+  app.setErrorHandler((err, req, reply) => {
     if (err instanceof WorkspaceConflictError) {
       return reply.code(409).send({ error: err.message });
     }
@@ -205,6 +216,23 @@ export async function buildApp(
       return reply.code(503).send({ code: err.code, error: err.message });
     }
     const status = (err as { statusCode?: number }).statusCode || 500;
+    if (status >= 500) {
+      const routeTemplate =
+        req.routeOptions && typeof req.routeOptions.url === 'string' && req.routeOptions.url
+          ? req.routeOptions.url
+          : '/unmatched';
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          event: 'http_unhandled_error',
+          method: req.method,
+          path: routeTemplate,
+          status,
+          errorName: err instanceof Error ? err.name : 'Error',
+          message: redactLogMessage(err instanceof Error ? err.message : String(err))
+        })
+      );
+    }
     return reply.code(status).send({
       error: status >= 500 ? 'Internal server error.' : (err as Error).message
     });

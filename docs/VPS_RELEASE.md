@@ -34,6 +34,55 @@ When the provider confirms an approved action made no write, the app saves recov
 
 A custom-cover post with an unverifiable older delivery receipt is held before publishing. This includes matching receipts on revisions in Trash. The Planner shows the reason, and MCP returns it in `get_approval_status` with `readyToExecute: false`. A due scheduled post on hold returns to Draft. Verify the affected destinations directly before trying again. If a held destination already has the post, do not publish the held post again: move it to Trash, and if other destinations still need the post, create a new post for only those destinations. (The API or a connected agent can instead remove the held destination from the pending publication; the Planner has no edit action for an existing post, and a post cannot be saved with no destinations.) For a replacement post, select only destinations where the original is absent. Exclude every destination where it is already live. Changing only the cover image of the held post does not release the hold.
 
+## Automated Backup & Restore Verification
+
+SQLite WAL mode requires consistent online snapshots rather than raw `cp` of the `.db` file while `voution-api.service` is writing.
+
+1. **Daily online backup** — Install the SQLite CLI and check it with `sqlite3 --version`. Replace the placeholders below using the API unit's user, group, environment file and working directory from `systemctl cat voution-api.service`. Use the same working directory so relative database paths resolve correctly. Keep systemd environment files out of shell scripts.
+
+   Save the script below as `voution-backup.sh`. Run `sudo install -d -o <service-user> -g <service-group> -m 0700 /var/backups/voution` and `sudo install -o root -g <service-group> -m 0750 voution-backup.sh /usr/local/bin/voution-backup.sh`.
+
+   ```bash
+   #!/usr/bin/env bash
+   set -euo pipefail
+   : "${SQLITE_DB_PATH:?SQLITE_DB_PATH must be set}"
+   test -f "$SQLITE_DB_PATH"
+   umask 077
+   sqlite3 "$SQLITE_DB_PATH" ".backup '/var/backups/voution/voution-$(date -u +%Y%m%dT%H%M%SZ).sqlite'"
+   ```
+
+   ```ini
+   # /etc/systemd/system/voution-backup.service
+   [Unit]
+   Description=Daily online SQLite backup for Voution
+
+   [Service]
+   Type=oneshot
+   User=<service-user>
+   Group=<service-group>
+   EnvironmentFile=<api-environment-file>
+   WorkingDirectory=<api-working-directory>
+   ExecStart=/usr/local/bin/voution-backup.sh
+   ```
+
+   ```ini
+   # /etc/systemd/system/voution-backup.timer
+   [Unit]
+   Description=Run Voution SQLite backup daily
+
+   [Timer]
+   OnCalendar=daily
+   Persistent=true
+
+   [Install]
+   WantedBy=timers.target
+   ```
+
+   Enable with `sudo systemctl daemon-reload && sudo systemctl enable --now voution-backup.timer` (or, if scheduling via cron instead of systemd, load a dedicated shell-compatible environment file inside `/usr/local/bin/voution-backup.sh` and schedule `/usr/local/bin/voution-backup.sh` in crontab so cron never parses `%` characters).
+2. **Off-host encrypted copy:** Sync the snapshot to encrypted off-host object storage (keeping `APP_ENCRYPTION_KEY` in a separate secret manager, never alongside the database dump). Retain at least 14 daily and 4 weekly snapshots.
+3. **Monthly restore drill:** Restore the latest snapshot into an isolated staging path (for example `/tmp/voution-restore-drill.sqlite`), verify `sqlite3 /tmp/voution-restore-drill.sqlite "PRAGMA integrity_check;"` returns `ok`, load the backup's matching `APP_ENCRYPTION_KEY` (and `APP_ENCRYPTION_KEY_PREVIOUS` if credentials in that snapshot were encrypted under a previous key), and run `SQLITE_DB_PATH=/tmp/voution-restore-drill.sqlite npx tsx scripts/vps-reencrypt-credentials.ts --verify-readable` against the restored copy (never production) before confirming user/brand/order row counts match expectations. (Use `--verify-only` instead when confirming key retirement so only the primary key is accepted.)
+4. **Standby Worker safety:** Keep `ENABLE_WORKER_CRON` unset (or `false`) on the standby Cloudflare Worker while `voution-api.service` is active so only one scheduler processes due posts. Optionally set a dedicated `MEDIA_UPLOAD_TOKEN_SECRET` (>= 24 chars) on both API and media services to isolate upload token signing from `MEDIA_SERVER_SECRET`.
+
 ## Rollback
 
 If readiness, sign-in, or the scheduler check fails, check schema and credential-format compatibility before switching checkouts against a retained database. Starting with the SEC-16 hashed-token release, workspace saves and newly issued verification/invitation flows store API tokens, pending email verification tokens, and invitations as `sha256:` hashes; readers on SEC-16+ releases accept both legacy plaintext and `sha256:` hashes, while pre-SEC-16 checkouts match raw tokens only and cannot authenticate or redeem hashed credentials. Roll back in-place against a retained database only to a target revision that already supports `sha256:` credential verification. If rolling back to a pre-SEC-16 revision, restore the consistent pre-upgrade SQLite backup taken in Release step 3 (preserving the current database for reconciliation first) and review orders and publishing receipts created after that backup before resuming the scheduler. Otherwise, return the service to the previous compatible checkout and its matching `APP_REVISION`, then restart and repeat the verification.

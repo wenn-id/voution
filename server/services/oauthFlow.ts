@@ -1,6 +1,6 @@
-import { fetchWithTimeout } from '../security/authGuard.js';
+import { fetchJsonWithTimeout, fetchWithTimeout } from '../security/authGuard.js';
 import { resolveBrandAccess } from '../security/brandAccess.js';
-import { randomToken, sha256Base64Url } from '../security/crypto.js';
+import { randomToken, sha256Base64Url, sha256Hex } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { mergeSyncedBrandState, syncSingleChannel } from './socialSync.js';
 import { importsMetric } from './metricCoverage.js';
@@ -481,10 +481,25 @@ export async function exchangeOAuthCallback(params: {
   let accessToken = '';
   let refreshToken: string | null = null;
   let expiresInSec: number | null = 3600;
-  let accountId = `${params.network}-${Date.now()}`;
-  let accountHandle = `@${params.network}_connected`;
+  let accountId = '';
+  let accountHandle = '';
   let initialFollowers: number | null = null;
   let googleAdsLoginCustomerId: string | null = null;
+  let metaGrantorUserId: string | null = null;
+
+  const resolveMetaGrantorId = async (userToken: string): Promise<string | null> => {
+    try {
+      const r = await fetchJsonWithTimeout<{ id?: string | number }>(
+        metaGraphUrl(`me?fields=id&access_token=${encodeURIComponent(userToken)}`, env)
+      );
+      if (!r.ok) return null;
+      const j = r.data;
+      const id = j?.id !== undefined && j?.id !== null ? String(j.id).trim() : '';
+      return id || null;
+    } catch {
+      return null;
+    }
+  };
 
   try {
     if (params.network === 'instagram' && isIgUnified) {
@@ -506,6 +521,7 @@ export async function exchangeOAuthCallback(params: {
       accessToken = tJson.access_token;
       // Business Integration System User Access Tokens (SUAT) do not expire when expires_in is omitted or 0.
       expiresInSec = typeof tJson.expires_in === 'number' && tJson.expires_in > 0 ? tJson.expires_in : null;
+      metaGrantorUserId = await resolveMetaGrantorId(accessToken);
 
       const assigned = await discoverUnifiedInstagramAccount(accessToken, env);
       if (assigned) {
@@ -612,6 +628,7 @@ export async function exchangeOAuthCallback(params: {
       }
       accessToken = tJson.access_token;
       expiresInSec = tJson.expires_in || 5184000;
+      metaGrantorUserId = await resolveMetaGrantorId(accessToken);
 
       if (params.network === 'metaAds') {
         const adRes = await fetchWithTimeout(
@@ -1051,6 +1068,16 @@ export async function exchangeOAuthCallback(params: {
     };
   }
 
+  if (!accountId.trim()) {
+    return {
+      error: `Could not verify the connected ${params.network} account identity. Reconnect and grant profile permissions.`,
+      popup: isPopup
+    };
+  }
+  if (!accountHandle.trim()) {
+    accountHandle = accountId;
+  }
+
   const nowIso = new Date().toISOString();
   const expiresAt =
     expiresInSec !== null && expiresInSec > 0 ? new Date(Date.now() + expiresInSec * 1000).toISOString() : null;
@@ -1091,6 +1118,11 @@ export async function exchangeOAuthCallback(params: {
         brand.connections[params.network].accountHandle = accountHandle;
         brand.connections[params.network].lastSync = nowIso;
         brand.connections[params.network].connectAttemptId = connectAttemptId;
+        if (['facebook', 'instagram', 'threads', 'metaAds'].includes(params.network)) {
+          // This is authoritative even when updating the legacy reverse index fails.
+          brand.connections[params.network].metaGrantorHash =
+            metaGrantorUserId ? await sha256Hex(metaGrantorUserId) : null;
+        }
         if (params.network === 'googleAds') {
           brand.googleAdsLoginCustomerId = googleAdsLoginCustomerId;
         }
@@ -1099,6 +1131,43 @@ export async function exchangeOAuthCallback(params: {
       { saveOptions: { upsertOAuthCredential: savedCred } }
     );
     if (!activation?.value) return;
+
+    if (
+      params.network === 'facebook' ||
+      params.network === 'instagram' ||
+      params.network === 'threads' ||
+      params.network === 'metaAds'
+    ) {
+      await params.repo
+        .updateGlobalMeta((metaDoc) => {
+          const prevGrantors = metaDoc.metaGrantorLinks ?? {};
+          const nextGrantors: NonNullable<typeof metaDoc.metaGrantorLinks> = {};
+          let changed = false;
+          for (const [grantorId, links] of Object.entries(prevGrantors)) {
+            const filtered = (links ?? []).filter(
+              (item) => !(item.blogId === stateRow.blogId && item.network === params.network)
+            );
+            if (filtered.length !== (links ?? []).length) changed = true;
+            if (filtered.length > 0) nextGrantors[grantorId] = filtered;
+          }
+          if (metaGrantorUserId) {
+            const list = [...(nextGrantors[metaGrantorUserId] ?? [])];
+            list.push({
+              userId: stateRow.userId,
+              blogId: stateRow.blogId,
+              network: params.network,
+              accountId,
+              updatedAt: nowIso
+            });
+            nextGrantors[metaGrantorUserId] = list;
+            changed = true;
+          }
+          if (!changed) return { save: false, value: false };
+          metaDoc.metaGrantorLinks = nextGrantors;
+          return { save: true, value: true };
+        })
+        .catch(() => undefined);
+    }
 
     // Provider requests and inventory writes must not repeat on workspace conflicts.
     const scratch = structuredClone(activation.user.workspace);
@@ -1154,6 +1223,7 @@ export async function verifyAndConnectRealChannel(params: {
   const rawToken = (params.accessToken || '').trim();
   const rawHandle = (params.handle || '').trim();
   const rawAccountId = (params.accountId || '').trim();
+
   const nowIso = new Date().toISOString();
 
   let verifiedAccountId = rawAccountId;
@@ -1322,7 +1392,7 @@ export async function verifyAndConnectRealChannel(params: {
         }
         verifiedAccountId = ch.id;
         verifiedHandle = ch.snippet?.customUrl || ch.snippet?.title || rawHandle;
-        storedToken = `apikey:${apiKey}`;
+        storedToken = rawToken.startsWith('AIza') ? `apikey:${apiKey}` : 'apikey:platform';
         authMode = 'api_key';
         initialFollowers = returnedNumber(ch.statistics?.subscriberCount) ?? null;
       } else if (rawToken) {
