@@ -413,13 +413,17 @@ async function runChannelImport(params: {
       // attempts behind untouched days so one missing field cannot starve the backfill.
       const IG_DAY_TOTAL_BUDGET = 6;
       const ledger = igSnap.totals;
-      const views = (d: string) => ledger[`day:${d}`];
-      const interactions = (d: string) => ledger[`interactions:${d}`] ?? (views(d)?.metric.includes('total_interactions') ? views(d) : undefined);
-      const candidates = [...new Set([...reachBuckets.keys(),
+      const dailyAccountId = currentAccountId ?? (cred.accountId?.trim() || undefined);
+      const accountTotal = (key: string) =>
+        dailyAccountId && ledger[key]?.accountId === dailyAccountId ? ledger[key] : undefined;
+      const views = (d: string) => accountTotal(`day:${d}`);
+      const interactions = (d: string) => accountTotal(`interactions:${d}`) ??
+        (views(d)?.metric.includes('total_interactions') ? views(d) : undefined);
+      const recent = [shiftIsoDate(pacificToday, -1), shiftIsoDate(pacificToday, -2)];
+      const candidates = [...new Set([...recent, ...reachBuckets.keys(),
         ...(igSnap.instagramDaily?.pendingViews ?? []), ...(igSnap.instagramDaily?.pendingInteractions ?? [])])]
         .filter(d => d >= shiftIsoDate(pacificToday, -28) && d < pacificToday).sort().reverse();
       const missing = (d: string) => !views(d) || !interactions(d);
-      const recent = candidates.filter(d => d >= shiftIsoDate(pacificToday, -2));
       const backlog = candidates.filter(d => !recent.includes(d) && missing(d))
         .sort((a,b) => (igSnap.instagramDaily?.attempts?.[a] ?? '').localeCompare(igSnap.instagramDaily?.attempts?.[b] ?? ''));
       const pendingDays = [...recent, ...backlog].slice(0, IG_DAY_TOTAL_BUDGET);
@@ -436,7 +440,7 @@ async function runChannelImport(params: {
         });
         const interval = {
           kind: 'range_total' as const, intervalStart: row.bounds.sinceIso, intervalEnd: row.bounds.untilExclusiveIso,
-          accountId: currentAccountId, observedAt: nowIso
+          accountId: dailyAccountId, observedAt: nowIso
         };
         if (row.interactions !== null) recordMetricTotal(igSnap, `interactions:${row.d}`, {
           ...interval, metric: 'insights.total_interactions', value: row.interactions, unit: 'interactions'

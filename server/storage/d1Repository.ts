@@ -3,6 +3,7 @@ import {
   markInventoryIncomplete,
   mergePostRowPair,
   postInstant,
+  postLocalDate,
   postInventoryKeyOf,
   providerPostIdOf
 } from '../services/postInventory.js';
@@ -66,6 +67,7 @@ import {
   type PendingFlowDeliveryRow,
   type PlatformGlobalMeta,
   type PlatformRepository,
+  type PostInventoryDepth,
   type PruneSummary,
   type RateLimitResult,
   type RealtimeAggregation,
@@ -4104,6 +4106,40 @@ export class D1PlatformRepository implements PlatformRepository {
     if (writeStmts.length > 0) {
       await this.withPostInventoryTable(() => this.db.batch(writeStmts));
     }
+  }
+
+  async postInventoryDepth(blogId: number, network?: NetworkKey) {
+    await this.ensureReady();
+    const result = await this.withPostInventoryTable(() =>
+      this.db.prepare(`SELECT network, account_id AS accountId, MIN(published_time) AS oldest, COUNT(*) AS count
+        FROM post_inventory WHERE blog_id = ? ${network ? 'AND network = ?' : ''}
+        GROUP BY network, account_id`)
+        .bind(...(network ? [blogId, network] : [blogId])).all<PostInventoryDepth>()
+    );
+    return result.results;
+  }
+
+  async earliestStoryDay(blogId: number, network: NetworkKey, timezone: string, accountId?: string) {
+    await this.ensureReady();
+    // Date-only legacy posts keep their calendar day. Compare the two minima in brand time.
+    const result = await this.withPostInventoryTable(() =>
+      this.db.prepare(`SELECT MIN(published_time) AS oldest, json_extract(post, '$.publishedTime') IS NOT NULL AS timed
+        FROM (
+          SELECT published_time, CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END AS post
+          FROM post_inventory WHERE blog_id = ? AND network = ?
+            AND (? IS NULL OR account_id IS NULL OR account_id = '' OR account_id = ?)
+        ) WHERE json_extract(post, '$.id') IS NOT NULL AND (
+          json_extract(post, '$.contentKind') = 'story' OR (
+            COALESCE(json_extract(post, '$.contentKind'), '') = ''
+            AND COALESCE(json_extract(post, '$.collaboratorHandle'), '') = ''
+            AND (json_extract(post, '$.format') LIKE '%story%' OR json_extract(post, '$.format') LIKE '%stories%')
+          )
+        ) GROUP BY timed`)
+        .bind(blogId, network, accountId || null, accountId || null).all<{ oldest: string; timed: number }>()
+    );
+    return result.results.map(({ oldest, timed }) =>
+      postLocalDate({ publishedAt: oldest, publishedTime: timed ? oldest : undefined }, timezone)
+    ).sort()[0] ?? null;
   }
 
   async listPostInventory(

@@ -1,5 +1,5 @@
 import { checkpoint, dueCheckpoint } from './analyticsEvidence.js';
-import type { PlatformRepository, BeeloftDatabase, Brand, EvolutionPostRow, NetworkKey, PostDeliveryResult, PostInventoryState } from '../types.js';
+import type { PostInventoryDepth, PlatformRepository, BeeloftDatabase, Brand, EvolutionPostRow, NetworkKey, PostDeliveryResult, PostInventoryState } from '../types.js';
 import { connectedAccountKey, UNATTRIBUTED_ACCOUNT } from './metricAccounts.js';
 import { getNetworkSnapshot } from './metricSnapshots.js';
 import { buildUnmeasuredPostRow } from './postMetrics.js';
@@ -88,6 +88,8 @@ export function normalizeObservedPostRows(
 }
 
 // Retrieval errors travel with this request's rows, independently of the provider sync cursor.
+// Keep table-wide depth independent of the date filter and workspace merge.
+const tableDepth = new WeakMap<EvolutionPostRow[], PostInventoryDepth[]>();
 const incompleteReads = new WeakMap<EvolutionPostRow[], Set<NetworkKey>>();
 export function markInventoryIncomplete(rows: EvolutionPostRow[], network: NetworkKey): void {
   const networks = incompleteReads.get(rows) ?? new Set<NetworkKey>();
@@ -111,6 +113,7 @@ export async function readPostWindow(repo: PlatformRepository, brand: Brand, dat
     return day >= first && day <= last;
   });
   for (const net of incompleteReads.get(rows) ?? []) markInventoryIncomplete(selected, net);
+  tableDepth.set(selected, await repo.postInventoryDepth(brand.blogId, network));
   return selected;
 }
 
@@ -269,6 +272,8 @@ export function premergePostInventory(
   const merged = mergePostInventoryRows(workspaceRows, tableRows);
   const snapshot = merged === workspaceRows ? merged.slice() : merged;
   for (const net of (tableRows && incompleteReads.get(tableRows)) ?? []) markInventoryIncomplete(snapshot, net);
+  const depth = tableRows && tableDepth.get(tableRows);
+  if (depth) tableDepth.set(snapshot, depth);
   PREMERGED_INVENTORY.add(snapshot);
   return snapshot;
 }
@@ -697,12 +702,16 @@ export function describePostInventoryCoverage(
     if (state.retainedFrom) {
       // Dedicated post_inventory rows survive workspace JSON trimming; only enforce retainedFrom
       // when the dedicated table does not hold rows beyond the trimmed workspace slice.
-      const tableCount = extraPosts
-        ? extraPosts.filter((r) => r.blogId === brand.blogId && r.network === network).length
-        : 0;
-      const wsCount = workspace.topPosts.filter((r) => r.blogId === brand.blogId && r.network === network).length;
-      if (tableCount <= wsCount && !extraPosts?.some(row => row.blogId === brand.blogId &&
-          row.network === network && postInstant(row) < state.retainedFrom!)) bounds.push(state.retainedFrom);
+      const retainedFrom = state.retainedFrom;
+      const active = accountId ?? connectedAccountKey(brand, network);
+      const matches = (row: { network: NetworkKey; accountId?: string | null }) =>
+        row.network === network && (!active || !row.accountId || row.accountId === active);
+      const inScope = (row: EvolutionPostRow) => row.blogId === brand.blogId && matches(row);
+      const depth = extraPosts && tableDepth.get(extraPosts)?.filter(matches);
+      const rows = depth ? [] : (extraPosts ?? []).filter(inScope);
+      const tableCount = depth?.reduce((sum, entry) => sum + entry.count, 0) ?? rows.length;
+      const hasOlder = depth?.some(entry => entry.oldest < retainedFrom) ?? rows.some(row => postInstant(row) < retainedFrom);
+      if (!hasOlder && tableCount <= workspace.topPosts.filter(inScope).length) bounds.push(retainedFrom);
     }
     if (bounds.length === 0) {
       out.push({ network, status: 'complete', coveredFrom: null });

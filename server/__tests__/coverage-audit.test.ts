@@ -279,16 +279,16 @@ it('A18 | Instagram retries partial days', async () => {
     }
     return Response.json({ data: [] });
   });
-  expect(await f.sync()).toContain('1 pending');
+  expect(await f.sync()).toContain('2 pending');
   await f.save();
   const notice = (await f.deep(yesterday, yesterday)).coverageNotice;
-  expect(notice).toContain('0 missing views, 1 missing interactions');
+  expect(notice).toContain('0 missing views, 2 missing interactions');
   expect(notice).toContain('6 completed days');
   expect(notice).toContain('84 days');
   expect(notice).toContain('90 days');
   second = true;
   expect(await f.sync()).toContain('0 pending');
-  expect(count).toBe(2);
+  expect(count).toBe(4);
   const m = await f.metrics(yesterday, yesterday);
   expect([m.impressions, m.interactions]).toEqual([500, 30]);
   second = false;
@@ -300,7 +300,7 @@ it('A18 | Instagram retries partial days', async () => {
 it('A19 | Spring clock change uses 23 hours under the Pacific provider calendar', async () => {
   const f = await setup();
   vi.setSystemTime(Date.parse('2026-03-09T15:00:00Z'));
-  let start = '';
+  const intervals: string[][] = [];
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
     const u = new URL(String(input));
     if (u.searchParams.get('fields')?.startsWith('followers_count'))
@@ -310,13 +310,16 @@ it('A19 | Spring clock change uses 23 hours under the Pacific provider calendar'
         data: [{ name: 'reach', values: [{ value: 100, end_time: '2026-03-09T07:00:00Z' }] }]
       });
     if (u.searchParams.get('metric') === 'views,total_interactions') {
-      start = new Date(Number(u.searchParams.get('since')) * 1000).toISOString();
+      intervals.push(['since', 'until'].map(key => new Date(Number(u.searchParams.get(key)) * 1000).toISOString()));
       return Response.json({ data: [{ name: 'views', total_value: { value: 200 } }] });
     }
     return Response.json({ data: [] });
   });
   await f.sync();
-  expect(start).toBe('2026-03-08T08:00:00.000Z');
+  expect(intervals).toEqual([
+    ['2026-03-08T08:00:00.000Z', '2026-03-09T07:00:00.000Z'],
+    ['2026-03-07T08:00:00.000Z', '2026-03-08T08:00:00.000Z']
+  ]);
 });
 
 it('A2/A3 | measured zeros qualify once per account and completed day', async () => {
@@ -418,7 +421,7 @@ it('A19 | fall clock change uses a 25-hour Pacific day', async () => {
     return Response.json({ data: [] });
   });
   await f.sync();
-  expect(durations).toEqual([25]);
+  expect(durations).toEqual([25, 24]);
 });
 
 it('Breakouts and topics | remove the candidate, retain zeros and compare medians in matching cohorts', async () => {

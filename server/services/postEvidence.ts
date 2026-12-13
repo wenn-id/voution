@@ -66,6 +66,7 @@ export function peerEvidence(rows: EvolutionPostRow[], unit: ScoreUnit) {
     }
   }
   function lift(topic: EvolutionPostRow[]) {
+    if (topic.length < 3) return null;
     const members = new Set(topic);
     const keys = new Set(topic.map((r) => membership.get(r)));
     const lifts: number[] = [];

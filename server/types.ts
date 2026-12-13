@@ -2170,7 +2170,16 @@ export interface UserHydrationOptions {
   chunks?: 'all' | 'none' | ChunkedCollectionKey[];
 }
 
+export interface PostInventoryDepth {
+  network: NetworkKey;
+  accountId: string | null;
+  oldest: string;
+  count: number;
+}
+
 export interface PlatformRepository {
+  postInventoryDepth(blogId: number, network?: NetworkKey): Promise<PostInventoryDepth[]>;
+  earliestStoryDay(blogId: number, network: NetworkKey, timezone: string, accountId?: string): Promise<string | null>;
   readonly driver: 'd1' | 'local-file' | 'memory';
   ensureReady(): Promise<void>;
   countUsers(): Promise<number>;

@@ -637,6 +637,7 @@ export async function buildEvolutionDeepDive(params: {
 
   let archivedStoriesSince: string | null = null;
   if (supportsStories || storyRows.length > 0) {
+    archivedStoriesSince = await repo.earliestStoryDay(brand.blogId, network, timeZone, activeAccountId);
     const storyCandidates = [
       ...(postInventory ?? []),
       ...workspace.topPosts.filter((r) => r.blogId === brand.blogId && r.network === network)
