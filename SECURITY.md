@@ -1,5 +1,7 @@
 # Security Policy
 
+If you suspect a vulnerability, [report it privately](#reporting-a-vulnerability). For ordinary bugs, see [Contributing](./CONTRIBUTING.md).
+
 ## Supported Versions
 
 Security fixes track the `main` branch and are deployed to the primary Oracle VPS runtime (`voution-api.service` + `voutio-media.service`, Node 22 + SQLite) and synced to the standby Cloudflare Workers + D1 deployment.
@@ -27,8 +29,11 @@ Security fixes track the `main` branch and are deployed to the primary Oracle VP
 
 Please **do not** open a public GitHub issue for security vulnerabilities.
 
-Instead:
+Redact tokens, cookies, customer data and credentials from logs and screenshots. Include the affected commit or deployment, steps to reproduce with synthetic data, and the impact.
+
+Choose either channel below.
+
 1. Use GitHub **Private Vulnerability Reporting** under the **Security** tab of `wenn-id/voution` (if enabled), or
-2. Contact `support@voution.com` with reproduction steps, affected endpoint/file, and impact assessment.
+2. Email [support@voution.com](mailto:support@voution.com).
 
 We aim to acknowledge reports within 48 hours and deploy fixes as quickly as verified.

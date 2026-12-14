@@ -3,6 +3,11 @@
 All notable changes shipped to **Voution** are documented here.
 A public web view is also served at `https://voution.com/changelog`.
 
+## Unreleased
+
+- Adopt the MIT License for Voution and welcome external pull requests under the same license.
+- Document local setup, the MCP draft workflow and private security reporting.
+
 ## 2026-12-12 - Security Audit Remediation, CI Guards & Low/Info Hardening
 - **Security & Auth Hardening:** Enforced human browser-session approval for API-token scheduled publishing, team management, review task decisions, and external alert destinations; hashed stored API/verification/invitation tokens (`sha256:`); added versioned PBKDF2-SHA256 markers with 10-128 character password policy, dummy-hash timing equalization, TOTP time-step replay protection, 48h verification token expiry, `POST /api/v2/auth/logout-all`, production loopback CORS/Origin blocking, and Meta deauthorize/data-deletion `signed_request` callbacks.
 - **MCP & Webhook Hardening:** Bound MCP OAuth 2.1 access tokens to `<origin>/mcp`, labeled third-party MCP tool outputs as untrusted data, validated approval assignees against the active brand roster, added input length caps and generic MCP internal error responses, required raw request bodies on Meta and Stripe webhooks, and added refund/chargeback/dispute downgrade handling in billing.

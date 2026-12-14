@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "AI-ready multi-platform social analytics, 11-channel publishing, and 6-gate human-approved Remote MCP (Oracle VPS primary with Cloudflare Edge standby)",
   "homepage": "https://voution.com",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/wenn-id/voution.git"
