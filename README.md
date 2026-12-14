@@ -8,9 +8,13 @@
 
 # Voution
 
-> **Run social media with AI. Publish only what you approve.**
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-Multi-tenant social media analytics, **11-platform live publishing**, self-hosted VPS / Cloudflare R2 chunked multipart media, 3D real-time web telemetry, Unified Inbox, SmartLinks (`/bio/:slug`), binary PDF/CSV reporting, and a **Remote MCP + OpenAPI 3.1 AI Agent Connector** protected by **6-gate SHA-256 human-in-the-loop approval** (running on Oracle VPS primary with Cloudflare Edge standby).
+**Open-source social media management for people and AI agents.**
+
+Plan posts, publish to 11 platforms and compare results across accounts. AI agents can use MCP or OpenAPI to analyze performance and prepare drafts. A person reviews the exact revision before it can go live.
+
+[Run locally](#local-development--verification) · [Connect an AI agent](#try-the-mcp-connector) · [Contribute](./CONTRIBUTING.md) · [Report a vulnerability](./SECURITY.md#reporting-a-vulnerability)
 
 - **Live Production App:** [voution.com](https://voution.com)
 - **Public API & MCP Docs:** [voution.com/docs](https://voution.com/docs)
@@ -69,7 +73,21 @@ Missing payment values leave revenue and ROAS unavailable. Only spend with repor
 
 ---
 
-## Pricing Tiers (Dual Currency USD / IDR)
+## Try the MCP connector
+
+Connect a compatible MCP client to `https://voution.com/mcp` using the [connector guide](./plugins/voution/README.md). Authorize a test brand with read access for analytics. Start with a read-only request.
+
+> Summarize the last seven days for my test brand. Separate paid and organic results, flag missing metrics and suggest three ideas for next week.
+
+With draft permissions, try a second request.
+
+> Turn the first idea into an Instagram caption and a LinkedIn post. Save both as drafts. Do not schedule or publish them.
+
+Review the drafts in Voution. Editing a post changes the revision and requires a new approval before publishing.
+
+## Hosted plans at Voution.com
+
+The prices below apply to the managed service. The [MIT License](./LICENSE) covers the repository code. Running your own instance requires your own infrastructure and provider credentials.
 
 | Internal Plan Key | Display Tier | USD / mo (Stripe) | IDR / mo (Midtrans) | Brand Limit | Monthly Posts |
 |---|---|---|---|---|---|
@@ -93,19 +111,36 @@ Missing payment values leave revenue and ROAS unavailable. Only spend with repor
 
 ## Local Development & Verification
 
-```bash
+Use Node.js 22 (latest patch) and npm. In a fresh checkout, start the API and web app together.
+
+```sh
+git clone https://github.com/wenn-id/voution.git
+cd voution
 npm ci
-npm run dev          # Fastify API + Vite dev server
+npm run dev
+```
+
+Open [the local web app](http://127.0.0.1:5173). Vite proxies `/api/` to Fastify on port 4000. Without `SQLITE_DB_PATH`, local development uses plaintext file storage. Use synthetic data and keep live credentials out of this setup.
+
+Run these checks from a second terminal in the repository root.
+
+```bash
 npm run build        # vue-tsc + VPS server tsc + Vite production SPA build
 npm test             # Full backend Vitest suite (SQLite/D1, OAuth, billing, MCP, publishing, media)
 npm run test:ui      # Frontend jsdom UI test suite with coverage threshold
 ```
 
-## Release to production
+## Self-hosting
+
+For a persistent Node deployment, set `SQLITE_DB_PATH` to a writable database path outside your checkout and supply a stable, private `APP_ENCRYPTION_KEY` via the service environment. Back up the database and key separately. Configure provider credentials and callbacks for your own domain. Run only one scheduler against the same workspace data.
+
+The runbooks below describe Voution’s infrastructure. Substitute your own domains, service names and provider resources before deploying.
+
+### Release to production
 
 The primary deployment uses Node and SQLite on the VPS. Follow the [VPS release and rollback runbook](./docs/VPS_RELEASE.md) and verify the public revision and a completed scheduler tick.
 
-## Deploy the standby Cloudflare Worker
+### Deploy the standby Cloudflare Worker
 
 ```bash
 npx wrangler login
@@ -119,6 +154,10 @@ npm run cf:deploy
 - Security policy & vulnerability disclosure: [SECURITY.md](./SECURITY.md)
 - Release history: [CHANGELOG.md](./CHANGELOG.md)
 
+## Contributing
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for the development workflow, testing and pull request guidelines. Please [report vulnerabilities privately](./SECURITY.md#reporting-a-vulnerability).
+
 ## License
 
-Copyright (c) 2026 Voution (`wenn-id`). All Rights Reserved. See [LICENSE](./LICENSE).
+Copyright (c) 2026 Voution (wenn-id). Released under the [MIT License](./LICENSE).

@@ -1,27 +1,27 @@
 # Contributing to Voution
 
-Voution is proprietary software licensed under **All Rights Reserved** (see [LICENSE](./LICENSE)).
+We welcome bug reports, documentation fixes, tests and pull requests. Voution uses the [MIT License](./LICENSE). By submitting a contribution, you agree to make it available under that license. Please only submit work you have the right to share.
 
-## External Contributions & Licensing Policy
+## Before you start
 
-This repository is source-available for transparency and security auditing, not open-source licensed for general redistribution. **Unsolicited external pull requests are not accepted** unless you have prior written maintainer approval and execute a Contributor License Agreement (CLA) assigning rights to the copyright holder. Non-security bug reports are welcome via GitHub Issues. Security vulnerabilities must be reported privately via the channels in [SECURITY.md](./SECURITY.md) (never open a public GitHub issue for security reports).
+- For a bug, [open an issue](https://github.com/wenn-id/voution/issues/new/choose) with steps to reproduce, expected and observed behavior, and the affected runtime or provider. Replace customer data with examples.
+- For a larger feature, consider opening a discussion in an issue first so we can agree on scope.
+- For vulnerabilities, follow the [private reporting instructions](./SECURITY.md#reporting-a-vulnerability). Keep sensitive details out of public issues and pull requests.
 
-## Maintainer Development Workflow
+## Your first pull request
 
-1. Install dependencies (Node.js 22 recommended):
-   ```bash
-   npm ci
-   ```
-2. Start local Fastify API + Vite dev server:
-   ```bash
-   npm run dev
-   ```
-3. Run verification checks before opening any pull request:
-   ```bash
-   npm run build
-   npm test
-   npm run test:ui
-   ```
+1. Fork the repository, clone your fork and create a branch from `main`.
+2. Follow the [local setup guide](./README.md#local-development--verification). Use test workspaces and synthetic data.
+3. Keep the change focused. For a bug fix, include a regression test that fails before the fix and passes afterwards.
+4. Run the relevant checks below. In the PR, explain the change, link any issue, and list the checks you ran or skipped. Include redacted screenshots for UI changes.
+
+```sh
+npm test
+npm run test:ui
+npm run build
+```
+
+For faster iteration on MCP behavior, run a single suite with `npm test -- server/__tests__/hardening-and-mcp.test.ts`.
 
 ## Engineering Standards
 
