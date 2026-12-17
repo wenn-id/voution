@@ -1236,6 +1236,15 @@ export type FlowTriggerType =
 
 export type FlowDelayPreset = 'instant' | 'casual' | 'human' | 'relaxed';
 
+export type FlowKeywordMatchMode = 'contains' | 'word' | 'exact';
+
+export type FlowPostScope = 'any' | 'specific';
+
+export interface FlowDmButton {
+  title: string;
+  url: string;
+}
+
 export interface AutomationFlow {
   id: string;
   blogId: number;
@@ -1243,15 +1252,27 @@ export interface AutomationFlow {
   network: 'instagram' | 'tiktok' | 'facebook';
   triggerType?: FlowTriggerType;
   commentTrigger: 'all' | 'withKeywords';
+  keywordMatchMode?: FlowKeywordMatchMode;
   keywords: string[];
+  excludeKeywords?: string[];
+  postScope?: FlowPostScope;
+  targetPostIds?: string[];
   publicReplies: string[];
   dmText: string;
+  dmButtons?: FlowDmButton[];
+  openingDmEnabled?: boolean;
+  openingDmText?: string;
+  openingButtonText?: string;
   followUpText: string;
   buttonText: string;
   buttonUrl: string;
   requireFollow?: boolean;
   followPromptText?: string;
   delayPreset?: FlowDelayPreset;
+  dedupePerUserPerPost?: boolean;
+  cooldownMinutes?: number;
+  /** Bounded map of "${senderId}:${postKey}" -> last sent ISO timestamp for per-user dedup/cooldown. */
+  sentTracker?: Record<string, string>;
   autoHideSpam?: boolean;
   spamKeywords?: string[];
   autoLikeComment?: boolean;
@@ -1290,11 +1311,28 @@ export interface FlowTemplate {
   name: string;
   description: string;
   network: 'instagram' | 'tiktok' | 'facebook';
+  triggerType?: FlowTriggerType;
   commentTrigger: 'all' | 'withKeywords';
+  keywordMatchMode?: FlowKeywordMatchMode;
+  postScope?: FlowPostScope;
   keywords: string[];
+  excludeKeywords?: string[];
   publicReplies: string[];
   dmText: string;
+  dmButtons?: FlowDmButton[];
+  openingDmEnabled?: boolean;
+  openingDmText?: string;
+  openingButtonText?: string;
   buttonText: string;
+  requireFollow?: boolean;
+  followPromptText?: string;
+  delayPreset?: FlowDelayPreset;
+  dedupePerUserPerPost?: boolean;
+  cooldownMinutes?: number;
+  autoHideSpam?: boolean;
+  spamKeywords?: string[];
+  autoLikeComment?: boolean;
+  sendPublicReply?: boolean;
 }
 
 export interface ReviewTask {

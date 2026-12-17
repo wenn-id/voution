@@ -4473,6 +4473,10 @@ watch(() => route.path, (p) => {
 });
 
 watch(activeTab, (tab) => {
+  if (tab === 'flows') {
+    router.push('/automations');
+    return;
+  }
   const target = tab === 'calendar' ? '/planner' : `/planner/${tab}`;
   if (route.path !== target) {
     router.replace({ path: target, query: route.query });

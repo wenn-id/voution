@@ -4,6 +4,7 @@ import { fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha256Hex, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { isFeatureEnabledForAccount } from './featureFlags.js';
+import { decodeFlowDmPayload, type DecodedFlowDmPayload } from './flowEngine.js';
 import {
   extractVpsMediaIdFromUrl,
   readMediaObject,
@@ -2687,6 +2688,65 @@ function buildMetaMessagingRecipient(params: {
   return { recipient: { id: params.recipientId } };
 }
 
+function buildMetaMessagePayload(
+  network: 'instagram' | 'facebook',
+  decoded: DecodedFlowDmPayload,
+  idempotencyKey?: string
+): Record<string, unknown> {
+  const metaPart = idempotencyKey ? { metadata: idempotencyKey } : {};
+  if (decoded.buttons.length > 0) {
+    const webButtons = decoded.buttons.slice(0, 3).map((b) => ({
+      type: 'web_url',
+      url: b.url,
+      title: b.title.slice(0, 20)
+    }));
+    if (network === 'facebook') {
+      return {
+        attachment: {
+          type: 'template',
+          payload: {
+            template_type: 'button',
+            text: decoded.text.slice(0, 640),
+            buttons: webButtons
+          }
+        },
+        ...metaPart
+      };
+    }
+    return {
+      attachment: {
+        type: 'template',
+        payload: {
+          template_type: 'generic',
+          elements: [
+            {
+              title: decoded.text.slice(0, 80) || 'Open link',
+              ...(decoded.text.length > 80 ? { subtitle: decoded.text.slice(80, 160) } : {}),
+              buttons: webButtons
+            }
+          ]
+        }
+      },
+      ...metaPart
+    };
+  }
+  if (decoded.quickReplies.length > 0) {
+    return {
+      text: decoded.text.slice(0, 1000),
+      quick_replies: decoded.quickReplies.slice(0, 13).map((q) => ({
+        content_type: 'text',
+        title: q.title.slice(0, 20),
+        payload: q.payload
+      })),
+      ...metaPart
+    };
+  }
+  return {
+    text: decoded.text,
+    ...metaPart
+  };
+}
+
 export async function dispatchOutboundSocialReply(params: {
   repo: PlatformRepository;
   env?: EdgeEnv;
@@ -2763,24 +2823,39 @@ export async function dispatchOutboundSocialReply(params: {
       if ('error' in target) {
         return { status: 'FAILED', detail: target.error, noDispatch: true };
       }
-      requestDispatched = true;
-      const res = await fetchWithTimeout(`${graphBase}/${targetNode}/messages`, {
-        method: 'POST',
-        headers: jsonHeaders,
-        body: JSON.stringify({
-          recipient: target.recipient,
-          message: {
-            text: params.text,
-            ...(params.idempotencyKey ? { metadata: params.idempotencyKey } : {})
-          },
-          access_token: rawToken
-        })
-      });
-      const body = (await res.json().catch(() => ({}))) as {
-        message_id?: string;
-        id?: string;
-        error?: { message?: string };
+      const decodedDm = decodeFlowDmPayload(params.text);
+      const sendIgMessage = async (messageObj: Record<string, unknown>) => {
+        const resp = await fetchWithTimeout(`${graphBase}/${targetNode}/messages`, {
+          method: 'POST',
+          headers: jsonHeaders,
+          body: JSON.stringify({
+            recipient: target.recipient,
+            message: messageObj,
+            access_token: rawToken
+          })
+        });
+        const respBody = (await resp.json().catch(() => ({}))) as {
+          message_id?: string;
+          id?: string;
+          error?: { message?: string };
+        };
+        return { resp, respBody };
       };
+      requestDispatched = true;
+      let { resp: res, respBody: body } = await sendIgMessage(
+        buildMetaMessagePayload('instagram', decodedDm, params.idempotencyKey)
+      );
+      let usedFallbackText = false;
+      if (!res.ok && decodedDm.structured && res.status >= 400 && res.status < 500) {
+        // Fallback to plain text + URL when Meta rejects rich template/quick_replies on a private reply.
+        const fallback = await sendIgMessage({
+          text: decodedDm.displayText,
+          ...(params.idempotencyKey ? { metadata: params.idempotencyKey } : {})
+        });
+        res = fallback.resp;
+        body = fallback.respBody;
+        usedFallbackText = true;
+      }
       if (!res.ok) {
         return {
           status: 'FAILED',
@@ -2790,7 +2865,11 @@ export async function dispatchOutboundSocialReply(params: {
       return {
         status: 'SENT',
         providerMessageId: body.message_id || body.id,
-        detail: 'Delivered via Instagram Messaging API'
+        detail: usedFallbackText
+          ? 'Delivered via Instagram Messaging API (text fallback)'
+          : decodedDm.structured
+            ? 'Delivered via Instagram Messaging API (interactive card)'
+            : 'Delivered via Instagram Messaging API'
       };
     }
 
@@ -2826,27 +2905,41 @@ export async function dispatchOutboundSocialReply(params: {
       if ('error' in target) {
         return { status: 'FAILED', detail: target.error, noDispatch: true };
       }
-      requestDispatched = true;
-      const res = await fetchWithTimeout(
-        metaGraphUrl(`${encodeURIComponent(cred.accountId)}/messages`, params.env),
-        {
-          method: 'POST',
-          headers: jsonHeaders,
-          body: JSON.stringify({
-            recipient: target.recipient,
-            message: {
-              text: params.text,
-              ...(params.idempotencyKey ? { metadata: params.idempotencyKey } : {})
-            },
-            access_token: cred.accessToken
-          })
-        }
-      );
-      const body = (await res.json().catch(() => ({}))) as {
-        message_id?: string;
-        id?: string;
-        error?: { message?: string };
+      const decodedDm = decodeFlowDmPayload(params.text);
+      const sendFbMessage = async (messageObj: Record<string, unknown>) => {
+        const resp = await fetchWithTimeout(
+          metaGraphUrl(`${encodeURIComponent(cred.accountId!)}/messages`, params.env),
+          {
+            method: 'POST',
+            headers: jsonHeaders,
+            body: JSON.stringify({
+              recipient: target.recipient,
+              message: messageObj,
+              access_token: cred.accessToken
+            })
+          }
+        );
+        const respBody = (await resp.json().catch(() => ({}))) as {
+          message_id?: string;
+          id?: string;
+          error?: { message?: string };
+        };
+        return { resp, respBody };
       };
+      requestDispatched = true;
+      let { resp: res, respBody: body } = await sendFbMessage(
+        buildMetaMessagePayload('facebook', decodedDm, params.idempotencyKey)
+      );
+      let usedFallbackText = false;
+      if (!res.ok && decodedDm.structured && res.status >= 400 && res.status < 500) {
+        const fallback = await sendFbMessage({
+          text: decodedDm.displayText,
+          ...(params.idempotencyKey ? { metadata: params.idempotencyKey } : {})
+        });
+        res = fallback.resp;
+        body = fallback.respBody;
+        usedFallbackText = true;
+      }
       if (!res.ok) {
         return {
           status: 'FAILED',
@@ -2856,7 +2949,11 @@ export async function dispatchOutboundSocialReply(params: {
       return {
         status: 'SENT',
         providerMessageId: body.message_id || body.id,
-        detail: 'Delivered via Facebook Messenger API'
+        detail: usedFallbackText
+          ? 'Delivered via Facebook Messenger API (text fallback)'
+          : decodedDm.structured
+            ? 'Delivered via Facebook Messenger API (interactive card)'
+            : 'Delivered via Facebook Messenger API'
       };
     }
 
@@ -2910,6 +3007,7 @@ async function appendFlowDeliveryReceiptToWorkspace(params: {
   const keyDigest = await sha256Hex(delivery.deliveryKey);
   const msgId = `fmsg-${keyDigest}`;
   const execId = `fex-${keyDigest}`;
+  const decodedDm = decodeFlowDmPayload(delivery.dmPayload);
   await runAtomicUserMutation(params.repo, delivery.userId, (fresh) => {
     const fl = fresh.workspace.flows.find((item) => item.id === delivery.flowId);
     const thread = fresh.workspace.inboxThreads.find((t) => t.id === delivery.threadId);
@@ -2919,7 +3017,7 @@ async function appendFlowDeliveryReceiptToWorkspace(params: {
       fl.executions.unshift({
         id: execId,
         triggeredBy: `${delivery.contactHandle}: "${delivery.triggerText.slice(0, 60)}"`,
-        actionTaken: `Sent DM "${fl.dmText.slice(0, 50)}" (${deliveryDetail})`,
+        actionTaken: `Sent DM "${(decodedDm.text || fl.dmText).slice(0, 50)}" (${deliveryDetail})`,
         status: 'SUCCESS',
         timestamp: sentAt
       });
@@ -2936,7 +3034,7 @@ async function appendFlowDeliveryReceiptToWorkspace(params: {
         id: msgId,
         sender: 'operator',
         authorName: 'Automation Flow',
-        text: delivery.dmPayload,
+        text: decodedDm.displayText,
         sentAt,
         deliveryStatus: 'SENT',
         externalMessageId: providerMessageId ?? undefined,

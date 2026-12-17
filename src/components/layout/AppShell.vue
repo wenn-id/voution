@@ -340,6 +340,7 @@ const navItems = [
   { label: 'Analytics', to: '/evolution/brandSummary', matchPrefix: '/evolution' },
   { label: 'Reports', to: '/reporting', matchPrefix: '/reporting' },
   { label: 'Inbox', to: '/inbox', matchPrefix: '/inbox' },
+  { label: 'Automations', to: '/automations', matchPrefix: '/automations' },
   { label: 'Planning', to: '/planner', matchPrefix: '/planner' },
   { label: 'SmartLinks', to: '/smartlink', matchPrefix: '/smartlink' },
   { label: 'Ads', to: '/advertising/campaigns', matchPrefix: '/advertising' }

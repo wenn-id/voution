@@ -68,10 +68,14 @@ import {
   verifyMultipartUploadToken
 } from '../services/media.js';
 import {
+  checkInstagramFollowerStatus,
+  decodeFlowDmPayload,
   evaluateInboundFlows,
   hideProviderComment,
   likeProviderComment,
   normalizeFlowDelayPreset,
+  normalizeFlowKeywordMatchMode,
+  normalizeFlowPostScope,
   normalizeFlowTriggerType,
   PHASE3_FLOW_TEMPLATES,
   type MatchedAutomationFlow,
@@ -1714,6 +1718,8 @@ export function registerProductionExtraRoutes(
       contactHandle: string;
       senderId: string | null;
       commentId: string | null;
+      postId: string | null;
+      postbackPayload: string | null;
       text: string;
     }
 
@@ -1724,24 +1730,40 @@ export function registerProductionExtraRoutes(
       for (const rawEntry of body.entry as Array<Record<string, unknown>>) {
         const entryAccountId = rawEntry.id ? String(rawEntry.id) : null;
 
-        // 1. Meta Messaging events (Instagram Direct, Story reply/mention & Facebook Messenger)
+        // 1. Meta Messaging events (Instagram Direct, Story reply/mention, Quick Replies, Postbacks & Facebook Messenger)
         if (Array.isArray(rawEntry.messaging)) {
           for (const item of rawEntry.messaging as Array<Record<string, unknown>>) {
             const msgObj = (item.message ?? {}) as Record<string, unknown>;
             if (msgObj.is_echo === true) continue;
+            const postbackObj = (item.postback ?? {}) as Record<string, unknown>;
+            const quickReplyObj = (msgObj.quick_reply ?? {}) as Record<string, unknown>;
+            const postbackPayload =
+              (typeof postbackObj.payload === 'string' && postbackObj.payload.trim()
+                ? postbackObj.payload.trim()
+                : null) ||
+              (typeof quickReplyObj.payload === 'string' && quickReplyObj.payload.trim()
+                ? quickReplyObj.payload.trim()
+                : null);
             const replyTo = (msgObj.reply_to ?? {}) as Record<string, unknown>;
             const attachments = Array.isArray(msgObj.attachments)
               ? (msgObj.attachments as Array<Record<string, unknown>>)
               : [];
             const isStoryMention = attachments.some((a) => String(a?.type || '') === 'story_mention');
             const isStoryReply = Boolean(replyTo && replyTo.story && typeof replyTo.story === 'object');
-            const rawText = typeof msgObj.text === 'string' ? msgObj.text.trim() : '';
-            const text = rawText || (isStoryMention ? '[Story mention]' : '');
-            if (!text) continue;
+            const rawText =
+              (typeof msgObj.text === 'string' ? msgObj.text.trim() : '') ||
+              (typeof postbackObj.title === 'string' ? postbackObj.title.trim() : '');
+            const text = rawText || (isStoryMention ? '[Story mention]' : postbackPayload ? '[Button tap]' : '');
+            if (!text && !postbackPayload) continue;
             const senderObj = (item.sender ?? {}) as Record<string, unknown>;
             const senderId = senderObj.id ? String(senderObj.id) : null;
             if (senderId && entryAccountId && senderId === entryAccountId) continue;
-            const mid = msgObj.mid ? String(msgObj.mid) : null;
+            const mid =
+              (msgObj.mid ? String(msgObj.mid) : null) ||
+              (postbackObj.mid ? String(postbackObj.mid) : null) ||
+              (postbackPayload && senderId
+                ? `pb:${senderId}:${postbackPayload}:${String(item.timestamp ?? '')}`
+                : null);
             const handle = senderId ? `@${senderId}` : '@visitor';
             const eventKind: NormalizedWebhookEvent['eventKind'] = isStoryMention
               ? 'story_mention'
@@ -1772,6 +1794,8 @@ export function registerProductionExtraRoutes(
               contactHandle: handle,
               senderId,
               commentId: null,
+              postId: null,
+              postbackPayload,
               text
             });
           }
@@ -1806,6 +1830,13 @@ export function registerProductionExtraRoutes(
               : val.comment_id
                 ? String(val.comment_id)
                 : null;
+            const mediaObj =
+              val.media && typeof val.media === 'object' ? (val.media as Record<string, unknown>) : {};
+            const postId =
+              (mediaObj.id ? String(mediaObj.id) : null) ||
+              (val.media_id ? String(val.media_id) : null) ||
+              (val.post_id ? String(val.post_id) : null) ||
+              (val.parent_id ? String(val.parent_id) : null);
             const rawUsername = typeof fromObj.username === 'string' ? fromObj.username.trim() : '';
             const rawName = typeof fromObj.name === 'string' ? fromObj.name.trim() : '';
             const contactHandle = rawUsername
@@ -1837,12 +1868,17 @@ export function registerProductionExtraRoutes(
               contactHandle,
               senderId,
               commentId: treatAsStoryMention ? null : commentId,
+              postId,
+              postbackPayload: null,
               text
             });
           }
         }
       }
-    } else if (typeof body.text === 'string' && body.text.trim()) {
+    } else if (
+      (typeof body.text === 'string' && body.text.trim()) ||
+      (typeof body.postbackPayload === 'string' && body.postbackPayload.trim())
+    ) {
       const contactHandle =
         typeof body.contactHandle === 'string' && body.contactHandle.trim()
           ? body.contactHandle.trim()
@@ -1852,18 +1888,28 @@ export function registerProductionExtraRoutes(
           ? body.contactName.trim()
           : contactHandle;
       const rawType = body.channelType;
+      const postbackPayload =
+        typeof body.postbackPayload === 'string' && body.postbackPayload.trim()
+          ? body.postbackPayload.trim()
+          : null;
       const channelType =
-        rawType === 'DM' || rawType === 'COMMENT' || rawType === 'REVIEW' ? rawType : 'COMMENT';
+        postbackPayload
+          ? 'DM'
+          : rawType === 'DM' || rawType === 'COMMENT' || rawType === 'REVIEW'
+            ? rawType
+            : 'COMMENT';
       const rawKind = body.eventKind;
       const eventKind: NormalizedWebhookEvent['eventKind'] =
-        rawKind === 'comment' ||
-        rawKind === 'dm_keyword' ||
-        rawKind === 'story_reply' ||
-        rawKind === 'story_mention'
-          ? rawKind
-          : channelType === 'DM'
-            ? 'dm_keyword'
-            : 'comment';
+        postbackPayload
+          ? 'dm_keyword'
+          : rawKind === 'comment' ||
+              rawKind === 'dm_keyword' ||
+              rawKind === 'story_reply' ||
+              rawKind === 'story_mention'
+            ? rawKind
+            : channelType === 'DM'
+              ? 'dm_keyword'
+              : 'comment';
       const rawSub = body.channelSubtype;
       const channelSubtype: InboxChannelSubtype =
         rawSub === 'dm' ||
@@ -1884,6 +1930,9 @@ export function registerProductionExtraRoutes(
                     ? 'messenger'
                     : 'dm'
                   : 'comment';
+      const postId =
+        (typeof body.postId === 'string' && body.postId.trim() ? body.postId.trim() : null) ||
+        (typeof body.mediaId === 'string' && body.mediaId.trim() ? body.mediaId.trim() : null);
       normalizedEvents.push({
         externalEventId: typeof body.eventId === 'string' && body.eventId.trim() ? body.eventId.trim() : null,
         accountId: typeof body.accountId === 'string' && body.accountId.trim() ? body.accountId.trim() : null,
@@ -1897,7 +1946,9 @@ export function registerProductionExtraRoutes(
         contactHandle,
         senderId: typeof body.senderId === 'string' ? body.senderId.trim() : null,
         commentId: typeof body.commentId === 'string' ? body.commentId.trim() : null,
-        text: body.text.trim()
+        postId,
+        postbackPayload,
+        text: typeof body.text === 'string' && body.text.trim() ? body.text.trim() : '[Button tap]'
       });
     }
 
@@ -1972,6 +2023,39 @@ export function registerProductionExtraRoutes(
       } | null = null;
 
       try {
+        // 0. If the incoming Instagram event would actually hit a mandatory-follow gate and Meta's
+        // webhook omitted is_follower (standard on IG comment webhooks), resolve it live via Graph API.
+        let resolvedIsFollower = ev.isFollower ?? null;
+        if (network === 'instagram' && resolvedIsFollower === null && ev.senderId) {
+          const previewOwner = await repo.getUserById(targetUserId, { chunks: 'none' });
+          const previewFlows = previewOwner?.workspace.flows ?? [];
+          const hasAnyFollowGate = previewFlows.some(
+            (f) => f.blogId === targetBlogId && f.network === 'instagram' && f.status === 'ACTIVE' && f.requireFollow
+          );
+          if (hasAnyFollowGate) {
+            const dryCheck = evaluateInboundFlows({
+              flows: previewFlows,
+              blogId: targetBlogId,
+              network,
+              eventKind: ev.eventKind,
+              text: ev.text,
+              postId: ev.postId,
+              senderId: ev.senderId,
+              postbackPayload: ev.postbackPayload,
+              isFollower: false,
+              nowMs
+            });
+            if (dryCheck.dmMatches.some((m) => m.gatedByFollow)) {
+              resolvedIsFollower = await checkInstagramFollowerStatus({
+                repo,
+                env: req.env,
+                blogId: targetBlogId,
+                senderId: ev.senderId
+              });
+            }
+          }
+        }
+
         // 1. Persist incoming inbox message FIRST before any outbound automation
         const saved = await runAtomicUserMutation(repo, targetUserId, (fresh) => {
           let thread = fresh.workspace.inboxThreads.find(
@@ -2047,13 +2131,32 @@ export function registerProductionExtraRoutes(
                   network,
                   eventKind: ev.eventKind,
                   text: ev.text,
-                  isFollower: ev.isFollower,
+                  postId: ev.postId,
+                  senderId: ev.senderId,
+                  postbackPayload: ev.postbackPayload,
+                  isFollower: resolvedIsFollower,
+                  nowMs,
                   seed: eventKey || ev.commentId || ev.senderId || nowIso
                 })
-              : { spamMatches: [], dmMatches: [] };
+              : { spamMatches: [], dmMatches: [], skipped: [] };
+
+          let trackerMutated = false;
+          if (!alreadyRecorded && evaluated.dmMatches.length > 0) {
+            for (const match of evaluated.dmMatches) {
+              if (!match.dedupeKey) continue;
+              const fl = fresh.workspace.flows.find((item) => item.id === match.id);
+              if (!fl) continue;
+              const nextTracker: Record<string, string> = { ...(fl.sentTracker ?? {}) };
+              nextTracker[match.dedupeKey] = nowIso;
+              const entries = Object.entries(nextTracker);
+              fl.sentTracker =
+                entries.length > 500 ? Object.fromEntries(entries.slice(-500)) : nextTracker;
+              trackerMutated = true;
+            }
+          }
 
           return {
-            save: !alreadyRecorded,
+            save: !alreadyRecorded || trackerMutated,
             value: {
               threadId: thread.id,
               alreadyRecorded,
@@ -2984,7 +3087,11 @@ export function registerProductionExtraRoutes(
       reply.code(access.status);
       return { error: access.error };
     }
-    return { data: access.owner.workspace.flows.filter((f) => f.blogId === access.brand.blogId) };
+    return {
+      data: access.owner.workspace.flows
+        .filter((f) => f.blogId === access.brand.blogId)
+        .map(({ sentTracker: _st, ...publicFlow }) => publicFlow)
+    };
   });
 
   app.get('/api/v2/flows/templates', async (req, reply) => {
@@ -3000,6 +3107,277 @@ export function registerProductionExtraRoutes(
   });
 
   const VALID_FLOW_NETWORKS = new Set<AutomationFlow['network']>(['instagram', 'tiktok', 'facebook']);
+
+  const sanitizeFlowDmButtons = (
+    raw: unknown
+  ): { ok: true; buttons: Array<{ title: string; url: string }> } | { ok: false; error: string } => {
+    if (raw === undefined || raw === null) return { ok: true, buttons: [] };
+    if (!Array.isArray(raw)) {
+      return { ok: false, error: 'dmButtons must be an array of up to 3 button objects.' };
+    }
+    const out: Array<{ title: string; url: string }> = [];
+    for (const item of raw.slice(0, 3)) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as { title?: unknown; url?: unknown };
+      const title = typeof rec.title === 'string' ? rec.title.trim().slice(0, 20) : '';
+      const rawUrl = typeof rec.url === 'string' ? rec.url.trim() : '';
+      if (!title && !rawUrl) continue;
+      const safeUrl = sanitizeExternalUrl(rawUrl);
+      if (!safeUrl) {
+        return { ok: false, error: `Button "${title || 'CTA'}" requires a valid http:// or https:// URL.` };
+      }
+      out.push({ title: title || 'Open link', url: safeUrl });
+    }
+    return { ok: true, buttons: out };
+  };
+
+  app.get('/api/v2/flows/posts', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const q = (req.query ?? {}) as { blogId?: string; network?: string };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const blogId = access.brand.blogId;
+    const netFilter =
+      q.network && VALID_FLOW_NETWORKS.has(q.network as AutomationFlow['network'])
+        ? (q.network as AutomationFlow['network'])
+        : null;
+
+    interface SelectableFlowPost {
+      postId: string;
+      network: NetworkKey;
+      title: string;
+      format: string;
+      contentKind: 'post' | 'reel' | 'story' | 'collab';
+      publishedAt: string;
+      thumbnailUrl: string | null;
+      permalink: string | null;
+      comments: number | null;
+      likes: number | null;
+    }
+
+    const byId = new Map<string, SelectableFlowPost>();
+    for (const row of access.owner.workspace.topPosts ?? []) {
+      if (row.blogId !== blogId) continue;
+      if (netFilter && row.network !== netFilter) continue;
+      if (!VALID_FLOW_NETWORKS.has(row.network as AutomationFlow['network'])) continue;
+      const postId = String(row.providerPostId || row.id || '').trim();
+      if (!postId) continue;
+      if (!byId.has(postId)) {
+        byId.set(postId, {
+          postId,
+          network: row.network,
+          title: (row.title || 'Untitled post').slice(0, 160),
+          format: row.format || 'Post',
+          contentKind: row.contentKind || (String(row.format || '').toLowerCase().includes('reel') ? 'reel' : 'post'),
+          publishedAt: row.publishedTime || row.publishedAt || '',
+          thumbnailUrl: row.thumbnailUrl ?? null,
+          permalink: row.permalink ?? null,
+          comments: typeof row.comments === 'number' ? row.comments : null,
+          likes: typeof row.likes === 'number' ? row.likes : null
+        });
+      }
+    }
+    for (const pp of access.owner.workspace.plannerPosts ?? []) {
+      if (pp.blogId !== blogId || pp.status !== 'PUBLISHED') continue;
+      for (const dr of pp.deliveryResults ?? []) {
+        if (dr.status !== 'PUBLISHED' || !dr.providerPostId) continue;
+        if (netFilter && dr.network !== netFilter) continue;
+        if (!VALID_FLOW_NETWORKS.has(dr.network as AutomationFlow['network'])) continue;
+        const postId = String(dr.providerPostId).trim();
+        if (!postId || byId.has(postId)) continue;
+        const firstThumb = pp.media?.[0]?.thumbnailUrl || (pp.media?.[0]?.type === 'IMAGE' ? pp.media[0].url : null) || null;
+        byId.set(postId, {
+          postId,
+          network: dr.network,
+          title: (pp.text || 'Published post').slice(0, 160),
+          format: pp.media?.[0]?.type === 'VIDEO' ? 'Reel / Video' : 'Post',
+          contentKind: pp.media?.[0]?.type === 'VIDEO' ? 'reel' : 'post',
+          publishedAt: dr.attemptedAt || pp.scheduledAt || '',
+          thumbnailUrl: firstThumb,
+          permalink: null,
+          comments: null,
+          likes: null
+        });
+      }
+    }
+
+    const items = Array.from(byId.values())
+      .sort((a, b) => (b.publishedAt || '').localeCompare(a.publishedAt || ''))
+      .slice(0, 60);
+    return { data: items };
+  });
+
+  app.get('/api/v2/flows/webhook-status', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const q = (req.query ?? {}) as { blogId?: string };
+    const access = await resolveBrandAccess(repo, user, q.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const origin = getRequestOrigin(req);
+    const meta = await repo.getGlobalMeta();
+    const metaApp = resolveProviderCredentials('meta', req.env, meta);
+    const igApp = resolveProviderCredentials('instagram', req.env, meta);
+    const creds = await repo.listOAuthCredentialsByBlog(access.brand.blogId);
+    const credByNet = new Map(creds.map((c) => [c.network, c]));
+    const buildChannelState = (net: 'instagram' | 'facebook') => {
+      const conn = access.brand.connections?.[net];
+      const cred = credByNet.get(net);
+      const hasWriteToken = Boolean(
+        cred?.accessToken && !cred.accessToken.startsWith('public:') && !cred.accessToken.startsWith('apikey:')
+      );
+      return {
+        connected: Boolean(conn?.connected && hasWriteToken),
+        handle: conn?.accountHandle || cred?.accountHandle || null,
+        accountId: conn?.accountId || cred?.accountId || null
+      };
+    };
+    return {
+      data: {
+        flowsEnabled: isFeatureEnabledForAccount(user, meta, 'ENABLE_FLOWS'),
+        instagramCallbackUrl: `${origin}/api/v2/webhooks/instagram`,
+        facebookCallbackUrl: `${origin}/api/v2/webhooks/facebook`,
+        verifyTokenConfigured: Boolean(req.env?.META_WEBHOOK_VERIFY_TOKEN?.trim()),
+        appSecretConfigured: Boolean(req.env?.META_APP_SECRET?.trim() || metaApp.clientSecret || igApp.clientSecret),
+        connectedChannels: {
+          instagram: buildChannelState('instagram'),
+          facebook: buildChannelState('facebook')
+        },
+        requiredSubscriptions: {
+          instagram: ['comments', 'messages', 'messaging_postbacks'],
+          facebook: ['feed', 'messages', 'messaging_postbacks']
+        }
+      }
+    };
+  });
+
+  app.post('/api/v2/flows/simulate', async (req, reply) => {
+    const user = await requireUser(req, reply, repo);
+    if (!user) return { error: 'Authentication required.' };
+    const body = (req.body ?? {}) as {
+      blogId?: number;
+      network?: string;
+      eventKind?: 'comment' | 'dm_keyword' | 'story_reply' | 'story_mention';
+      text?: string;
+      postId?: string | null;
+      senderId?: string | null;
+      postbackPayload?: string | null;
+      isFollower?: boolean | null;
+      flowDraft?: Partial<AutomationFlow>;
+    };
+    const access = await resolveBrandAccess(repo, user, body.blogId);
+    if (!access.ok) {
+      reply.code(access.status);
+      return { error: access.error };
+    }
+    const network: AutomationFlow['network'] =
+      body.network && VALID_FLOW_NETWORKS.has(body.network as AutomationFlow['network'])
+        ? (body.network as AutomationFlow['network'])
+        : 'instagram';
+    const eventKind =
+      body.eventKind === 'dm_keyword' ||
+      body.eventKind === 'story_reply' ||
+      body.eventKind === 'story_mention'
+        ? body.eventKind
+        : 'comment';
+    const text = typeof body.text === 'string' ? body.text.trim() : '';
+    const postbackPayload = typeof body.postbackPayload === 'string' ? body.postbackPayload.trim() : null;
+    if (!text && !postbackPayload) {
+      reply.code(400);
+      return { error: 'Enter a sample comment or message to simulate.' };
+    }
+
+    let candidateFlows: AutomationFlow[];
+    if (body.flowDraft && typeof body.flowDraft === 'object') {
+      const d = body.flowDraft;
+      const draftButtons = sanitizeFlowDmButtons(d.dmButtons);
+      candidateFlows = [
+        {
+          id: typeof d.id === 'string' && d.id.trim() ? d.id.trim() : 'flw_preview',
+          blogId: access.brand.blogId,
+          name: (typeof d.name === 'string' && d.name.trim()) || 'Draft Automation',
+          network,
+          triggerType: normalizeFlowTriggerType(d.triggerType),
+          commentTrigger: d.commentTrigger === 'all' ? 'all' : 'withKeywords',
+          keywordMatchMode: normalizeFlowKeywordMatchMode(d.keywordMatchMode),
+          keywords: Array.isArray(d.keywords) ? d.keywords.map((k) => String(k || '').trim()).filter(Boolean) : [],
+          excludeKeywords: Array.isArray(d.excludeKeywords)
+            ? d.excludeKeywords.map((k) => String(k || '').trim()).filter(Boolean)
+            : [],
+          postScope: normalizeFlowPostScope(d.postScope),
+          targetPostIds: Array.isArray(d.targetPostIds)
+            ? d.targetPostIds.map((p) => String(p || '').trim()).filter(Boolean)
+            : [],
+          publicReplies: Array.isArray(d.publicReplies)
+            ? d.publicReplies.map((r) => String(r || '').trim()).filter(Boolean)
+            : [],
+          dmText: typeof d.dmText === 'string' ? d.dmText.trim() : '',
+          dmButtons: draftButtons.ok ? draftButtons.buttons : [],
+          openingDmEnabled: Boolean(d.openingDmEnabled),
+          openingDmText: typeof d.openingDmText === 'string' ? d.openingDmText.trim() : '',
+          openingButtonText: typeof d.openingButtonText === 'string' ? d.openingButtonText.trim() : '',
+          followUpText: typeof d.followUpText === 'string' ? d.followUpText.trim() : '',
+          buttonText: typeof d.buttonText === 'string' ? d.buttonText.trim() : 'Open link',
+          buttonUrl: typeof d.buttonUrl === 'string' ? d.buttonUrl.trim() : '',
+          requireFollow: Boolean(d.requireFollow),
+          followPromptText: typeof d.followPromptText === 'string' ? d.followPromptText.trim() : '',
+          delayPreset: normalizeFlowDelayPreset(d.delayPreset),
+          dedupePerUserPerPost: Boolean(d.dedupePerUserPerPost),
+          cooldownMinutes: typeof d.cooldownMinutes === 'number' ? Math.max(0, d.cooldownMinutes) : 0,
+          autoHideSpam: Boolean(d.autoHideSpam),
+          spamKeywords: Array.isArray(d.spamKeywords)
+            ? d.spamKeywords.map((k) => String(k || '').trim()).filter(Boolean)
+            : [],
+          autoLikeComment: Boolean(d.autoLikeComment),
+          sendPublicReply: Boolean(d.sendPublicReply),
+          status: 'ACTIVE',
+          executionsCount: 0,
+          executions: []
+        }
+      ];
+    } else {
+      candidateFlows = access.owner.workspace.flows.filter((f) => f.blogId === access.brand.blogId);
+    }
+
+    const result = evaluateInboundFlows({
+      flows: candidateFlows,
+      blogId: access.brand.blogId,
+      network,
+      eventKind,
+      text,
+      postId: typeof body.postId === 'string' ? body.postId.trim() : null,
+      senderId: typeof body.senderId === 'string' ? body.senderId.trim() : 'sim_user_1',
+      postbackPayload,
+      isFollower: typeof body.isFollower === 'boolean' ? body.isFollower : null,
+      seed: `sim:${text}`
+    });
+
+    return {
+      data: {
+        matched: result.dmMatches.length > 0,
+        spamBlocked: result.spamMatches.length > 0,
+        spamMatches: result.spamMatches,
+        matches: result.dmMatches.map((m) => ({
+          id: m.id,
+          name: m.name,
+          matchedKeyword: m.matchedKeyword,
+          delaySeconds: m.delaySeconds,
+          openingStep: m.openingStep,
+          gatedByFollow: m.gatedByFollow,
+          publicReplyText: m.publicReplyText,
+          autoLikeComment: m.autoLikeComment,
+          dm: decodeFlowDmPayload(m.dmPayload)
+        })),
+        skipped: result.skipped
+      }
+    };
+  });
 
   app.post('/api/v2/flows', async (req, reply) => {
     const auth = await requireAuthContext(req, reply, repo);
@@ -3053,15 +3431,35 @@ export function registerProductionExtraRoutes(
       return { error: 'Flow button URL must use a valid http:// or https:// address.' };
     }
 
+    const checkedButtons = sanitizeFlowDmButtons(body.dmButtons);
+    if (!checkedButtons.ok) {
+      reply.code(400);
+      return { error: checkedButtons.error };
+    }
     const cleanKeywords = Array.isArray(body.keywords)
       ? body.keywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 40)
       : [];
+    const cleanExcludeKeywords = Array.isArray(body.excludeKeywords)
+      ? body.excludeKeywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 40)
+      : [];
+    const cleanTargetPostIds = Array.isArray(body.targetPostIds)
+      ? Array.from(new Set(body.targetPostIds.map((p) => String(p || '').trim().slice(0, 120)).filter(Boolean))).slice(0, 50)
+      : [];
+    const postScope = normalizeFlowPostScope(body.postScope);
+    if (postScope === 'specific' && triggerType === 'comment' && cleanTargetPostIds.length === 0) {
+      reply.code(400);
+      return { error: 'Select at least one post/Reel or switch target scope to "Any post or Reel".' };
+    }
     const cleanSpamKeywords = Array.isArray(body.spamKeywords)
       ? body.spamKeywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 50)
       : [];
     const cleanPublicReplies = Array.isArray(body.publicReplies)
       ? body.publicReplies.map((r) => String(r || '').trim().slice(0, 500)).filter(Boolean).slice(0, 10)
       : [];
+    const cooldownMinutes =
+      typeof body.cooldownMinutes === 'number' && Number.isFinite(body.cooldownMinutes)
+        ? Math.max(0, Math.min(43200, Math.round(body.cooldownMinutes)))
+        : 0;
 
     // SEC-04: API tokens / AI agents cannot create ACTIVE automation flows that send live public
     // replies or DMs on inbound webhooks. Token-created flows are always created PAUSED.
@@ -3079,15 +3477,28 @@ export function registerProductionExtraRoutes(
       network: rawNetwork as AutomationFlow['network'],
       triggerType,
       commentTrigger: rawTrigger,
+      keywordMatchMode: body.keywordMatchMode !== undefined ? normalizeFlowKeywordMatchMode(body.keywordMatchMode) : 'contains',
       keywords: cleanKeywords.length ? cleanKeywords : ['INFO'],
+      excludeKeywords: cleanExcludeKeywords,
+      postScope,
+      targetPostIds: postScope === 'specific' ? cleanTargetPostIds : [],
       publicReplies: cleanPublicReplies.length ? cleanPublicReplies : ['Check your DM.'],
       dmText,
+      dmButtons: checkedButtons.buttons,
+      openingDmEnabled: Boolean(body.openingDmEnabled),
+      openingDmText: typeof body.openingDmText === 'string' ? body.openingDmText.trim().slice(0, 1000) : '',
+      openingButtonText: typeof body.openingButtonText === 'string' ? body.openingButtonText.trim().slice(0, 20) : '',
       followUpText: typeof body.followUpText === 'string' ? body.followUpText.trim().slice(0, 1000) : '',
-      buttonText: (typeof body.buttonText === 'string' ? body.buttonText.trim().slice(0, 80) : '') || 'Open link',
-      buttonUrl: safeButtonUrl,
+      buttonText:
+        checkedButtons.buttons[0]?.title ||
+        (typeof body.buttonText === 'string' ? body.buttonText.trim().slice(0, 80) : '') ||
+        'Open link',
+      buttonUrl: checkedButtons.buttons[0]?.url || safeButtonUrl,
       requireFollow: Boolean(body.requireFollow),
       followPromptText: typeof body.followPromptText === 'string' ? body.followPromptText.trim().slice(0, 1000) : '',
       delayPreset: normalizeFlowDelayPreset(body.delayPreset),
+      dedupePerUserPerPost: Boolean(body.dedupePerUserPerPost),
+      cooldownMinutes,
       autoHideSpam: Boolean(body.autoHideSpam) || isSpamOnly,
       spamKeywords: cleanSpamKeywords.length ? cleanSpamKeywords : isSpamOnly ? cleanKeywords : [],
       autoLikeComment: Boolean(body.autoLikeComment),
@@ -3174,6 +3585,29 @@ export function registerProductionExtraRoutes(
       }
       body.buttonUrl = safeUrl;
     }
+    let validatedDmButtons: Array<{ title: string; url: string }> | undefined;
+    if (body.dmButtons !== undefined) {
+      const checkedButtons = sanitizeFlowDmButtons(body.dmButtons);
+      if (!checkedButtons.ok) {
+        reply.code(400);
+        return { error: checkedButtons.error };
+      }
+      validatedDmButtons = checkedButtons.buttons;
+    }
+    const nextPostScope = body.postScope !== undefined ? normalizeFlowPostScope(body.postScope) : undefined;
+    const nextTargetPostIds = Array.isArray(body.targetPostIds)
+      ? Array.from(new Set(body.targetPostIds.map((p) => String(p || '').trim().slice(0, 120)).filter(Boolean))).slice(0, 50)
+      : undefined;
+    const effectiveTriggerType =
+      body.triggerType !== undefined
+        ? normalizeFlowTriggerType(body.triggerType)
+        : normalizeFlowTriggerType(found.item.triggerType);
+    const effectivePostScope = nextPostScope ?? normalizeFlowPostScope(found.item.postScope);
+    const effectiveTargetPostIds = nextTargetPostIds ?? (found.item.targetPostIds ?? []);
+    if (effectivePostScope === 'specific' && effectiveTriggerType === 'comment' && effectiveTargetPostIds.length === 0) {
+      reply.code(400);
+      return { error: 'Select at least one post/Reel or switch target scope to "Any post or Reel".' };
+    }
     const updated = await runAtomicUserMutation(
       repo,
       found.owner.userId,
@@ -3191,19 +3625,49 @@ export function registerProductionExtraRoutes(
         if (body.commentTrigger === 'all' || body.commentTrigger === 'withKeywords') {
           fl.commentTrigger = body.commentTrigger;
         }
+        if (body.keywordMatchMode !== undefined) {
+          fl.keywordMatchMode = normalizeFlowKeywordMatchMode(body.keywordMatchMode);
+        }
         if (Array.isArray(body.keywords)) {
           fl.keywords = body.keywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 40);
+        }
+        if (Array.isArray(body.excludeKeywords)) {
+          fl.excludeKeywords = body.excludeKeywords
+            .map((k) => String(k || '').trim().slice(0, 80))
+            .filter(Boolean)
+            .slice(0, 40);
+        }
+        if (nextPostScope !== undefined) {
+          fl.postScope = nextPostScope;
+          if (nextPostScope === 'any') fl.targetPostIds = [];
+        }
+        if (nextTargetPostIds !== undefined && (fl.postScope === 'specific' || nextPostScope === 'specific')) {
+          fl.targetPostIds = nextTargetPostIds;
         }
         if (Array.isArray(body.publicReplies)) {
           fl.publicReplies = body.publicReplies.map((r) => String(r || '').trim().slice(0, 500)).filter(Boolean).slice(0, 10);
         }
         if (typeof body.dmText === 'string' && body.dmText.trim()) fl.dmText = body.dmText.trim().slice(0, 2000);
+        if (validatedDmButtons !== undefined) {
+          fl.dmButtons = validatedDmButtons;
+          if (validatedDmButtons[0]) {
+            fl.buttonText = validatedDmButtons[0].title;
+            fl.buttonUrl = validatedDmButtons[0].url;
+          }
+        }
+        if (typeof body.openingDmEnabled === 'boolean') fl.openingDmEnabled = body.openingDmEnabled;
+        if (typeof body.openingDmText === 'string') fl.openingDmText = body.openingDmText.trim().slice(0, 1000);
+        if (typeof body.openingButtonText === 'string') fl.openingButtonText = body.openingButtonText.trim().slice(0, 20);
         if (typeof body.followUpText === 'string') fl.followUpText = body.followUpText.trim().slice(0, 1000);
         if (typeof body.buttonText === 'string') fl.buttonText = body.buttonText.trim().slice(0, 80) || 'Open link';
         if (typeof body.buttonUrl === 'string') fl.buttonUrl = body.buttonUrl;
         if (typeof body.requireFollow === 'boolean') fl.requireFollow = body.requireFollow;
         if (typeof body.followPromptText === 'string') fl.followPromptText = body.followPromptText.trim().slice(0, 1000);
         if (body.delayPreset !== undefined) fl.delayPreset = normalizeFlowDelayPreset(body.delayPreset);
+        if (typeof body.dedupePerUserPerPost === 'boolean') fl.dedupePerUserPerPost = body.dedupePerUserPerPost;
+        if (typeof body.cooldownMinutes === 'number' && Number.isFinite(body.cooldownMinutes)) {
+          fl.cooldownMinutes = Math.max(0, Math.min(43200, Math.round(body.cooldownMinutes)));
+        }
         if (typeof body.autoHideSpam === 'boolean') fl.autoHideSpam = body.autoHideSpam;
         if (Array.isArray(body.spamKeywords)) {
           fl.spamKeywords = body.spamKeywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 50);
