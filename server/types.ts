@@ -62,6 +62,8 @@ export interface BrandConnection {
   metaGrantorHash?: string | null;
   /** Website only: when the last Connections test beacon was accepted. Not traffic; never counted. */
   lastTestAt?: string | null;
+  /** Meta channels: ISO timestamp when account-level Graph API /subscribed_apps succeeded. */
+  webhookSubscribedAt?: string | null;
 }
 
 export interface BrandWhiteLabel {
@@ -1245,6 +1247,44 @@ export interface FlowDmButton {
   url: string;
 }
 
+export interface FlowQuickReplyButton {
+  title: string;
+  payload: string;
+}
+
+export interface StructuredFlowDmPayload {
+  __voutionDm: 1;
+  text: string;
+  buttons?: FlowDmButton[];
+  quickReplies?: FlowQuickReplyButton[];
+}
+
+export type FlowDeliveryStepKind = 'opening' | 'follow_gate' | 'follow_verify' | 'main';
+
+export interface FlowContactStateRow {
+  blogId: number;
+  network: NetworkKey;
+  senderId: string;
+  flowId: string;
+  stage: 'awaiting_opening_reply' | 'awaiting_follow_confirm';
+  flowRevision: string;
+  postId: string | null;
+  fallbackKeyword: string | null;
+  updatedAt: string;
+  expiresAt: string;
+}
+
+export interface FlowDedupeRecordRow {
+  flowId: string;
+  dedupeKey: string;
+  deliveryKey: string;
+  state: 'PENDING' | 'SENT' | 'AMBIGUOUS';
+  cooldownMinutes: number;
+  reservedAt: string;
+  sentAt: string | null;
+  expiresAt: string | null;
+}
+
 export interface AutomationFlow {
   id: string;
   blogId: number;
@@ -2223,7 +2263,15 @@ export interface PendingFlowDeliveryRow {
   commentId: string | null;
   contactHandle: string;
   triggerText: string;
+  /** Always human-readable text so rollbacks to older workers never leak internal JSON envelopes. */
   dmPayload: string;
+  /** Optional rich interactive payload stored out-of-band in flow_delivery_extensions. */
+  structuredPayload?: StructuredFlowDmPayload | null;
+  dedupeKey?: string | null;
+  cooldownMinutes?: number;
+  flowRevision?: string | null;
+  stepKind?: FlowDeliveryStepKind | null;
+  postId?: string | null;
   status: 'PENDING' | 'SENDING' | 'SENT' | 'FAILED' | 'EXHAUSTED' | 'CANCELLED' | 'AMBIGUOUS';
   attempts: number;
   lastError: string | null;
@@ -2237,6 +2285,7 @@ export interface FlowDeliveryReceiptRow {
   deliveryKey: string;
   providerMessageId: string | null;
   deliveryDetail: string;
+  deliveredText?: string | null;
   inboxRecorded: boolean;
   sentAt: string;
 }
@@ -2456,6 +2505,24 @@ export interface PlatformRepository {
   releaseWebhookEvent(eventKey: string): Promise<void>;
 
   enqueueFlowDeliveries(rows: PendingFlowDeliveryRow[]): Promise<number>;
+  enqueueFlowDeliveriesAtomic(
+    rows: PendingFlowDeliveryRow[]
+  ): Promise<{ enqueuedKeys: string[]; skippedDedupeKeys: string[] }>;
+  listActiveFlowDedupeKeys(flowIds: string[], dedupeKey: string, nowIso: string): Promise<string[]>;
+  upsertFlowContactState(row: FlowContactStateRow): Promise<void>;
+  listFlowContactStates(
+    blogId: number,
+    network: NetworkKey,
+    senderId: string,
+    nowIso: string
+  ): Promise<FlowContactStateRow[]>;
+  deleteFlowContactState(
+    blogId: number,
+    network: NetworkKey,
+    senderId: string,
+    flowId: string
+  ): Promise<void>;
+  deleteFlowStateForFlow(flowId: string): Promise<void>;
   listDueFlowDeliveries(
     nowIso: string,
     options?: { deliveryKeys?: string[]; onlyUserId?: number; limit?: number; staleSeconds?: number }
@@ -2466,6 +2533,7 @@ export interface PlatformRepository {
     deliveryKey: string;
     providerMessageId?: string;
     deliveryDetail: string;
+    deliveredText?: string;
     sentAt: string;
   }): Promise<void>;
   markFlowDeliveryInboxRecorded(deliveryKey: string): Promise<void>;
@@ -2489,7 +2557,8 @@ export interface PlatformRepository {
     deliveryKey: string,
     error: string,
     nextRetryAt: string,
-    exhausted: boolean
+    exhausted: boolean,
+    releaseDedupe?: boolean
   ): Promise<void>;
 
   listAllDeletedBrands(): Promise<DeletedBrandAdminEntry[]>;

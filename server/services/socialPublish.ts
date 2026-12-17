@@ -4,7 +4,10 @@ import { fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha256Hex, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { isFeatureEnabledForAccount } from './featureFlags.js';
-import { decodeFlowDmPayload, type DecodedFlowDmPayload } from './flowEngine.js';
+import {
+  CTA_CARD_TEXT_LIMITS,
+  formatFlowDmFallbackText
+} from './flowEngine.js';
 import {
   extractVpsMediaIdFromUrl,
   readMediaObject,
@@ -25,6 +28,7 @@ import {
 import type {
   BeeloftDatabase,
   EdgeEnv,
+  FlowDeliveryStepKind,
   NetworkKey,
   NetworkPostOverride,
   OAuthCredentialRow,
@@ -32,7 +36,8 @@ import type {
   PlannerMediaItem,
   PlannerPost,
   PlatformRepository,
-  PostDeliveryResult
+  PostDeliveryResult,
+  StructuredFlowDmPayload
 } from '../types.js';
 
 export interface NetworkPublishCapability {
@@ -2662,6 +2667,8 @@ export interface OutboundReplyResult {
   status: 'SENT' | 'FAILED';
   providerMessageId?: string;
   detail: string;
+  /** Exact user-visible representation delivered to the provider (for accurate Inbox history). */
+  deliveredText?: string;
   ambiguous?: boolean;
   /** True ONLY when failure occurred strictly before any provider HTTP dispatch was attempted. */
   noDispatch?: boolean;
@@ -2690,60 +2697,113 @@ function buildMetaMessagingRecipient(params: {
 
 function buildMetaMessagePayload(
   network: 'instagram' | 'facebook',
-  decoded: DecodedFlowDmPayload,
+  plainText: string,
+  structuredDm: StructuredFlowDmPayload | null | undefined,
+  stepKind: FlowDeliveryStepKind | null | undefined,
   idempotencyKey?: string
-): Record<string, unknown> {
+): { messageObj: Record<string, unknown>; isStructured: boolean; deliveredText: string; fallbackText: string } {
   const metaPart = idempotencyKey ? { metadata: idempotencyKey } : {};
-  if (decoded.buttons.length > 0) {
-    const webButtons = decoded.buttons.slice(0, 3).map((b) => ({
+  if (!structuredDm || structuredDm.__voutionDm !== 1) {
+    return {
+      messageObj: { text: plainText, ...metaPart },
+      isStructured: false,
+      deliveredText: plainText,
+      fallbackText: plainText
+    };
+  }
+  const cleanText = String(structuredDm.text || '').trim();
+  const buttons = Array.isArray(structuredDm.buttons)
+    ? structuredDm.buttons
+        .filter((b) => b && typeof b.title === 'string' && b.title.trim() && typeof b.url === 'string' && b.url.trim())
+        .slice(0, 3)
+        .map((b) => ({ title: b.title.trim().slice(0, 20), url: b.url.trim() }))
+    : [];
+  const quickReplies = Array.isArray(structuredDm.quickReplies)
+    ? structuredDm.quickReplies
+        .filter((q) => q && typeof q.title === 'string' && q.title.trim() && typeof q.payload === 'string' && q.payload.trim())
+        .slice(0, 13)
+        .map((q) => ({ title: q.title.trim().slice(0, 20), payload: q.payload.trim() }))
+    : [];
+  const fallbackText = formatFlowDmFallbackText({ text: cleanText, buttons, quickReplies }, stepKind);
+
+  if (buttons.length > 0) {
+    const cardLimit = CTA_CARD_TEXT_LIMITS[network];
+    // Never silently truncate instructions past Meta's card limit: send full untruncated text + links instead.
+    if (cleanText.length > cardLimit) {
+      return {
+        messageObj: { text: fallbackText, ...metaPart },
+        isStructured: false,
+        deliveredText: fallbackText,
+        fallbackText
+      };
+    }
+    const webButtons = buttons.map((b) => ({
       type: 'web_url',
       url: b.url,
-      title: b.title.slice(0, 20)
+      title: b.title
     }));
     if (network === 'facebook') {
       return {
-        attachment: {
-          type: 'template',
-          payload: {
-            template_type: 'button',
-            text: decoded.text.slice(0, 640),
-            buttons: webButtons
-          }
+        messageObj: {
+          attachment: {
+            type: 'template',
+            payload: {
+              template_type: 'button',
+              text: cleanText,
+              buttons: webButtons
+            }
+          },
+          ...metaPart
         },
-        ...metaPart
+        isStructured: true,
+        deliveredText: fallbackText,
+        fallbackText
       };
     }
     return {
-      attachment: {
-        type: 'template',
-        payload: {
-          template_type: 'generic',
-          elements: [
-            {
-              title: decoded.text.slice(0, 80) || 'Open link',
-              ...(decoded.text.length > 80 ? { subtitle: decoded.text.slice(80, 160) } : {}),
-              buttons: webButtons
-            }
-          ]
-        }
+      messageObj: {
+        attachment: {
+          type: 'template',
+          payload: {
+            template_type: 'generic',
+            elements: [
+              {
+                title: cleanText.slice(0, 80) || 'Open link',
+                ...(cleanText.length > 80 ? { subtitle: cleanText.slice(80, 160) } : {}),
+                buttons: webButtons
+              }
+            ]
+          }
+        },
+        ...metaPart
       },
-      ...metaPart
+      isStructured: true,
+      deliveredText: fallbackText,
+      fallbackText
     };
   }
-  if (decoded.quickReplies.length > 0) {
+  if (quickReplies.length > 0) {
+    const qrText = cleanText.slice(0, 1000);
     return {
-      text: decoded.text.slice(0, 1000),
-      quick_replies: decoded.quickReplies.slice(0, 13).map((q) => ({
-        content_type: 'text',
-        title: q.title.slice(0, 20),
-        payload: q.payload
-      })),
-      ...metaPart
+      messageObj: {
+        text: qrText,
+        quick_replies: quickReplies.map((q) => ({
+          content_type: 'text',
+          title: q.title,
+          payload: q.payload
+        })),
+        ...metaPart
+      },
+      isStructured: true,
+      deliveredText: `${qrText}\n[${quickReplies.map((q) => q.title).join('] [')}]`,
+      fallbackText
     };
   }
   return {
-    text: decoded.text,
-    ...metaPart
+    messageObj: { text: cleanText || plainText, ...metaPart },
+    isStructured: false,
+    deliveredText: cleanText || plainText,
+    fallbackText: cleanText || plainText
   };
 }
 
@@ -2757,6 +2817,9 @@ export async function dispatchOutboundSocialReply(params: {
   recipientId?: string | null;
   commentId?: string | null;
   text: string;
+  /** Explicit structured payload passed ONLY by automation deliveries; ordinary Inbox/MCP text stays literal. */
+  structuredDm?: StructuredFlowDmPayload | null;
+  stepKind?: FlowDeliveryStepKind | null;
   idempotencyKey?: string;
 }): Promise<OutboundReplyResult> {
   let storedCred: OAuthCredentialRow | null;
@@ -2823,7 +2886,13 @@ export async function dispatchOutboundSocialReply(params: {
       if ('error' in target) {
         return { status: 'FAILED', detail: target.error, noDispatch: true };
       }
-      const decodedDm = decodeFlowDmPayload(params.text);
+      const prepared = buildMetaMessagePayload(
+        'instagram',
+        params.text,
+        params.structuredDm,
+        params.stepKind,
+        params.idempotencyKey
+      );
       const sendIgMessage = async (messageObj: Record<string, unknown>) => {
         const resp = await fetchWithTimeout(`${graphBase}/${targetNode}/messages`, {
           method: 'POST',
@@ -2842,14 +2911,12 @@ export async function dispatchOutboundSocialReply(params: {
         return { resp, respBody };
       };
       requestDispatched = true;
-      let { resp: res, respBody: body } = await sendIgMessage(
-        buildMetaMessagePayload('instagram', decodedDm, params.idempotencyKey)
-      );
+      let { resp: res, respBody: body } = await sendIgMessage(prepared.messageObj);
       let usedFallbackText = false;
-      if (!res.ok && decodedDm.structured && res.status >= 400 && res.status < 500) {
-        // Fallback to plain text + URL when Meta rejects rich template/quick_replies on a private reply.
+      if (!res.ok && prepared.isStructured && res.status >= 400 && res.status < 500) {
+        // Fallback to actionable plain text (labeled URLs for CTA cards; explicit reply keyword for quick replies).
         const fallback = await sendIgMessage({
-          text: decodedDm.displayText,
+          text: prepared.fallbackText,
           ...(params.idempotencyKey ? { metadata: params.idempotencyKey } : {})
         });
         res = fallback.resp;
@@ -2865,9 +2932,10 @@ export async function dispatchOutboundSocialReply(params: {
       return {
         status: 'SENT',
         providerMessageId: body.message_id || body.id,
+        deliveredText: usedFallbackText ? prepared.fallbackText : prepared.deliveredText,
         detail: usedFallbackText
           ? 'Delivered via Instagram Messaging API (text fallback)'
-          : decodedDm.structured
+          : prepared.isStructured
             ? 'Delivered via Instagram Messaging API (interactive card)'
             : 'Delivered via Instagram Messaging API'
       };
@@ -2905,7 +2973,13 @@ export async function dispatchOutboundSocialReply(params: {
       if ('error' in target) {
         return { status: 'FAILED', detail: target.error, noDispatch: true };
       }
-      const decodedDm = decodeFlowDmPayload(params.text);
+      const prepared = buildMetaMessagePayload(
+        'facebook',
+        params.text,
+        params.structuredDm,
+        params.stepKind,
+        params.idempotencyKey
+      );
       const sendFbMessage = async (messageObj: Record<string, unknown>) => {
         const resp = await fetchWithTimeout(
           metaGraphUrl(`${encodeURIComponent(cred.accountId!)}/messages`, params.env),
@@ -2927,13 +3001,11 @@ export async function dispatchOutboundSocialReply(params: {
         return { resp, respBody };
       };
       requestDispatched = true;
-      let { resp: res, respBody: body } = await sendFbMessage(
-        buildMetaMessagePayload('facebook', decodedDm, params.idempotencyKey)
-      );
+      let { resp: res, respBody: body } = await sendFbMessage(prepared.messageObj);
       let usedFallbackText = false;
-      if (!res.ok && decodedDm.structured && res.status >= 400 && res.status < 500) {
+      if (!res.ok && prepared.isStructured && res.status >= 400 && res.status < 500) {
         const fallback = await sendFbMessage({
-          text: decodedDm.displayText,
+          text: prepared.fallbackText,
           ...(params.idempotencyKey ? { metadata: params.idempotencyKey } : {})
         });
         res = fallback.resp;
@@ -2949,9 +3021,10 @@ export async function dispatchOutboundSocialReply(params: {
       return {
         status: 'SENT',
         providerMessageId: body.message_id || body.id,
+        deliveredText: usedFallbackText ? prepared.fallbackText : prepared.deliveredText,
         detail: usedFallbackText
           ? 'Delivered via Facebook Messenger API (text fallback)'
-          : decodedDm.structured
+          : prepared.isStructured
             ? 'Delivered via Facebook Messenger API (interactive card)'
             : 'Delivered via Facebook Messenger API'
       };
@@ -2999,15 +3072,16 @@ async function appendFlowDeliveryReceiptToWorkspace(params: {
   delivery: PendingFlowDeliveryRow;
   providerMessageId?: string | null;
   deliveryDetail: string;
+  deliveredText?: string | null;
   sentAt: string;
 }): Promise<void> {
-  const { delivery, providerMessageId, deliveryDetail, sentAt } = params;
+  const { delivery, providerMessageId, deliveryDetail, deliveredText, sentAt } = params;
   // Use a full SHA-256 digest of the complete deliveryKey so distinct deliveries sharing a
   // 48-character prefix never collide into one inbox message or execution record.
   const keyDigest = await sha256Hex(delivery.deliveryKey);
   const msgId = `fmsg-${keyDigest}`;
   const execId = `fex-${keyDigest}`;
-  const decodedDm = decodeFlowDmPayload(delivery.dmPayload);
+  const recordedText = (deliveredText && deliveredText.trim()) || delivery.dmPayload;
   await runAtomicUserMutation(params.repo, delivery.userId, (fresh) => {
     const fl = fresh.workspace.flows.find((item) => item.id === delivery.flowId);
     const thread = fresh.workspace.inboxThreads.find((t) => t.id === delivery.threadId);
@@ -3017,7 +3091,7 @@ async function appendFlowDeliveryReceiptToWorkspace(params: {
       fl.executions.unshift({
         id: execId,
         triggeredBy: `${delivery.contactHandle}: "${delivery.triggerText.slice(0, 60)}"`,
-        actionTaken: `Sent DM "${(decodedDm.text || fl.dmText).slice(0, 50)}" (${deliveryDetail})`,
+        actionTaken: `Sent DM "${(recordedText || fl.dmText).slice(0, 50)}" (${deliveryDetail})`,
         status: 'SUCCESS',
         timestamp: sentAt
       });
@@ -3034,7 +3108,7 @@ async function appendFlowDeliveryReceiptToWorkspace(params: {
         id: msgId,
         sender: 'operator',
         authorName: 'Automation Flow',
-        text: decodedDm.displayText,
+        text: recordedText,
         sentAt,
         deliveryStatus: 'SENT',
         externalMessageId: providerMessageId ?? undefined,
@@ -3092,6 +3166,7 @@ export async function processPendingFlowDeliveries(params: {
       delivery: item.delivery,
       providerMessageId: item.receipt.providerMessageId,
       deliveryDetail: item.receipt.deliveryDetail,
+      deliveredText: item.receipt.deliveredText,
       sentAt: item.receipt.sentAt
     });
   }
@@ -3169,6 +3244,8 @@ export async function processPendingFlowDeliveries(params: {
         recipientId: row.senderId,
         commentId: row.commentId,
         text: row.dmPayload,
+        structuredDm: row.structuredPayload ?? null,
+        stepKind: row.stepKind ?? null,
         idempotencyKey: row.deliveryKey
       });
     } catch (err) {
@@ -3181,19 +3258,55 @@ export async function processPendingFlowDeliveries(params: {
 
     const attemptIso = new Date().toISOString();
     if (delivery.status === 'SENT') {
+      const exactSentText = delivery.deliveredText ?? row.dmPayload;
       // Persist durable receipt + SENT status FIRST before updating workspace inbox history
       await params.repo.recordFlowDeliverySent({
         deliveryKey: row.deliveryKey,
         providerMessageId: delivery.providerMessageId,
         deliveryDetail: delivery.detail,
+        deliveredText: exactSentText,
         sentAt: attemptIso
       });
+      // Record or clear pending interactive continuation state for this contact & flow revision
+      if (row.senderId && row.flowRevision) {
+        const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+        if (row.stepKind === 'opening') {
+          await params.repo.upsertFlowContactState({
+            blogId: row.blogId,
+            network: row.network,
+            senderId: row.senderId,
+            flowId: row.flowId,
+            stage: 'awaiting_opening_reply',
+            flowRevision: row.flowRevision,
+            postId: row.postId ?? null,
+            fallbackKeyword: 'SEND',
+            updatedAt: attemptIso,
+            expiresAt
+          });
+        } else if (row.stepKind === 'follow_gate' || row.stepKind === 'follow_verify') {
+          await params.repo.upsertFlowContactState({
+            blogId: row.blogId,
+            network: row.network,
+            senderId: row.senderId,
+            flowId: row.flowId,
+            stage: 'awaiting_follow_confirm',
+            flowRevision: row.flowRevision,
+            postId: row.postId ?? null,
+            fallbackKeyword: row.stepKind === 'follow_verify' ? 'VERIFY' : 'DONE',
+            updatedAt: attemptIso,
+            expiresAt
+          });
+        } else if (row.stepKind === 'main') {
+          await params.repo.deleteFlowContactState(row.blogId, row.network, row.senderId, row.flowId);
+        }
+      }
       delivered += 1;
       await appendFlowDeliveryReceiptToWorkspace({
         repo: params.repo,
         delivery: row,
         providerMessageId: delivery.providerMessageId,
         deliveryDetail: delivery.detail,
+        deliveredText: exactSentText,
         sentAt: attemptIso
       });
     } else if (delivery.ambiguous) {
@@ -3222,7 +3335,7 @@ export async function processPendingFlowDeliveries(params: {
       const exhausted = nextAttemptNumber >= 5;
       const backoffSec = Math.min(900, 30 * Math.pow(2, row.attempts));
       const nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
-      await params.repo.failFlowDelivery(row.deliveryKey, delivery.detail, nextRetryAt, exhausted);
+      await params.repo.failFlowDelivery(row.deliveryKey, delivery.detail, nextRetryAt, exhausted, exhausted);
 
       await runAtomicUserMutation(params.repo, row.userId, (fresh) => {
         const fl = fresh.workspace.flows.find((item) => item.id === row.flowId);

@@ -67,20 +67,10 @@
             </strong>
           </article>
           <article class="bm-card bm-auto-stat">
-            <span class="bm-auto-stat__label">Meta Webhook</span>
+            <span class="bm-auto-stat__label">Webhook Config</span>
             <strong class="bm-auto-stat__val">
-              <BmBadge
-                :tone="
-                  webhookStatus?.verifyTokenConfigured && webhookStatus?.appSecretConfigured
-                    ? 'success'
-                    : 'warning'
-                "
-              >
-                {{
-                  webhookStatus?.verifyTokenConfigured && webhookStatus?.appSecretConfigured
-                    ? 'Signed & ready'
-                    : 'Needs env setup'
-                }}
+              <BmBadge :tone="webhookConfigSummary.tone">
+                {{ webhookConfigSummary.label }}
               </BmBadge>
             </strong>
           </article>
@@ -90,9 +80,9 @@
         <section v-if="webhookDrawerOpen && webhookStatus" class="bm-card bm-auto-webhook">
           <div class="bm-auto-webhook__head">
             <div>
-              <h2>Meta Webhook Setup &amp; Health</h2>
+              <h2>Meta Webhook Configuration &amp; Account Subscription</h2>
               <p class="bm-page-sub">
-                Subscribe your Meta App webhooks to these signed endpoints so live comments, DMs, and button taps trigger automatically.
+                Configure app-level webhooks in Meta, then enable account-level subscriptions below so live comments, DMs, and button taps arrive.
               </p>
             </div>
             <router-link to="/brands/connections" class="bm-auto-link">Manage connections</router-link>
@@ -110,6 +100,30 @@
               <small class="bm-auto-hint">
                 Subscribe fields: <code>{{ webhookStatus.requiredSubscriptions.instagram.join(', ') }}</code>
               </small>
+              <div class="bm-auto-webhook__subrow">
+                <BmBadge
+                  :tone="webhookStatus.connectedChannels.instagram.accountWebhookSubscribed ? 'success' : 'warning'"
+                >
+                  {{
+                    webhookStatus.connectedChannels.instagram.accountWebhookSubscribed
+                      ? 'Account subscribed'
+                      : 'Account webhook not enabled'
+                  }}
+                </BmBadge>
+                <BmButton
+                  v-if="webhookStatus.connectedChannels.instagram.connected"
+                  variant="secondary"
+                  size="sm"
+                  :loading="subscribingNet === 'instagram'"
+                  @click="subscribeChannelWebhook('instagram')"
+                >
+                  {{
+                    webhookStatus.connectedChannels.instagram.accountWebhookSubscribed
+                      ? 'Re-subscribe IG account'
+                      : 'Enable IG account webhook'
+                  }}
+                </BmButton>
+              </div>
             </div>
 
             <div class="bm-auto-webhook__urlbox">
@@ -123,6 +137,30 @@
               <small class="bm-auto-hint">
                 Subscribe fields: <code>{{ webhookStatus.requiredSubscriptions.facebook.join(', ') }}</code>
               </small>
+              <div class="bm-auto-webhook__subrow">
+                <BmBadge
+                  :tone="webhookStatus.connectedChannels.facebook.accountWebhookSubscribed ? 'success' : 'warning'"
+                >
+                  {{
+                    webhookStatus.connectedChannels.facebook.accountWebhookSubscribed
+                      ? 'Page subscribed'
+                      : 'Page webhook not enabled'
+                  }}
+                </BmBadge>
+                <BmButton
+                  v-if="webhookStatus.connectedChannels.facebook.connected"
+                  variant="secondary"
+                  size="sm"
+                  :loading="subscribingNet === 'facebook'"
+                  @click="subscribeChannelWebhook('facebook')"
+                >
+                  {{
+                    webhookStatus.connectedChannels.facebook.accountWebhookSubscribed
+                      ? 'Re-subscribe FB Page'
+                      : 'Enable FB Page webhook'
+                  }}
+                </BmButton>
+              </div>
             </div>
           </div>
 
@@ -130,11 +168,14 @@
             <BmBadge :tone="webhookStatus.flowsEnabled ? 'success' : 'danger'">
               ENABLE_FLOWS: {{ webhookStatus.flowsEnabled ? 'ON' : 'DISABLED' }}
             </BmBadge>
-            <BmBadge :tone="webhookStatus.appSecretConfigured ? 'success' : 'warning'">
-              META_APP_SECRET: {{ webhookStatus.appSecretConfigured ? 'Configured' : 'Missing' }}
+            <BmBadge :tone="webhookStatus.instagramSigningConfigured ? 'success' : 'warning'">
+              IG Signing Secret: {{ webhookStatus.instagramSigningConfigured ? 'Configured' : 'Missing' }}
+            </BmBadge>
+            <BmBadge :tone="webhookStatus.facebookSigningConfigured ? 'success' : 'warning'">
+              FB Signing Secret: {{ webhookStatus.facebookSigningConfigured ? 'Configured' : 'Missing' }}
             </BmBadge>
             <BmBadge :tone="webhookStatus.verifyTokenConfigured ? 'success' : 'warning'">
-              META_WEBHOOK_VERIFY_TOKEN: {{ webhookStatus.verifyTokenConfigured ? 'Configured' : 'Missing' }}
+              Verify Token: {{ webhookStatus.verifyTokenConfigured ? 'Configured' : 'Missing' }}
             </BmBadge>
             <BmBadge :tone="webhookStatus.connectedChannels.facebook.connected ? 'success' : 'neutral'">
               Facebook Page: {{ webhookStatus.connectedChannels.facebook.connected ? (webhookStatus.connectedChannels.facebook.handle || 'Connected') : 'Disconnected' }}
@@ -275,7 +316,7 @@
               <div class="bm-auto-row-2">
                 <div>
                   <label for="auto-net" class="bm-label">Channel</label>
-                  <select id="auto-net" v-model="draft.network" class="bm-select" @change="loadSelectablePosts">
+                  <select id="auto-net" v-model="draft.network" class="bm-select" @change="onChannelChange">
                     <option value="instagram">Instagram</option>
                     <option value="facebook">Facebook / Messenger</option>
                     <option value="tiktok">TikTok</option>
@@ -576,6 +617,16 @@
                   rows="3"
                   placeholder="Here is the resource you requested! Tap the button below."
                 ></textarea>
+                <p
+                  v-if="previewButtons.length > 0 && ctaCardLimit > 0"
+                  class="bm-auto-hint bm-auto-charcount"
+                  :class="{ 'is-over': ctaExceedsCardLimit }"
+                >
+                  {{ combinedMainDmLength }} / {{ ctaCardLimit }} chars (interactive card limit).
+                  <template v-if="ctaExceedsCardLimit">
+                    Exceeds card limit: will send full text with clickable links instead of truncating.
+                  </template>
+                </p>
               </div>
 
               <div class="bm-auto-buttons-editor">
@@ -729,15 +780,23 @@
 
                 <!-- Main DM Card -->
                 <div class="bm-auto-dmcard">
+                  <small v-if="previewUsesPlainLinks" class="bm-auto-dmcard__mode">
+                    Full-text link delivery (exceeds card limit or channel has no card buttons)
+                  </small>
                   <p class="bm-auto-dmcard__text">
                     {{ draft.dmText.trim() || 'Your automated DM message will appear here...' }}
                   </p>
                   <p v-if="draft.followUpText.trim()" class="bm-auto-dmcard__sub">
                     {{ draft.followUpText.trim() }}
                   </p>
-                  <div v-if="previewButtons.length > 0" class="bm-auto-dmcard__btns">
+                  <div v-if="previewButtons.length > 0 && !previewUsesPlainLinks" class="bm-auto-dmcard__btns">
                     <span v-for="(b, idx) in previewButtons" :key="`pbtn-${idx}`" class="bm-auto-dmcard__btn">
                       {{ b.title }}
+                    </span>
+                  </div>
+                  <div v-else-if="previewButtons.length > 0" class="bm-auto-dmcard__plainlinks">
+                    <span v-for="(b, idx) in previewButtons" :key="`plink-${idx}`">
+                      [{{ b.title }}] {{ b.url || 'https://...' }}
                     </span>
                   </div>
                 </div>
@@ -896,15 +955,26 @@ interface SelectableFlowPost {
   likes: number | null;
 }
 
+interface WebhookChannelStatus {
+  connected: boolean;
+  handle: string | null;
+  accountId: string | null;
+  signingConfigured: boolean;
+  accountWebhookSubscribed: boolean;
+  webhookSubscribedAt: string | null;
+}
+
 interface WebhookStatusData {
   flowsEnabled: boolean;
   instagramCallbackUrl: string;
   facebookCallbackUrl: string;
   verifyTokenConfigured: boolean;
+  instagramSigningConfigured: boolean;
+  facebookSigningConfigured: boolean;
   appSecretConfigured: boolean;
   connectedChannels: {
-    instagram: { connected: boolean; handle: string | null; accountId: string | null };
-    facebook: { connected: boolean; handle: string | null; accountId: string | null };
+    instagram: WebhookChannelStatus;
+    facebook: WebhookChannelStatus;
   };
   requiredSubscriptions: {
     instagram: string[];
@@ -976,6 +1046,11 @@ const flowTemplates = ref<FlowTemplate[]>([]);
 const brandSmartLinks = ref<SmartLink[]>([]);
 const webhookStatus = ref<WebhookStatusData | null>(null);
 const webhookDrawerOpen = ref(false);
+const subscribingNet = ref<'instagram' | 'facebook' | null>(null);
+
+let workspaceLoadSeq = 0;
+let postsLoadSeq = 0;
+let builderSessionId = 0;
 
 const builderOpen = ref(false);
 const editingFlowId = ref<string | null>(null);
@@ -994,6 +1069,13 @@ const logsModalOpen = ref(false);
 const logsFlowName = ref('');
 const loadingLogs = ref(false);
 const logsEntries = ref<AutomationFlow['executions']>([]);
+
+const firstSmartLinkUrl = computed(() => {
+  const link = brandSmartLinks.value[0];
+  if (!link) return '';
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://voution.com';
+  return `${origin}/bio/${link.slug}`;
+});
 
 function makeDefaultDraft(): FlowDraftForm {
   const defaultLink = firstSmartLinkUrl.value;
@@ -1028,12 +1110,44 @@ function makeDefaultDraft(): FlowDraftForm {
 
 const draft = ref<FlowDraftForm>(makeDefaultDraft());
 
-const firstSmartLinkUrl = computed(() => {
-  const link = brandSmartLinks.value[0];
-  if (!link) return '';
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://voution.com';
-  return `${origin}/bio/${link.slug}`;
+const webhookConfigSummary = computed<{ tone: 'success' | 'warning'; label: string }>(() => {
+  const wh = webhookStatus.value;
+  if (!wh) return { tone: 'warning', label: 'Checking config' };
+  const igReady =
+    wh.connectedChannels.instagram.connected &&
+    wh.connectedChannels.instagram.signingConfigured &&
+    wh.connectedChannels.instagram.accountWebhookSubscribed;
+  const fbReady =
+    wh.connectedChannels.facebook.connected &&
+    wh.connectedChannels.facebook.signingConfigured &&
+    wh.connectedChannels.facebook.accountWebhookSubscribed;
+  if (wh.flowsEnabled && wh.verifyTokenConfigured && (igReady || fbReady)) {
+    return { tone: 'success', label: 'Account subscribed' };
+  }
+  if (wh.verifyTokenConfigured && (wh.instagramSigningConfigured || wh.facebookSigningConfigured)) {
+    return { tone: 'warning', label: 'Config OK (subscribe account)' };
+  }
+  return { tone: 'warning', label: 'Needs env setup' };
 });
+
+const ctaCardLimit = computed(() => {
+  if (draft.value.network === 'instagram') return 160;
+  if (draft.value.network === 'facebook') return 640;
+  return 0;
+});
+
+const combinedMainDmLength = computed(() => {
+  const parts = [draft.value.dmText.trim(), draft.value.followUpText.trim()].filter(Boolean);
+  return parts.join('\n\n').length;
+});
+
+const ctaExceedsCardLimit = computed(
+  () => previewButtons.value.length > 0 && ctaCardLimit.value > 0 && combinedMainDmLength.value > ctaCardLimit.value
+);
+
+const previewUsesPlainLinks = computed(
+  () => previewButtons.value.length > 0 && (ctaCardLimit.value === 0 || ctaExceedsCardLimit.value)
+);
 
 const activeFlowsCount = computed(() => flows.value.filter((f) => f.status === 'ACTIVE').length);
 const totalExecutionsCount = computed(() => flows.value.reduce((acc, f) => acc + (f.executionsCount || 0), 0));
@@ -1099,8 +1213,12 @@ function formatTimestamp(iso: string): string {
 }
 
 async function loadWorkspaceData(): Promise<void> {
+  const seq = ++workspaceLoadSeq;
   const blogId = store.activeBlogId;
   if (!blogId) {
+    flows.value = [];
+    webhookStatus.value = null;
+    brandSmartLinks.value = [];
     loading.value = false;
     return;
   }
@@ -1111,36 +1229,87 @@ async function loadWorkspaceData(): Promise<void> {
       apiRequest<{ data: AutomationFlow[] }>(`/api/v2/flows?blogId=${blogId}`),
       apiRequest<{ data: FlowTemplate[] }>('/api/v2/flows/templates'),
       apiRequest<{ data: WebhookStatusData }>(`/api/v2/flows/webhook-status?blogId=${blogId}`),
-      apiRequest<{ data: SmartLink[] }>(`/api/v2/smart-links/links?blogId=${blogId}`).catch(() => ({ data: [] }))
+      apiRequest<{ data: SmartLink[] }>(`/api/v2/smart-links/links/lite?blogId=${blogId}`).catch(() => ({ data: [] }))
     ]);
+    if (seq !== workspaceLoadSeq || store.activeBlogId !== blogId) return;
     flows.value = flRes.data;
     flowTemplates.value = tplRes.data;
     webhookStatus.value = whRes.data;
     brandSmartLinks.value = slRes.data;
   } catch (err) {
+    if (seq !== workspaceLoadSeq || store.activeBlogId !== blogId) return;
+    flows.value = [];
+    webhookStatus.value = null;
+    brandSmartLinks.value = [];
     errorBanner.value = err instanceof Error ? err.message : 'Unable to load automations.';
   } finally {
-    loading.value = false;
+    if (seq === workspaceLoadSeq) {
+      loading.value = false;
+    }
+  }
+}
+
+async function subscribeChannelWebhook(network: 'instagram' | 'facebook'): Promise<void> {
+  const blogId = store.activeBlogId;
+  if (!blogId || subscribingNet.value) return;
+  errorBanner.value = '';
+  savedBanner.value = '';
+  subscribingNet.value = network;
+  try {
+    const res = await apiRequest<{ data: { network: string; subscribedFields: string[]; webhookSubscribedAt: string } }>(
+      '/api/v2/flows/webhook-subscribe',
+      {
+        method: 'POST',
+        body: JSON.stringify({ blogId, network })
+      }
+    );
+    if (store.activeBlogId !== blogId) return;
+    savedBanner.value = `Enabled ${network} account webhook (${res.data.subscribedFields.join(', ')}).`;
+    await loadWorkspaceData();
+  } catch (err) {
+    if (store.activeBlogId !== blogId) return;
+    errorBanner.value = err instanceof Error ? err.message : `Unable to subscribe ${network} webhook.`;
+  } finally {
+    subscribingNet.value = null;
   }
 }
 
 async function loadSelectablePosts(): Promise<void> {
-  const blogId = store.activeBlogId;
-  if (!blogId) return;
+  const seq = ++postsLoadSeq;
+  const reqBlogId = store.activeBlogId;
+  const reqNetwork = draft.value.network;
+  if (!reqBlogId) {
+    selectablePosts.value = [];
+    loadingPosts.value = false;
+    return;
+  }
   loadingPosts.value = true;
   try {
     const res = await apiRequest<{ data: SelectableFlowPost[] }>(
-      `/api/v2/flows/posts?blogId=${blogId}&network=${encodeURIComponent(draft.value.network)}`
+      `/api/v2/flows/posts?blogId=${reqBlogId}&network=${encodeURIComponent(reqNetwork)}`
     );
+    if (seq !== postsLoadSeq || store.activeBlogId !== reqBlogId || draft.value.network !== reqNetwork) return;
     selectablePosts.value = res.data;
   } catch {
+    if (seq !== postsLoadSeq || store.activeBlogId !== reqBlogId || draft.value.network !== reqNetwork) return;
     selectablePosts.value = [];
   } finally {
-    loadingPosts.value = false;
+    if (seq === postsLoadSeq) {
+      loadingPosts.value = false;
+    }
   }
 }
 
+function onChannelChange(): void {
+  draft.value.targetPostIds = [];
+  simPostId.value = '';
+  selectablePosts.value = [];
+  simResult.value = null;
+  void loadSelectablePosts();
+}
+
 function openNewBuilder(): void {
+  builderSessionId += 1;
   errorBanner.value = '';
   savedBanner.value = '';
   editingFlowId.value = null;
@@ -1153,15 +1322,15 @@ function openNewBuilder(): void {
 }
 
 function openEditBuilder(fl: AutomationFlow): void {
+  builderSessionId += 1;
   errorBanner.value = '';
   savedBanner.value = '';
   editingFlowId.value = fl.id;
-  const existingButtons: FlowDmButton[] =
-    fl.dmButtons && fl.dmButtons.length > 0
-      ? fl.dmButtons.map((b) => ({ title: b.title, url: b.url }))
-      : fl.buttonUrl
-        ? [{ title: fl.buttonText || 'Open link', url: fl.buttonUrl }]
-        : [];
+  const existingButtons: FlowDmButton[] = Array.isArray(fl.dmButtons)
+    ? fl.dmButtons.map((b) => ({ title: b.title, url: b.url }))
+    : fl.buttonUrl
+      ? [{ title: fl.buttonText || 'Open link', url: fl.buttonUrl }]
+      : [];
   draft.value = {
     name: fl.name,
     network: fl.network,
@@ -1197,6 +1366,7 @@ function openEditBuilder(fl: AutomationFlow): void {
 }
 
 function applyTemplate(tpl: FlowTemplate): void {
+  builderSessionId += 1;
   errorBanner.value = '';
   savedBanner.value = '';
   editingFlowId.value = null;
@@ -1242,6 +1412,7 @@ function applyTemplate(tpl: FlowTemplate): void {
 }
 
 function closeBuilder(): void {
+  builderSessionId += 1;
   builderOpen.value = false;
   editingFlowId.value = null;
   simResult.value = null;
@@ -1313,7 +1484,7 @@ function buildPayloadFromDraft(): Record<string, unknown> {
     dmText: draft.value.triggerType === 'spam_guard' ? 'Spam guard (auto-hide only)' : draft.value.dmText.trim(),
     dmButtons: draft.value.triggerType === 'spam_guard' ? [] : cleanButtons,
     buttonText: cleanButtons[0]?.title || 'Open link',
-    ...(cleanButtons[0]?.url ? { buttonUrl: cleanButtons[0].url } : {}),
+    buttonUrl: cleanButtons[0]?.url || '',
     openingDmEnabled: draft.value.triggerType === 'spam_guard' ? false : draft.value.openingDmEnabled,
     openingDmText: draft.value.openingDmText.trim(),
     openingButtonText: draft.value.openingButtonText.trim(),
@@ -1346,23 +1517,28 @@ async function saveFlow(): Promise<void> {
     errorBanner.value = 'Select at least one post/Reel or switch to "Any post or Reel".';
     return;
   }
+  const savedName = draft.value.name.trim();
+  const saveSessionId = builderSessionId;
+  const targetFlowId = editingFlowId.value;
   savingFlow.value = true;
   try {
     const payload = buildPayloadFromDraft();
-    if (editingFlowId.value) {
-      await apiRequest(`/api/v2/flows/${encodeURIComponent(editingFlowId.value)}`, {
+    if (targetFlowId) {
+      await apiRequest(`/api/v2/flows/${encodeURIComponent(targetFlowId)}`, {
         method: 'PATCH',
         body: JSON.stringify(payload)
       });
-      savedBanner.value = `Updated automation "${draft.value.name.trim()}".`;
+      savedBanner.value = `Updated automation "${savedName}".`;
     } else {
       await apiRequest('/api/v2/flows', {
         method: 'POST',
         body: JSON.stringify(payload)
       });
-      savedBanner.value = `Created and activated "${draft.value.name.trim()}".`;
+      savedBanner.value = `Created and activated "${savedName}".`;
     }
-    closeBuilder();
+    if (builderSessionId === saveSessionId) {
+      closeBuilder();
+    }
     await loadWorkspaceData();
   } catch (err) {
     errorBanner.value = err instanceof Error ? err.message : 'Unable to save automation.';
@@ -1441,6 +1617,7 @@ async function runSimulation(): Promise<void> {
         text: sampleText,
         postId: simPostId.value.trim() || null,
         isFollower,
+        isEdit: Boolean(editingFlowId.value),
         flowDraft: buildPayloadFromDraft()
       })
     });
@@ -1464,6 +1641,12 @@ async function copyText(val: string, label: string): Promise<void> {
 watch(
   () => store.activeBlogId,
   () => {
+    flows.value = [];
+    webhookStatus.value = null;
+    brandSmartLinks.value = [];
+    selectablePosts.value = [];
+    errorBanner.value = '';
+    savedBanner.value = '';
     closeBuilder();
     void loadWorkspaceData();
   }
@@ -1568,6 +1751,24 @@ onMounted(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.bm-auto-webhook__subrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.bm-auto-charcount {
+  margin-top: 4px;
+}
+
+.bm-auto-charcount.is-over {
+  color: #f5b841;
+  font-weight: 600;
 }
 
 .bm-auto-section {
@@ -2140,6 +2341,25 @@ onMounted(() => {
 
 .bm-auto-dmcard__btn:first-child {
   border-top: 0;
+}
+
+.bm-auto-dmcard__mode {
+  display: block;
+  padding: 6px 12px 0;
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: #f5b841;
+}
+
+.bm-auto-dmcard__plainlinks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 0.75rem;
+  color: var(--bm-accent);
+  word-break: break-all;
 }
 
 .bm-auto-sim {

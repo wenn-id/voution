@@ -4474,7 +4474,7 @@ watch(() => route.path, (p) => {
 
 watch(activeTab, (tab) => {
   if (tab === 'flows') {
-    router.push('/automations');
+    router.push({ path: '/automations', query: route.query });
     return;
   }
   const target = tab === 'calendar' ? '/planner' : `/planner/${tab}`;

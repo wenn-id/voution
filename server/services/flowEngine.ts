@@ -7,17 +7,24 @@ import {
 import type {
   AutomationFlow,
   EdgeEnv,
+  FlowContactStateRow,
   FlowDelayPreset,
+  FlowDeliveryStepKind,
   FlowDmButton,
   FlowKeywordMatchMode,
   FlowPostScope,
+  FlowQuickReplyButton,
   FlowTriggerType,
   NetworkKey,
-  PlatformRepository
+  PlatformRepository,
+  StructuredFlowDmPayload
 } from '../types.js';
 
 export const DEFAULT_FOLLOW_PROMPT_TEXT =
   'Thanks for reaching out! Please follow our account first, then reply DONE to receive your link.';
+
+export const DEFAULT_FOLLOW_VERIFY_PROMPT_TEXT =
+  'Thanks for reaching out! Tap the button below (or reply VERIFY) so we can verify your follow status and send your link.';
 
 export const DEFAULT_OPENING_DM_TEXT =
   'Hey! Tap the button below and I will send your link right away.';
@@ -25,6 +32,12 @@ export const DEFAULT_OPENING_DM_TEXT =
 export const DEFAULT_OPENING_BUTTON_TEXT = 'Send me the link';
 
 export const FLOW_POSTBACK_PREFIX = 'voution_flow:';
+
+export const CTA_CARD_TEXT_LIMITS: Record<AutomationFlow['network'], number> = {
+  instagram: 160,
+  facebook: 640,
+  tiktok: 0
+};
 
 export const FLOW_DELAY_RANGES: Record<
   FlowDelayPreset,
@@ -36,31 +49,20 @@ export const FLOW_DELAY_RANGES: Record<
   relaxed: { label: 'Relaxed batch (5-10m)', minSec: 300, maxSec: 600 }
 };
 
-export interface FlowQuickReplyButton {
-  title: string;
-  payload: string;
-}
-
-export interface StructuredFlowDmPayload {
-  __voutionDm: 1;
-  text: string;
-  buttons?: FlowDmButton[];
-  quickReplies?: FlowQuickReplyButton[];
-}
-
 export interface DecodedFlowDmPayload {
   structured: boolean;
   text: string;
   buttons: FlowDmButton[];
   quickReplies: FlowQuickReplyButton[];
   displayText: string;
+  cardTruncatedRisk?: boolean;
 }
 
-export function encodeFlowDmPayload(input: {
+export function buildStructuredFlowDmPayload(input: {
   text: string;
   buttons?: FlowDmButton[];
   quickReplies?: FlowQuickReplyButton[];
-}): string {
+}): StructuredFlowDmPayload | null {
   const cleanText = String(input.text || '').trim();
   const buttons = (input.buttons ?? [])
     .filter((b) => b && typeof b.title === 'string' && b.title.trim() && typeof b.url === 'string' && b.url.trim())
@@ -72,18 +74,82 @@ export function encodeFlowDmPayload(input: {
     .map((q) => ({ title: q.title.trim().slice(0, 20), payload: q.payload.trim().slice(0, 256) }));
 
   if (buttons.length === 0 && quickReplies.length === 0) {
-    return cleanText;
+    return null;
   }
-  const payload: StructuredFlowDmPayload = {
+  return {
     __voutionDm: 1,
     text: cleanText,
     ...(buttons.length > 0 ? { buttons } : {}),
     ...(quickReplies.length > 0 ? { quickReplies } : {})
   };
-  return JSON.stringify(payload);
 }
 
-export function decodeFlowDmPayload(raw: string): DecodedFlowDmPayload {
+export function formatFlowDmFallbackText(
+  payload: Pick<StructuredFlowDmPayload, 'text' | 'buttons' | 'quickReplies'>,
+  stepKind?: FlowDeliveryStepKind | null
+): string {
+  const base = String(payload.text || '').trim();
+  const buttons = Array.isArray(payload.buttons) ? payload.buttons : [];
+  if (buttons.length > 0) {
+    const lines = [base].filter(Boolean);
+    for (const btn of buttons) {
+      lines.push(`[${btn.title}] ${btn.url}`);
+    }
+    return lines.join('\n');
+  }
+  const quickReplies = Array.isArray(payload.quickReplies) ? payload.quickReplies : [];
+  if (quickReplies.length > 0) {
+    if (stepKind === 'opening') {
+      return `${base}\n\nReply SEND to receive your link.`.trim();
+    }
+    if (stepKind === 'follow_verify') {
+      return `${base}\n\nReply VERIFY so we can check your follow status and send your link.`.trim();
+    }
+    if (stepKind === 'follow_gate') {
+      return `${base}\n\nReply DONE once you have followed.`.trim();
+    }
+    return `${base}\n\nReply SEND to continue.`.trim();
+  }
+  return base;
+}
+
+export function encodeFlowDmPayload(input: {
+  text: string;
+  buttons?: FlowDmButton[];
+  quickReplies?: FlowQuickReplyButton[];
+}): string {
+  const structured = buildStructuredFlowDmPayload(input);
+  if (!structured) return String(input.text || '').trim();
+  return JSON.stringify(structured);
+}
+
+export function decodeFlowDmPayload(
+  raw: string,
+  explicitStructured?: StructuredFlowDmPayload | null,
+  stepKind?: FlowDeliveryStepKind | null
+): DecodedFlowDmPayload {
+  if (explicitStructured && explicitStructured.__voutionDm === 1 && typeof explicitStructured.text === 'string') {
+    const buttons: FlowDmButton[] = Array.isArray(explicitStructured.buttons)
+      ? explicitStructured.buttons
+          .filter((b) => b && typeof b.title === 'string' && typeof b.url === 'string' && b.title.trim() && b.url.trim())
+          .slice(0, 3)
+          .map((b) => ({ title: b.title.trim().slice(0, 20), url: b.url.trim() }))
+      : [];
+    const quickReplies: FlowQuickReplyButton[] = Array.isArray(explicitStructured.quickReplies)
+      ? explicitStructured.quickReplies
+          .filter((q) => q && typeof q.title === 'string' && typeof q.payload === 'string' && q.title.trim() && q.payload.trim())
+          .slice(0, 5)
+          .map((q) => ({ title: q.title.trim().slice(0, 20), payload: q.payload.trim() }))
+      : [];
+    const text = explicitStructured.text.trim();
+    return {
+      structured: buttons.length > 0 || quickReplies.length > 0,
+      text,
+      buttons,
+      quickReplies,
+      displayText: formatFlowDmFallbackText({ text, buttons, quickReplies }, stepKind)
+    };
+  }
   const trimmed = String(raw || '').trim();
   if (trimmed.startsWith('{"__voutionDm":1')) {
     try {
@@ -101,19 +167,13 @@ export function decodeFlowDmPayload(raw: string): DecodedFlowDmPayload {
               .slice(0, 5)
               .map((q) => ({ title: q.title.trim().slice(0, 20), payload: q.payload.trim() }))
           : [];
-        const lines = [parsed.text.trim()].filter(Boolean);
-        for (const btn of buttons) {
-          lines.push(`[${btn.title}] ${btn.url}`);
-        }
-        if (quickReplies.length > 0) {
-          lines.push(`Buttons: ${quickReplies.map((q) => `[${q.title}]`).join(' ')}`);
-        }
+        const text = parsed.text.trim();
         return {
-          structured: true,
-          text: parsed.text.trim(),
+          structured: buttons.length > 0 || quickReplies.length > 0,
+          text,
           buttons,
           quickReplies,
-          displayText: lines.join('\n')
+          displayText: formatFlowDmFallbackText({ text, buttons, quickReplies }, stepKind)
         };
       }
     } catch {
@@ -129,18 +189,53 @@ export function decodeFlowDmPayload(raw: string): DecodedFlowDmPayload {
   };
 }
 
-export function buildFlowPostbackPayload(flowId: string, action: 'unlock' | 'check_follow'): string {
-  return `${FLOW_POSTBACK_PREFIX}${flowId}:${action}`;
+export function computeFlowOfferRevision(flow: AutomationFlow): string {
+  const canonical = JSON.stringify({
+    network: flow.network,
+    triggerType: normalizeFlowTriggerType(flow.triggerType),
+    postScope: normalizeFlowPostScope(flow.postScope),
+    targetPostIds: [...(flow.targetPostIds ?? [])].sort(),
+    dmText: flow.dmText ?? '',
+    followUpText: flow.followUpText ?? '',
+    dmButtons: Array.isArray(flow.dmButtons) ? flow.dmButtons : null,
+    buttonUrl: flow.buttonUrl ?? '',
+    requireFollow: Boolean(flow.requireFollow),
+    openingDmEnabled: Boolean(flow.openingDmEnabled)
+  });
+  let h1 = 2166136261;
+  let h2 = 33554467;
+  for (let i = 0; i < canonical.length; i += 1) {
+    const ch = canonical.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 16777619);
+    h2 ^= ch + i;
+    h2 = Math.imul(h2, 2654435761);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`.slice(0, 12);
+}
+
+export function buildFlowPostbackPayload(
+  flowId: string,
+  action: 'unlock' | 'check_follow',
+  flowRevision?: string
+): string {
+  return flowRevision
+    ? `${FLOW_POSTBACK_PREFIX}${flowId}:${action}:${flowRevision}`
+    : `${FLOW_POSTBACK_PREFIX}${flowId}:${action}`;
 }
 
 export function parseFlowPostbackPayload(
   raw: string | null | undefined
-): { flowId: string; action: 'unlock' | 'check_follow' } | null {
+): { flowId: string; action: 'unlock' | 'check_follow'; revision: string | null } | null {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  const match = /^voution_flow:([A-Za-z0-9_-]{3,80}):(unlock|check_follow)$/.exec(trimmed);
+  const match = /^voution_flow:([A-Za-z0-9_-]{3,80}):(unlock|check_follow)(?::([a-f0-9]{6,24}))?$/.exec(trimmed);
   if (!match) return null;
-  return { flowId: match[1], action: match[2] as 'unlock' | 'check_follow' };
+  return {
+    flowId: match[1],
+    action: match[2] as 'unlock' | 'check_follow',
+    revision: match[3] || null
+  };
 }
 
 export function normalizeFlowTriggerType(raw: unknown): FlowTriggerType {
@@ -207,6 +302,8 @@ export interface InboundFlowMatchInput {
   senderId?: string | null;
   postbackPayload?: string | null;
   isFollower?: boolean | null;
+  contactStates?: FlowContactStateRow[];
+  activeDedupeFlowIds?: Iterable<string>;
   nowMs?: number;
   seed?: string;
 }
@@ -215,7 +312,12 @@ export interface MatchedAutomationFlow {
   id: string;
   name: string;
   triggerType: FlowTriggerType;
+  /** Always human-readable text for rollback safety in pending_flow_deliveries.dm_payload. */
   dmPayload: string;
+  /** Structured Meta template / quick-reply instructions stored separately in flow_delivery_extensions. */
+  structuredPayload: StructuredFlowDmPayload | null;
+  stepKind: FlowDeliveryStepKind;
+  flowRevision: string;
   delaySeconds: number;
   gatedByFollow: boolean;
   openingStep: boolean;
@@ -223,6 +325,8 @@ export interface MatchedAutomationFlow {
   publicReplyText: string | null;
   matchedKeyword: string | null;
   dedupeKey: string | null;
+  cooldownMinutes: number;
+  postId: string | null;
 }
 
 export interface MatchedSpamFlow {
@@ -237,7 +341,31 @@ export interface SkippedAutomationFlow {
   reason: string;
 }
 
-const FOLLOW_UNLOCK_WORDS = new Set(['done', 'followed', 'sudah', 'udah', 'ok', 'ready']);
+const FOLLOW_UNLOCK_WORDS = new Set([
+  'done',
+  'followed',
+  'sudah',
+  'udah',
+  'ok',
+  'ready',
+  'verify',
+  'verified',
+  'check',
+  'cek',
+  'imfollowing'
+]);
+
+const OPENING_CONTINUE_WORDS = new Set([
+  'send',
+  'yes',
+  'ok',
+  'link',
+  'lanjut',
+  'kirim',
+  'mau',
+  'ready',
+  'go'
+]);
 
 function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -249,6 +377,10 @@ function normalizeExactText(raw: string): string {
     .toLowerCase()
     .replace(/^[\s"'`.,!?#@]+|[\s"'`.,!?]+$/g, '')
     .replace(/\s+/g, ' ');
+}
+
+function compactAckToken(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
 export function matchesAnyKeyword(
@@ -289,35 +421,92 @@ export function matchesAnyKeyword(
   return null;
 }
 
-function buildMainFlowDmPayload(f: AutomationFlow): string {
-  const buttons = Array.isArray(f.dmButtons)
-    ? f.dmButtons.filter((b) => b && b.title?.trim() && b.url?.trim()).slice(0, 3)
-    : [];
+function buildMainFlowDmContent(f: AutomationFlow): {
+  dmPayload: string;
+  structuredPayload: StructuredFlowDmPayload | null;
+} {
   const baseText = [f.dmText?.trim(), f.followUpText?.trim()].filter(Boolean).join('\n\n');
-  if (buttons.length > 0) {
-    return encodeFlowDmPayload({
-      text: baseText || f.dmText || 'Here is your link:',
-      buttons
-    });
+  // Distinguish an explicit empty dmButtons array (user chose text-only DM) from undefined (legacy pre-PR flow).
+  if (Array.isArray(f.dmButtons)) {
+    const buttons = f.dmButtons.filter((b) => b && b.title?.trim() && b.url?.trim()).slice(0, 3);
+    if (buttons.length === 0) {
+      return { dmPayload: baseText || f.dmText || '', structuredPayload: null };
+    }
+    const textForCard = baseText || f.dmText || 'Here is your link:';
+    const cardLimit = CTA_CARD_TEXT_LIMITS[f.network] ?? 0;
+    const plainFallback = formatFlowDmFallbackText({ text: textForCard, buttons }, 'main');
+    // Only send a Meta card template when the text fits within the network's card limit without truncation;
+    // otherwise deliver the full untruncated text + labeled links so no instructions are silently dropped.
+    if (cardLimit > 0 && textForCard.length <= cardLimit) {
+      return {
+        dmPayload: plainFallback,
+        structuredPayload: buildStructuredFlowDmPayload({ text: textForCard, buttons })
+      };
+    }
+    return {
+      dmPayload: plainFallback,
+      structuredPayload: null
+    };
   }
-  return `${f.dmText} ${f.buttonUrl}`.trim();
+  const legacyText = `${baseText} ${f.buttonUrl || ''}`.trim();
+  return { dmPayload: legacyText, structuredPayload: null };
 }
 
-function buildFollowGateDmPayload(f: AutomationFlow): string {
-  const promptText = f.followPromptText?.trim() || DEFAULT_FOLLOW_PROMPT_TEXT;
-  const usesInteractive = Boolean(f.openingDmEnabled) || Boolean(f.dmButtons && f.dmButtons.length > 0);
+function buildFollowGateContent(
+  f: AutomationFlow,
+  flowRevision: string,
+  followStatusUnknown: boolean
+): {
+  dmPayload: string;
+  structuredPayload: StructuredFlowDmPayload | null;
+  stepKind: 'follow_gate' | 'follow_verify';
+} {
+  const stepKind: 'follow_gate' | 'follow_verify' = followStatusUnknown ? 'follow_verify' : 'follow_gate';
+  const promptText = followStatusUnknown
+    ? DEFAULT_FOLLOW_VERIFY_PROMPT_TEXT
+    : f.followPromptText?.trim() || DEFAULT_FOLLOW_PROMPT_TEXT;
+  const usesInteractive =
+    followStatusUnknown ||
+    Boolean(f.openingDmEnabled) ||
+    Boolean(Array.isArray(f.dmButtons) && f.dmButtons.length > 0);
   if (usesInteractive) {
-    return encodeFlowDmPayload({
-      text: promptText,
-      quickReplies: [
-        {
-          title: "I'm following!",
-          payload: buildFlowPostbackPayload(f.id, 'check_follow')
-        }
-      ]
-    });
+    const quickReplies: FlowQuickReplyButton[] = [
+      {
+        title: followStatusUnknown ? 'Verify & get link' : "I'm following!",
+        payload: buildFlowPostbackPayload(f.id, 'check_follow', flowRevision)
+      }
+    ];
+    return {
+      dmPayload: formatFlowDmFallbackText({ text: promptText, quickReplies }, stepKind),
+      structuredPayload: buildStructuredFlowDmPayload({ text: promptText, quickReplies }),
+      stepKind
+    };
   }
-  return promptText;
+  return {
+    dmPayload: promptText,
+    structuredPayload: null,
+    stepKind
+  };
+}
+
+function buildOpeningStepContent(
+  f: AutomationFlow,
+  flowRevision: string
+): {
+  dmPayload: string;
+  structuredPayload: StructuredFlowDmPayload | null;
+} {
+  const text = f.openingDmText?.trim() || DEFAULT_OPENING_DM_TEXT;
+  const quickReplies: FlowQuickReplyButton[] = [
+    {
+      title: f.openingButtonText?.trim() || DEFAULT_OPENING_BUTTON_TEXT,
+      payload: buildFlowPostbackPayload(f.id, 'unlock', flowRevision)
+    }
+  ];
+  return {
+    dmPayload: formatFlowDmFallbackText({ text, quickReplies }, 'opening'),
+    structuredPayload: buildStructuredFlowDmPayload({ text, quickReplies })
+  };
 }
 
 export function evaluateInboundFlows(input: InboundFlowMatchInput): {
@@ -325,11 +514,14 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
   dmMatches: MatchedAutomationFlow[];
   skipped: SkippedAutomationFlow[];
 } {
-  const nowMs = input.nowMs ?? Date.now();
   const active = input.flows.filter(
     (f) => f.blogId === input.blogId && f.network === input.network && f.status === 'ACTIVE'
   );
   const skipped: SkippedAutomationFlow[] = [];
+  const stateByFlow = new Map<string, FlowContactStateRow>(
+    (input.contactStates ?? []).map((s) => [s.flowId, s])
+  );
+  const activeDedupeSet = new Set<string>(input.activeDedupeFlowIds ?? []);
 
   // 0. Handle explicit interactive Quick Reply / Postback button taps (2-step Opening DM & Follow Gate)
   const postback = parseFlowPostbackPayload(input.postbackPayload);
@@ -338,12 +530,62 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
     if (!targetFlow) {
       return { spamMatches: [], dmMatches: [], skipped };
     }
+    const currentRev = computeFlowOfferRevision(targetFlow);
+    const pendingState = stateByFlow.get(targetFlow.id);
+    const expectedStage =
+      postback.action === 'unlock' ? 'awaiting_opening_reply' : 'awaiting_follow_confirm';
+
+    if (!pendingState || pendingState.stage !== expectedStage) {
+      skipped.push({
+        id: targetFlow.id,
+        name: targetFlow.name,
+        reason: 'No matching pending interactive step for this contact'
+      });
+      return { spamMatches: [], dmMatches: [], skipped };
+    }
+    if (
+      pendingState.flowRevision !== currentRev ||
+      (postback.revision && postback.revision !== currentRev)
+    ) {
+      skipped.push({
+        id: targetFlow.id,
+        name: targetFlow.name,
+        reason: 'Flow offer changed since this button was sent; contact must re-trigger'
+      });
+      return { spamMatches: [], dmMatches: [], skipped };
+    }
+
     const requireFollow = Boolean(targetFlow.requireFollow);
-    const followerVerified = input.isFollower === true;
-    const gatedByFollow = requireFollow && !followerVerified;
-    const dmPayload = gatedByFollow
-      ? buildFollowGateDmPayload(targetFlow)
-      : buildMainFlowDmPayload(targetFlow);
+    if (requireFollow && input.isFollower !== true) {
+      const followUnknown = input.isFollower !== false;
+      const gate = buildFollowGateContent(targetFlow, currentRev, followUnknown);
+      return {
+        spamMatches: [],
+        dmMatches: [
+          {
+            id: targetFlow.id,
+            name: targetFlow.name,
+            triggerType: normalizeFlowTriggerType(targetFlow.triggerType),
+            dmPayload: gate.dmPayload,
+            structuredPayload: gate.structuredPayload,
+            stepKind: gate.stepKind,
+            flowRevision: currentRev,
+            delaySeconds: 0,
+            gatedByFollow: true,
+            openingStep: false,
+            autoLikeComment: false,
+            publicReplyText: null,
+            matchedKeyword: postback.action,
+            dedupeKey: null,
+            cooldownMinutes: 0,
+            postId: pendingState.postId
+          }
+        ],
+        skipped
+      };
+    }
+
+    const main = buildMainFlowDmContent(targetFlow);
     return {
       spamMatches: [],
       dmMatches: [
@@ -351,14 +593,19 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
           id: targetFlow.id,
           name: targetFlow.name,
           triggerType: normalizeFlowTriggerType(targetFlow.triggerType),
-          dmPayload,
+          dmPayload: main.dmPayload,
+          structuredPayload: main.structuredPayload,
+          stepKind: 'main',
+          flowRevision: currentRev,
           delaySeconds: 0,
-          gatedByFollow,
+          gatedByFollow: false,
           openingStep: false,
           autoLikeComment: false,
           publicReplyText: null,
           matchedKeyword: postback.action,
-          dedupeKey: null
+          dedupeKey: null,
+          cooldownMinutes: 0,
+          postId: pendingState.postId
         }
       ],
       skipped
@@ -387,25 +634,89 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
     return { spamMatches, dmMatches: [], skipped };
   }
 
-  // 2. Match DM / Comment / Story reply / Story mention triggers
+  // 2. Resume pending contact states on text DM replies (quick-reply fallback & follow-gate DONE/VERIFY)
   const dmMatches: MatchedAutomationFlow[] = [];
-  const normToken = input.text.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-  const isUnlockAck = FOLLOW_UNLOCK_WORDS.has(normToken);
+  const resumedFlowIds = new Set<string>();
+  const normToken = compactAckToken(input.text);
   const incomingPostId = typeof input.postId === 'string' ? input.postId.trim() : '';
   const senderId = typeof input.senderId === 'string' ? input.senderId.trim() : '';
 
+  if (input.eventKind === 'dm_keyword' && stateByFlow.size > 0 && normToken) {
+    for (const f of active) {
+      const pendingState = stateByFlow.get(f.id);
+      if (!pendingState) continue;
+      const currentRev = computeFlowOfferRevision(f);
+      if (pendingState.flowRevision !== currentRev) continue;
+
+      const fallbackToken = pendingState.fallbackKeyword ? compactAckToken(pendingState.fallbackKeyword) : '';
+      const openingBtnToken = compactAckToken(f.openingButtonText || DEFAULT_OPENING_BUTTON_TEXT);
+
+      const matchesOpeningReply =
+        pendingState.stage === 'awaiting_opening_reply' &&
+        (OPENING_CONTINUE_WORDS.has(normToken) ||
+          (Boolean(fallbackToken) && normToken === fallbackToken) ||
+          (Boolean(openingBtnToken) && normToken === openingBtnToken));
+
+      const matchesFollowConfirm =
+        pendingState.stage === 'awaiting_follow_confirm' &&
+        (FOLLOW_UNLOCK_WORDS.has(normToken) ||
+          (Boolean(fallbackToken) && normToken === fallbackToken));
+
+      if (!matchesOpeningReply && !matchesFollowConfirm) continue;
+
+      resumedFlowIds.add(f.id);
+      const requireFollow = Boolean(f.requireFollow);
+      if (requireFollow && input.isFollower !== true) {
+        const followUnknown = input.isFollower !== false;
+        const gate = buildFollowGateContent(f, currentRev, followUnknown);
+        dmMatches.push({
+          id: f.id,
+          name: f.name,
+          triggerType: normalizeFlowTriggerType(f.triggerType),
+          dmPayload: gate.dmPayload,
+          structuredPayload: gate.structuredPayload,
+          stepKind: gate.stepKind,
+          flowRevision: currentRev,
+          delaySeconds: 0,
+          gatedByFollow: true,
+          openingStep: false,
+          autoLikeComment: false,
+          publicReplyText: null,
+          matchedKeyword: matchesOpeningReply ? 'opening_text_continue' : 'follow_text_confirm',
+          dedupeKey: null,
+          cooldownMinutes: 0,
+          postId: pendingState.postId
+        });
+      } else {
+        const main = buildMainFlowDmContent(f);
+        dmMatches.push({
+          id: f.id,
+          name: f.name,
+          triggerType: normalizeFlowTriggerType(f.triggerType),
+          dmPayload: main.dmPayload,
+          structuredPayload: main.structuredPayload,
+          stepKind: 'main',
+          flowRevision: currentRev,
+          delaySeconds: 0,
+          gatedByFollow: false,
+          openingStep: false,
+          autoLikeComment: false,
+          publicReplyText: null,
+          matchedKeyword: matchesOpeningReply ? 'opening_text_continue' : 'follow_text_confirm',
+          dedupeKey: null,
+          cooldownMinutes: 0,
+          postId: pendingState.postId
+        });
+      }
+    }
+  }
+
+  // 3. Match fresh DM / Comment / Story reply / Story mention triggers
   for (const f of active) {
+    if (resumedFlowIds.has(f.id)) continue;
     const tType = normalizeFlowTriggerType(f.triggerType);
     if (tType === 'spam_guard') continue;
-
-    // Allow a follow-gate text unlock ("DONE" / "SUDAH") sent via DM to unlock a comment flow with requireFollow
-    const isFollowUnlockDmForCommentFlow =
-      input.eventKind === 'dm_keyword' &&
-      tType === 'comment' &&
-      Boolean(f.requireFollow) &&
-      isUnlockAck;
-
-    if (tType !== input.eventKind && !isFollowUnlockDmForCommentFlow) continue;
+    if (tType !== input.eventKind) continue;
 
     // Specific Post / Reel targeting on comments
     if (input.eventKind === 'comment' && normalizeFlowPostScope(f.postScope) === 'specific') {
@@ -425,8 +736,9 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
     }
 
     // Exclude keywords check (never trigger if comment/DM contains excluded words)
-    if (!isFollowUnlockDmForCommentFlow && Array.isArray(f.excludeKeywords) && f.excludeKeywords.length > 0) {
-      const excludedHit = matchesAnyKeyword(input.text, f.excludeKeywords, 'word') ||
+    if (Array.isArray(f.excludeKeywords) && f.excludeKeywords.length > 0) {
+      const excludedHit =
+        matchesAnyKeyword(input.text, f.excludeKeywords, 'word') ||
         matchesAnyKeyword(input.text, f.excludeKeywords, 'contains');
       if (excludedHit) {
         skipped.push({
@@ -443,10 +755,7 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
       f.commentTrigger === 'all'
         ? null
         : matchesAnyKeyword(input.text, f.keywords, matchMode);
-    const triggerOk =
-      f.commentTrigger === 'all' ||
-      Boolean(matchedKeyword) ||
-      (Boolean(f.requireFollow) && input.eventKind === 'dm_keyword' && isUnlockAck);
+    const triggerOk = f.commentTrigger === 'all' || Boolean(matchedKeyword);
     if (!triggerOk) {
       skipped.push({
         id: f.id,
@@ -456,60 +765,50 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
       continue;
     }
 
-    // Per-user-per-post deduplication / cooldown check (skip only on initial trigger, not follow-unlock DM)
-    const dedupeKey =
-      !isFollowUnlockDmForCommentFlow && senderId
-        ? `${senderId}:${incomingPostId || 'global'}`
-        : null;
-    if (f.dedupePerUserPerPost && dedupeKey && f.sentTracker && Object.hasOwn(f.sentTracker, dedupeKey)) {
-      const prevSentMs = Date.parse(f.sentTracker[dedupeKey]);
-      const cooldownMin = typeof f.cooldownMinutes === 'number' && Number.isFinite(f.cooldownMinutes)
-        ? Math.max(0, f.cooldownMinutes)
+    // Durable per-user-per-post deduplication / cooldown check (populated from flow_dedupe_records)
+    const dedupeKey = senderId ? `${senderId}:${incomingPostId || 'global'}` : null;
+    const cooldownMinutes =
+      typeof f.cooldownMinutes === 'number' && Number.isFinite(f.cooldownMinutes)
+        ? Math.max(0, Math.round(f.cooldownMinutes))
         : 0;
-      if (cooldownMin === 0) {
-        skipped.push({
-          id: f.id,
-          name: f.name,
-          reason: 'Already sent once to this user on this post (dedup active)'
-        });
-        continue;
-      }
-      if (Number.isFinite(prevSentMs) && nowMs - prevSentMs < cooldownMin * 60_000) {
-        skipped.push({
-          id: f.id,
-          name: f.name,
-          reason: `User is within ${cooldownMin}-minute cooldown window`
-        });
-        continue;
-      }
+    if (f.dedupePerUserPerPost && activeDedupeSet.has(f.id)) {
+      skipped.push({
+        id: f.id,
+        name: f.name,
+        reason:
+          cooldownMinutes > 0
+            ? `User is within ${cooldownMinutes}-minute cooldown window`
+            : 'Already sent once to this user on this post (dedup active)'
+      });
+      continue;
     }
 
-    // Determine DM payload:
-    // 1) If 2-step Opening DM is enabled on the initial trigger, send opt-in message + Quick Reply button first.
-    // 2) Else if mandatory-follow gate is enabled and follower is not verified, send follow prompt.
-    // 3) Else deliver main DM (interactive CTA button card when dmButtons present, or legacy text + URL).
+    const currentRev = computeFlowOfferRevision(f);
     const requireFollow = Boolean(f.requireFollow);
-    const followerVerified = input.isFollower === true;
-    const useOpeningStep =
-      Boolean(f.openingDmEnabled) && !isFollowUnlockDmForCommentFlow;
+    const useOpeningStep = Boolean(f.openingDmEnabled);
 
     let dmPayload: string;
+    let structuredPayload: StructuredFlowDmPayload | null = null;
+    let stepKind: FlowDeliveryStepKind = 'main';
     let gatedByFollow = false;
+
     if (useOpeningStep) {
-      dmPayload = encodeFlowDmPayload({
-        text: f.openingDmText?.trim() || DEFAULT_OPENING_DM_TEXT,
-        quickReplies: [
-          {
-            title: f.openingButtonText?.trim() || DEFAULT_OPENING_BUTTON_TEXT,
-            payload: buildFlowPostbackPayload(f.id, 'unlock')
-          }
-        ]
-      });
-    } else if (requireFollow && !followerVerified) {
+      const opening = buildOpeningStepContent(f, currentRev);
+      dmPayload = opening.dmPayload;
+      structuredPayload = opening.structuredPayload;
+      stepKind = 'opening';
+    } else if (requireFollow && input.isFollower !== true) {
+      const followUnknown = input.isFollower !== false;
+      const gate = buildFollowGateContent(f, currentRev, followUnknown);
+      dmPayload = gate.dmPayload;
+      structuredPayload = gate.structuredPayload;
+      stepKind = gate.stepKind;
       gatedByFollow = true;
-      dmPayload = buildFollowGateDmPayload(f);
     } else {
-      dmPayload = buildMainFlowDmPayload(f);
+      const main = buildMainFlowDmContent(f);
+      dmPayload = main.dmPayload;
+      structuredPayload = main.structuredPayload;
+      stepKind = 'main';
     }
 
     const delaySeconds = computeFlowDelaySeconds(
@@ -531,13 +830,18 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
       name: f.name,
       triggerType: tType,
       dmPayload,
+      structuredPayload,
+      stepKind,
+      flowRevision: currentRev,
       delaySeconds,
       gatedByFollow,
       openingStep: useOpeningStep,
       autoLikeComment: input.eventKind === 'comment' && Boolean(f.autoLikeComment),
       publicReplyText,
       matchedKeyword,
-      dedupeKey: f.dedupePerUserPerPost ? dedupeKey : null
+      dedupeKey: f.dedupePerUserPerPost ? dedupeKey : null,
+      cooldownMinutes,
+      postId: incomingPostId || null
     });
   }
 
@@ -547,7 +851,8 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
 /**
  * Queries Instagram Graph API for the commenter/DM sender's live follower relationship
  * (`is_user_follow_business`). Returns true/false when Graph API reports the boolean,
- * or null when unavailable/unsupported so the caller degrades safely.
+ * or null when unavailable/unsupported (including credential-read errors) so the webhook
+ * can still persist the inbound event and treat follow status as unknown.
  */
 export async function checkInstagramFollowerStatus(params: {
   repo: PlatformRepository;
@@ -556,11 +861,15 @@ export async function checkInstagramFollowerStatus(params: {
   senderId: string;
 }): Promise<boolean | null> {
   if (!params.senderId?.trim()) return null;
-  const stored = await params.repo.getOAuthCredential(params.blogId, 'instagram');
-  if (!stored?.accessToken || stored.accessToken.startsWith('public:') || stored.accessToken.startsWith('apikey:')) {
-    return null;
-  }
   try {
+    const stored = await params.repo.getOAuthCredential(params.blogId, 'instagram');
+    if (
+      !stored?.accessToken ||
+      stored.accessToken.startsWith('public:') ||
+      stored.accessToken.startsWith('apikey:')
+    ) {
+      return null;
+    }
     const cred = await ensureFreshOAuthCredential({ repo: params.repo, env: params.env, cred: stored });
     const { rawToken, graphBase } = resolveInstagramGraphContext(cred, params.env);
     const res = await fetchWithTimeout(

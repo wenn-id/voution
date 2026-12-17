@@ -52,7 +52,10 @@ import {
   type DailyMetricPoint,
   type DeletedBrandAdminEntry,
   type EvolutionPostRow,
+  type FlowContactStateRow,
   type FlowDeliveryReceiptRow,
+  type FlowDeliveryStepKind,
+  type StructuredFlowDmPayload,
   type InboxMessage,
   type InvitationRow,
   type InvoiceItem,
@@ -4913,43 +4916,335 @@ export class D1PlatformRepository implements PlatformRepository {
       .run();
   }
 
+  private flowAuxSchemaReady = false;
+
+  private async ensureFlowAuxTables(): Promise<void> {
+    if (this.flowAuxSchemaReady) return;
+    await this.db.batch([
+      this.db.prepare(
+        `CREATE TABLE IF NOT EXISTS flow_delivery_extensions (
+           delivery_key TEXT PRIMARY KEY,
+           structured_json TEXT,
+           dedupe_key TEXT,
+           cooldown_minutes INTEGER NOT NULL DEFAULT 0,
+           flow_revision TEXT,
+           step_kind TEXT,
+           post_id TEXT,
+           delivered_text TEXT,
+           created_at TEXT NOT NULL
+         )`
+      ),
+      this.db.prepare(
+        `CREATE TABLE IF NOT EXISTS flow_dedupe_records (
+           flow_id TEXT NOT NULL,
+           dedupe_key TEXT NOT NULL,
+           delivery_key TEXT NOT NULL,
+           state TEXT NOT NULL,
+           cooldown_minutes INTEGER NOT NULL DEFAULT 0,
+           reserved_at TEXT NOT NULL,
+           sent_at TEXT,
+           expires_at TEXT,
+           PRIMARY KEY (flow_id, dedupe_key)
+         )`
+      ),
+      this.db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_flow_dedupe_delivery ON flow_dedupe_records(delivery_key)`
+      ),
+      this.db.prepare(
+        `CREATE TABLE IF NOT EXISTS flow_contact_states (
+           blog_id INTEGER NOT NULL,
+           network TEXT NOT NULL,
+           sender_id TEXT NOT NULL,
+           flow_id TEXT NOT NULL,
+           stage TEXT NOT NULL,
+           flow_revision TEXT NOT NULL,
+           post_id TEXT,
+           fallback_keyword TEXT,
+           updated_at TEXT NOT NULL,
+           expires_at TEXT NOT NULL,
+           PRIMARY KEY (blog_id, network, sender_id, flow_id)
+         )`
+      )
+    ]);
+    this.flowAuxSchemaReady = true;
+  }
+
   async enqueueFlowDeliveries(rows: PendingFlowDeliveryRow[]): Promise<number> {
+    const res = await this.enqueueFlowDeliveriesAtomic(rows);
+    return res.enqueuedKeys.length;
+  }
+
+  async enqueueFlowDeliveriesAtomic(
+    rows: PendingFlowDeliveryRow[]
+  ): Promise<{ enqueuedKeys: string[]; skippedDedupeKeys: string[] }> {
     await this.ensureReady();
-    if (rows.length === 0) return 0;
+    if (rows.length === 0) return { enqueuedKeys: [], skippedDedupeKeys: [] };
+    await this.ensureFlowAuxTables();
     const fallbackIso = new Date().toISOString();
-    const stmts = rows.map((r) =>
-      this.db
-        .prepare(
-          `INSERT OR IGNORE INTO pending_flow_deliveries (
-             delivery_key, user_id, blog_id, thread_id, flow_id, network,
-             sender_id, comment_id, contact_handle, trigger_text, dm_payload,
-             status, attempts, last_error, next_retry_at, claimed_at, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, NULL, ?, NULL, ?, ?)`
-        )
-        .bind(
-          r.deliveryKey,
-          r.userId,
-          r.blogId,
-          r.threadId,
-          r.flowId,
-          r.network,
-          r.senderId,
-          r.commentId,
-          r.contactHandle,
-          r.triggerText,
-          r.dmPayload,
-          r.nextRetryAt || fallbackIso,
-          r.createdAt || fallbackIso,
-          r.updatedAt || fallbackIso
-        )
-    );
-    for (let i = 0; i < stmts.length; i += 60) {
-      await this.db.batch(stmts.slice(i, i + 60));
+    const enqueuedKeys: string[] = [];
+    const skippedDedupeKeys: string[] = [];
+
+    for (const r of rows) {
+      const createdAt = r.createdAt || fallbackIso;
+      const updatedAt = r.updatedAt || fallbackIso;
+      const nextRetryAt = r.nextRetryAt || fallbackIso;
+      const cooldownMinutes =
+        typeof r.cooldownMinutes === 'number' && Number.isFinite(r.cooldownMinutes)
+          ? Math.max(0, Math.round(r.cooldownMinutes))
+          : 0;
+      const structuredJson = r.structuredPayload ? JSON.stringify(r.structuredPayload) : null;
+
+      if (r.dedupeKey) {
+        const pendingExpiresIso =
+          cooldownMinutes > 0
+            ? new Date(Date.parse(createdAt) + cooldownMinutes * 60_000).toISOString()
+            : null;
+        const batchRes = await this.db.batch([
+          this.db
+            .prepare(
+              `DELETE FROM flow_dedupe_records
+               WHERE flow_id = ? AND dedupe_key = ?
+                 AND expires_at IS NOT NULL AND expires_at <= ?`
+            )
+            .bind(r.flowId, r.dedupeKey, createdAt),
+          this.db
+            .prepare(
+              `INSERT INTO flow_dedupe_records (
+                 flow_id, dedupe_key, delivery_key, state, cooldown_minutes, reserved_at, sent_at, expires_at
+               ) VALUES (?, ?, ?, 'PENDING', ?, ?, NULL, ?)
+               ON CONFLICT(flow_id, dedupe_key) DO NOTHING`
+            )
+            .bind(r.flowId, r.dedupeKey, r.deliveryKey, cooldownMinutes, createdAt, pendingExpiresIso),
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO pending_flow_deliveries (
+                 delivery_key, user_id, blog_id, thread_id, flow_id, network,
+                 sender_id, comment_id, contact_handle, trigger_text, dm_payload,
+                 status, attempts, last_error, next_retry_at, claimed_at, created_at, updated_at
+               )
+               SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, NULL, ?, NULL, ?, ?
+               WHERE EXISTS (
+                 SELECT 1 FROM flow_dedupe_records
+                 WHERE flow_id = ? AND dedupe_key = ? AND delivery_key = ?
+               )`
+            )
+            .bind(
+              r.deliveryKey,
+              r.userId,
+              r.blogId,
+              r.threadId,
+              r.flowId,
+              r.network,
+              r.senderId,
+              r.commentId,
+              r.contactHandle,
+              r.triggerText,
+              r.dmPayload,
+              nextRetryAt,
+              createdAt,
+              updatedAt,
+              r.flowId,
+              r.dedupeKey,
+              r.deliveryKey
+            ),
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO flow_delivery_extensions (
+                 delivery_key, structured_json, dedupe_key, cooldown_minutes, flow_revision, step_kind, post_id, delivered_text, created_at
+               )
+               SELECT ?, ?, ?, ?, ?, ?, ?, NULL, ?
+               WHERE EXISTS (SELECT 1 FROM pending_flow_deliveries WHERE delivery_key = ?)`
+            )
+            .bind(
+              r.deliveryKey,
+              structuredJson,
+              r.dedupeKey,
+              cooldownMinutes,
+              r.flowRevision ?? null,
+              r.stepKind ?? null,
+              r.postId ?? null,
+              createdAt,
+              r.deliveryKey
+            ),
+          this.db
+            .prepare(`SELECT delivery_key FROM pending_flow_deliveries WHERE delivery_key = ?`)
+            .bind(r.deliveryKey)
+        ]);
+        const check = batchRes[4] as { results?: Array<{ delivery_key?: string }> } | undefined;
+        if (check?.results?.[0]?.delivery_key === r.deliveryKey) {
+          enqueuedKeys.push(r.deliveryKey);
+        } else {
+          skippedDedupeKeys.push(r.deliveryKey);
+        }
+      } else {
+        await this.db.batch([
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO pending_flow_deliveries (
+                 delivery_key, user_id, blog_id, thread_id, flow_id, network,
+                 sender_id, comment_id, contact_handle, trigger_text, dm_payload,
+                 status, attempts, last_error, next_retry_at, claimed_at, created_at, updated_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, NULL, ?, NULL, ?, ?)`
+            )
+            .bind(
+              r.deliveryKey,
+              r.userId,
+              r.blogId,
+              r.threadId,
+              r.flowId,
+              r.network,
+              r.senderId,
+              r.commentId,
+              r.contactHandle,
+              r.triggerText,
+              r.dmPayload,
+              nextRetryAt,
+              createdAt,
+              updatedAt
+            ),
+          this.db
+            .prepare(
+              `INSERT OR IGNORE INTO flow_delivery_extensions (
+                 delivery_key, structured_json, dedupe_key, cooldown_minutes, flow_revision, step_kind, post_id, delivered_text, created_at
+               ) VALUES (?, ?, NULL, 0, ?, ?, ?, NULL, ?)`
+            )
+            .bind(
+              r.deliveryKey,
+              structuredJson,
+              r.flowRevision ?? null,
+              r.stepKind ?? null,
+              r.postId ?? null,
+              createdAt
+            )
+        ]);
+        enqueuedKeys.push(r.deliveryKey);
+      }
     }
-    return rows.length;
+
+    return { enqueuedKeys, skippedDedupeKeys };
+  }
+
+  async listActiveFlowDedupeKeys(flowIds: string[], dedupeKey: string, nowIso: string): Promise<string[]> {
+    await this.ensureReady();
+    if (flowIds.length === 0 || !dedupeKey) return [];
+    await this.ensureFlowAuxTables();
+    const out: string[] = [];
+    for (const chunk of chunkArray(flowIds, MAX_SQL_IN_PARAMS)) {
+      const ph = chunk.map(() => '?').join(', ');
+      const res = await this.db
+        .prepare(
+          `SELECT flow_id FROM flow_dedupe_records
+           WHERE dedupe_key = ? AND flow_id IN (${ph})
+             AND (expires_at IS NULL OR expires_at > ?)`
+        )
+        .bind(dedupeKey, ...chunk, nowIso)
+        .all<{ flow_id: string }>();
+      for (const row of res.results) {
+        out.push(String(row.flow_id));
+      }
+    }
+    return out;
+  }
+
+  async upsertFlowContactState(row: FlowContactStateRow): Promise<void> {
+    await this.ensureReady();
+    await this.ensureFlowAuxTables();
+    await this.db
+      .prepare(
+        `INSERT INTO flow_contact_states (
+           blog_id, network, sender_id, flow_id, stage, flow_revision, post_id, fallback_keyword, updated_at, expires_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(blog_id, network, sender_id, flow_id) DO UPDATE SET
+           stage = excluded.stage,
+           flow_revision = excluded.flow_revision,
+           post_id = excluded.post_id,
+           fallback_keyword = excluded.fallback_keyword,
+           updated_at = excluded.updated_at,
+           expires_at = excluded.expires_at`
+      )
+      .bind(
+        row.blogId,
+        row.network,
+        row.senderId,
+        row.flowId,
+        row.stage,
+        row.flowRevision,
+        row.postId ?? null,
+        row.fallbackKeyword ?? null,
+        row.updatedAt,
+        row.expiresAt
+      )
+      .run();
+  }
+
+  async listFlowContactStates(
+    blogId: number,
+    network: NetworkKey,
+    senderId: string,
+    nowIso: string
+  ): Promise<FlowContactStateRow[]> {
+    await this.ensureReady();
+    if (!senderId) return [];
+    await this.ensureFlowAuxTables();
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM flow_contact_states
+         WHERE blog_id = ? AND network = ? AND sender_id = ? AND expires_at > ?`
+      )
+      .bind(blogId, network, senderId, nowIso)
+      .all<Record<string, unknown>>();
+    return res.results.map((r) => ({
+      blogId: Number(r.blog_id),
+      network: String(r.network) as NetworkKey,
+      senderId: String(r.sender_id),
+      flowId: String(r.flow_id),
+      stage: String(r.stage) as FlowContactStateRow['stage'],
+      flowRevision: String(r.flow_revision),
+      postId: r.post_id ? String(r.post_id) : null,
+      fallbackKeyword: r.fallback_keyword ? String(r.fallback_keyword) : null,
+      updatedAt: String(r.updated_at),
+      expiresAt: String(r.expires_at)
+    }));
+  }
+
+  async deleteFlowContactState(
+    blogId: number,
+    network: NetworkKey,
+    senderId: string,
+    flowId: string
+  ): Promise<void> {
+    await this.ensureReady();
+    await this.ensureFlowAuxTables();
+    await this.db
+      .prepare(
+        `DELETE FROM flow_contact_states
+         WHERE blog_id = ? AND network = ? AND sender_id = ? AND flow_id = ?`
+      )
+      .bind(blogId, network, senderId, flowId)
+      .run();
+  }
+
+  async deleteFlowStateForFlow(flowId: string): Promise<void> {
+    await this.ensureReady();
+    await this.ensureFlowAuxTables();
+    await this.db.batch([
+      this.db.prepare('DELETE FROM flow_dedupe_records WHERE flow_id = ?').bind(flowId),
+      this.db.prepare('DELETE FROM flow_contact_states WHERE flow_id = ?').bind(flowId)
+    ]);
   }
 
   private mapFlowDeliveryRow(r: Record<string, unknown>): PendingFlowDeliveryRow {
+    let structuredPayload: StructuredFlowDmPayload | null = null;
+    if (typeof r.ext_structured_json === 'string' && r.ext_structured_json.trim()) {
+      try {
+        const parsed = JSON.parse(r.ext_structured_json) as StructuredFlowDmPayload;
+        if (parsed && parsed.__voutionDm === 1 && typeof parsed.text === 'string') {
+          structuredPayload = parsed;
+        }
+      } catch {
+        structuredPayload = null;
+      }
+    }
     return {
       deliveryKey: String(r.delivery_key),
       userId: Number(r.user_id),
@@ -4962,6 +5257,15 @@ export class D1PlatformRepository implements PlatformRepository {
       contactHandle: String(r.contact_handle),
       triggerText: String(r.trigger_text),
       dmPayload: String(r.dm_payload),
+      structuredPayload,
+      dedupeKey: r.ext_dedupe_key ? String(r.ext_dedupe_key) : null,
+      cooldownMinutes:
+        r.ext_cooldown_minutes !== undefined && r.ext_cooldown_minutes !== null
+          ? Number(r.ext_cooldown_minutes)
+          : 0,
+      flowRevision: r.ext_flow_revision ? String(r.ext_flow_revision) : null,
+      stepKind: r.ext_step_kind ? (String(r.ext_step_kind) as FlowDeliveryStepKind) : null,
+      postId: r.ext_post_id ? String(r.ext_post_id) : null,
       status: String(r.status) as PendingFlowDeliveryRow['status'],
       attempts: Number(r.attempts ?? 0),
       lastError: r.last_error ? String(r.last_error) : null,
@@ -4972,15 +5276,56 @@ export class D1PlatformRepository implements PlatformRepository {
     };
   }
 
+  private async fetchFlowDeliveryExtensionsByKeys(
+    deliveryKeys: string[]
+  ): Promise<Map<string, Record<string, unknown>>> {
+    const out = new Map<string, Record<string, unknown>>();
+    if (deliveryKeys.length === 0) return out;
+    await this.ensureFlowAuxTables();
+    for (const keyChunk of chunkArray(deliveryKeys, MAX_SQL_IN_PARAMS)) {
+      const ph = keyChunk.map(() => '?').join(', ');
+      const res = await this.db
+        .prepare(
+          `SELECT delivery_key, structured_json, dedupe_key, cooldown_minutes,
+                  flow_revision, step_kind, post_id, delivered_text
+           FROM flow_delivery_extensions
+           WHERE delivery_key IN (${ph})`
+        )
+        .bind(...keyChunk)
+        .all<Record<string, unknown>>();
+      for (const row of res.results) {
+        out.set(String(row.delivery_key), row);
+      }
+    }
+    return out;
+  }
+
+  private mergeDeliveryRowWithExtension(
+    base: Record<string, unknown>,
+    ext?: Record<string, unknown>
+  ): Record<string, unknown> {
+    if (!ext) return base;
+    return {
+      ...base,
+      ext_structured_json: ext.structured_json ?? null,
+      ext_dedupe_key: ext.dedupe_key ?? null,
+      ext_cooldown_minutes: ext.cooldown_minutes ?? null,
+      ext_flow_revision: ext.flow_revision ?? null,
+      ext_step_kind: ext.step_kind ?? null,
+      ext_post_id: ext.post_id ?? null,
+      ext_delivered_text: ext.delivered_text ?? null
+    };
+  }
+
   async listDueFlowDeliveries(
     nowIso: string,
     options?: { deliveryKeys?: string[]; onlyUserId?: number; limit?: number; staleSeconds?: number }
   ): Promise<PendingFlowDeliveryRow[]> {
     await this.ensureReady();
     const limit = Math.max(1, Math.min(100, options?.limit ?? 30));
+    const rawRows: Record<string, unknown>[] = [];
 
     if (options?.deliveryKeys && options.deliveryKeys.length > MAX_SQL_IN_PARAMS) {
-      const merged: PendingFlowDeliveryRow[] = [];
       for (const keyChunk of chunkArray(options.deliveryKeys, MAX_SQL_IN_PARAMS)) {
         let chunkSql = `SELECT * FROM pending_flow_deliveries
                         WHERE status IN ('PENDING', 'FAILED') AND next_retry_at <= ?`;
@@ -4996,36 +5341,49 @@ export class D1PlatformRepository implements PlatformRepository {
           .prepare(chunkSql)
           .bind(...chunkBinds)
           .all<Record<string, unknown>>();
-        merged.push(...chunkRes.results.map((r) => this.mapFlowDeliveryRow(r)));
+        rawRows.push(...chunkRes.results);
       }
-      return merged
-        .sort((a, b) => a.nextRetryAt.localeCompare(b.nextRetryAt) || a.createdAt.localeCompare(b.createdAt))
-        .slice(0, limit);
+    } else {
+      // Only select definitively retryable PENDING/FAILED rows; expired SENDING rows are
+      // reconciled via reconcileStaleFlowDeliveries so an in-flight send is never blindly duplicated.
+      let sql = `SELECT * FROM pending_flow_deliveries
+                 WHERE status IN ('PENDING', 'FAILED') AND next_retry_at <= ?`;
+      const binds: unknown[] = [nowIso];
+
+      if (typeof options?.onlyUserId === 'number') {
+        sql += ' AND user_id = ?';
+        binds.push(options.onlyUserId);
+      }
+      if (options?.deliveryKeys && options.deliveryKeys.length > 0) {
+        const ph = options.deliveryKeys.map(() => '?').join(', ');
+        sql += ` AND delivery_key IN (${ph})`;
+        binds.push(...options.deliveryKeys);
+      }
+      sql += ' ORDER BY next_retry_at ASC, created_at ASC LIMIT ?';
+      binds.push(limit);
+
+      const res = await this.db
+        .prepare(sql)
+        .bind(...binds)
+        .all<Record<string, unknown>>();
+      rawRows.push(...res.results);
     }
 
-    // Only select definitively retryable PENDING/FAILED rows; expired SENDING rows are
-    // reconciled via reconcileStaleFlowDeliveries so an in-flight send is never blindly duplicated.
-    let sql = `SELECT * FROM pending_flow_deliveries
-               WHERE status IN ('PENDING', 'FAILED') AND next_retry_at <= ?`;
-    const binds: unknown[] = [nowIso];
+    if (rawRows.length === 0) return [];
 
-    if (typeof options?.onlyUserId === 'number') {
-      sql += ' AND user_id = ?';
-      binds.push(options.onlyUserId);
-    }
-    if (options?.deliveryKeys && options.deliveryKeys.length > 0) {
-      const ph = options.deliveryKeys.map(() => '?').join(', ');
-      sql += ` AND delivery_key IN (${ph})`;
-      binds.push(...options.deliveryKeys);
-    }
-    sql += ' ORDER BY next_retry_at ASC, created_at ASC LIMIT ?';
-    binds.push(limit);
-
-    const res = await this.db
-      .prepare(sql)
-      .bind(...binds)
-      .all<Record<string, unknown>>();
-    return res.results.map((r) => this.mapFlowDeliveryRow(r));
+    const sortedRows = rawRows
+      .sort(
+        (a, b) =>
+          String(a.next_retry_at ?? '').localeCompare(String(b.next_retry_at ?? '')) ||
+          String(a.created_at ?? '').localeCompare(String(b.created_at ?? ''))
+      )
+      .slice(0, limit);
+    const extByKey = await this.fetchFlowDeliveryExtensionsByKeys(
+      sortedRows.map((r) => String(r.delivery_key))
+    );
+    return sortedRows.map((r) =>
+      this.mapFlowDeliveryRow(this.mergeDeliveryRowWithExtension(r, extByKey.get(String(r.delivery_key))))
+    );
   }
 
   async claimFlowDelivery(deliveryKey: string, _staleSeconds = 90): Promise<boolean> {
@@ -5067,9 +5425,21 @@ export class D1PlatformRepository implements PlatformRepository {
     deliveryKey: string;
     providerMessageId?: string;
     deliveryDetail: string;
+    deliveredText?: string;
     sentAt: string;
   }): Promise<void> {
     await this.ensureReady();
+    await this.ensureFlowAuxTables();
+    const dedupeRow = await this.db
+      .prepare('SELECT cooldown_minutes FROM flow_dedupe_records WHERE delivery_key = ? LIMIT 1')
+      .bind(params.deliveryKey)
+      .first<{ cooldown_minutes: number }>();
+    const cooldownMin = Number(dedupeRow?.cooldown_minutes ?? 0);
+    const sentMs = Date.parse(params.sentAt);
+    const confirmedExpiresIso =
+      cooldownMin > 0 && Number.isFinite(sentMs)
+        ? new Date(sentMs + cooldownMin * 60_000).toISOString()
+        : null;
     await this.db.batch([
       this.db
         .prepare(
@@ -5093,7 +5463,21 @@ export class D1PlatformRepository implements PlatformRepository {
            SET status = 'SENT', claimed_at = NULL, last_error = NULL, updated_at = ?
            WHERE delivery_key = ?`
         )
-        .bind(params.sentAt, params.deliveryKey)
+        .bind(params.sentAt, params.deliveryKey),
+      this.db
+        .prepare(
+          `UPDATE flow_delivery_extensions
+           SET delivered_text = COALESCE(?, delivered_text)
+           WHERE delivery_key = ?`
+        )
+        .bind(params.deliveredText ?? null, params.deliveryKey),
+      this.db
+        .prepare(
+          `UPDATE flow_dedupe_records
+           SET state = 'SENT', sent_at = ?, expires_at = ?
+           WHERE delivery_key = ?`
+        )
+        .bind(params.sentAt, confirmedExpiresIso, params.deliveryKey)
     ]);
   }
 
@@ -5111,7 +5495,8 @@ export class D1PlatformRepository implements PlatformRepository {
   }): Promise<Array<{ delivery: PendingFlowDeliveryRow; receipt: FlowDeliveryReceiptRow }>> {
     await this.ensureReady();
     const limit = Math.max(1, Math.min(100, options?.limit ?? 30));
-    let sql = `SELECT d.*, r.provider_message_id AS r_provider_message_id,
+    let sql = `SELECT d.*,
+                      r.provider_message_id AS r_provider_message_id,
                       r.delivery_detail AS r_delivery_detail,
                       r.inbox_recorded AS r_inbox_recorded,
                       r.sent_at AS r_sent_at
@@ -5130,16 +5515,25 @@ export class D1PlatformRepository implements PlatformRepository {
       .prepare(sql)
       .bind(...binds)
       .all<Record<string, unknown>>();
-    return res.results.map((r) => ({
-      delivery: this.mapFlowDeliveryRow(r),
-      receipt: {
-        deliveryKey: String(r.delivery_key),
-        providerMessageId: r.r_provider_message_id ? String(r.r_provider_message_id) : null,
-        deliveryDetail: String(r.r_delivery_detail ?? ''),
-        inboxRecorded: Boolean(r.r_inbox_recorded),
-        sentAt: String(r.r_sent_at)
-      }
-    }));
+    if (res.results.length === 0) return [];
+
+    const extByKey = await this.fetchFlowDeliveryExtensionsByKeys(
+      res.results.map((r) => String(r.delivery_key))
+    );
+    return res.results.map((r) => {
+      const merged = this.mergeDeliveryRowWithExtension(r, extByKey.get(String(r.delivery_key)));
+      return {
+        delivery: this.mapFlowDeliveryRow(merged),
+        receipt: {
+          deliveryKey: String(r.delivery_key),
+          providerMessageId: r.r_provider_message_id ? String(r.r_provider_message_id) : null,
+          deliveryDetail: String(r.r_delivery_detail ?? ''),
+          deliveredText: merged.ext_delivered_text ? String(merged.ext_delivered_text) : null,
+          inboxRecorded: Boolean(r.r_inbox_recorded),
+          sentAt: String(r.r_sent_at)
+        }
+      };
+    });
   }
 
   async reconcileStaleFlowDeliveries(
@@ -5216,28 +5610,45 @@ export class D1PlatformRepository implements PlatformRepository {
 
   async markFlowDeliveryAmbiguous(deliveryKey: string, reason: string): Promise<void> {
     await this.ensureReady();
+    await this.ensureFlowAuxTables();
     const nowIso = new Date().toISOString();
-    await this.db
-      .prepare(
-        `UPDATE pending_flow_deliveries
-         SET status = 'AMBIGUOUS', claimed_at = NULL, last_error = ?, updated_at = ?
-         WHERE delivery_key = ? AND status != 'SENT'`
-      )
-      .bind(reason.slice(0, 500), nowIso, deliveryKey)
-      .run();
+    await this.db.batch([
+      this.db
+        .prepare(
+          `UPDATE pending_flow_deliveries
+           SET status = 'AMBIGUOUS', claimed_at = NULL, last_error = ?, updated_at = ?
+           WHERE delivery_key = ? AND status != 'SENT'`
+        )
+        .bind(reason.slice(0, 500), nowIso, deliveryKey),
+      this.db
+        .prepare(
+          `UPDATE flow_dedupe_records
+           SET state = 'AMBIGUOUS'
+           WHERE delivery_key = ? AND state != 'SENT'`
+        )
+        .bind(deliveryKey)
+    ]);
   }
 
   async cancelFlowDelivery(deliveryKey: string, reason: string): Promise<void> {
     await this.ensureReady();
+    await this.ensureFlowAuxTables();
     const nowIso = new Date().toISOString();
-    await this.db
-      .prepare(
-        `UPDATE pending_flow_deliveries
-         SET status = 'CANCELLED', claimed_at = NULL, last_error = ?, updated_at = ?
-         WHERE delivery_key = ? AND status NOT IN ('SENT', 'CANCELLED')`
-      )
-      .bind(reason.slice(0, 500), nowIso, deliveryKey)
-      .run();
+    await this.db.batch([
+      this.db
+        .prepare(
+          `UPDATE pending_flow_deliveries
+           SET status = 'CANCELLED', claimed_at = NULL, last_error = ?, updated_at = ?
+           WHERE delivery_key = ? AND status NOT IN ('SENT', 'CANCELLED')`
+        )
+        .bind(reason.slice(0, 500), nowIso, deliveryKey),
+      this.db
+        .prepare(
+          `DELETE FROM flow_dedupe_records
+           WHERE delivery_key = ? AND state = 'PENDING'`
+        )
+        .bind(deliveryKey)
+    ]);
   }
 
   async cancelPendingFlowDeliveries(filter: {
@@ -5247,30 +5658,41 @@ export class D1PlatformRepository implements PlatformRepository {
     reason: string;
   }): Promise<number> {
     await this.ensureReady();
+    await this.ensureFlowAuxTables();
     const nowIso = new Date().toISOString();
     let countSql = `SELECT COUNT(*) AS cnt FROM pending_flow_deliveries
                     WHERE user_id = ? AND status IN ('PENDING', 'FAILED')`;
     let updateSql = `UPDATE pending_flow_deliveries
                      SET status = 'CANCELLED', claimed_at = NULL, last_error = ?, updated_at = ?
                      WHERE user_id = ? AND status IN ('PENDING', 'FAILED')`;
+    let dedupeSubSql = `SELECT delivery_key FROM pending_flow_deliveries
+                        WHERE user_id = ? AND status IN ('PENDING', 'FAILED')`;
     const countBinds: unknown[] = [filter.userId];
     const updateBinds: unknown[] = [filter.reason.slice(0, 500), nowIso, filter.userId];
+    const dedupeBinds: unknown[] = [filter.userId];
 
     if (typeof filter.blogId === 'number') {
       countSql += ' AND blog_id = ?';
       updateSql += ' AND blog_id = ?';
+      dedupeSubSql += ' AND blog_id = ?';
       countBinds.push(filter.blogId);
       updateBinds.push(filter.blogId);
+      dedupeBinds.push(filter.blogId);
     }
     if (filter.flowId) {
       countSql += ' AND flow_id = ?';
       updateSql += ' AND flow_id = ?';
+      dedupeSubSql += ' AND flow_id = ?';
       countBinds.push(filter.flowId);
       updateBinds.push(filter.flowId);
+      dedupeBinds.push(filter.flowId);
     }
 
     const res = await this.db.batch([
       this.db.prepare(countSql).bind(...countBinds),
+      this.db
+        .prepare(`DELETE FROM flow_dedupe_records WHERE state = 'PENDING' AND delivery_key IN (${dedupeSubSql})`)
+        .bind(...dedupeBinds),
       this.db.prepare(updateSql).bind(...updateBinds)
     ]);
     const cntRow = (res[0] as { results?: Array<{ cnt?: number }> } | undefined)?.results?.[0];
@@ -5281,18 +5703,29 @@ export class D1PlatformRepository implements PlatformRepository {
     deliveryKey: string,
     error: string,
     nextRetryAt: string,
-    exhausted: boolean
+    exhausted: boolean,
+    releaseDedupe = false
   ): Promise<void> {
     await this.ensureReady();
+    await this.ensureFlowAuxTables();
     const nowIso = new Date().toISOString();
-    await this.db
-      .prepare(
-        `UPDATE pending_flow_deliveries
-         SET status = ?, attempts = attempts + 1, last_error = ?, next_retry_at = ?, claimed_at = NULL, updated_at = ?
-         WHERE delivery_key = ? AND status NOT IN ('SENT', 'CANCELLED', 'AMBIGUOUS')`
-      )
-      .bind(exhausted ? 'EXHAUSTED' : 'FAILED', error.slice(0, 500), nextRetryAt, nowIso, deliveryKey)
-      .run();
+    const stmts = [
+      this.db
+        .prepare(
+          `UPDATE pending_flow_deliveries
+           SET status = ?, attempts = attempts + 1, last_error = ?, next_retry_at = ?, claimed_at = NULL, updated_at = ?
+           WHERE delivery_key = ? AND status NOT IN ('SENT', 'CANCELLED', 'AMBIGUOUS')`
+        )
+        .bind(exhausted ? 'EXHAUSTED' : 'FAILED', error.slice(0, 500), nextRetryAt, nowIso, deliveryKey)
+    ];
+    if (releaseDedupe) {
+      stmts.push(
+        this.db
+          .prepare(`DELETE FROM flow_dedupe_records WHERE delivery_key = ? AND state = 'PENDING'`)
+          .bind(deliveryKey)
+      );
+    }
+    await this.db.batch(stmts);
   }
 
   async grantBrandMemberships(rows: BrandMembershipRow[]): Promise<void> {
