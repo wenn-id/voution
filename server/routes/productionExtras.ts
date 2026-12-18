@@ -3278,7 +3278,8 @@ export function registerProductionExtraRoutes(
       typeof body.cooldownMinutes === 'number' && Number.isFinite(body.cooldownMinutes)
         ? Math.max(0, Math.min(43200, Math.round(body.cooldownMinutes)))
         : 0;
-    const keywords = cleanKeywords.length > 0 ? cleanKeywords : options.isEdit ? [] : ['INFO'];
+    const configuredKeywords = isSpamOnly && !Array.isArray(body.keywords) ? cleanSpamKeywords : cleanKeywords;
+    const keywords = configuredKeywords.length > 0 ? configuredKeywords : options.isEdit ? [] : ['INFO'];
     return {
       ok: true,
       triggerType,
@@ -3932,6 +3933,9 @@ export function registerProductionExtraRoutes(
         }
         if (typeof body.autoHideSpam === 'boolean') fl.autoHideSpam = body.autoHideSpam;
         if (resultingTrigger === 'spam_guard') {
+          if (!Array.isArray(body.keywords) && Array.isArray(body.spamKeywords)) {
+            fl.keywords = body.spamKeywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 50);
+          }
           fl.spamKeywords = fl.keywords;
         } else if (Array.isArray(body.spamKeywords)) {
           fl.spamKeywords = body.spamKeywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 50);

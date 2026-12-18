@@ -17,7 +17,8 @@ export function contactTransition(row: PendingFlowDeliveryRow, sentAt: string): 
     flowRevision: row.flowRevision,
     postId: row.postId ?? null,
     fallbackKeyword: opening ? 'SEND' : row.stepKind === 'follow_verify' ? 'VERIFY' : 'DONE',
-    updatedAt: sentAt,
+    // Order initial offers by trigger time. A slow provider response must not make an old offer newer.
+    updatedAt: row.createdAt,
     expiresAt: new Date(Date.parse(sentAt) + 86400000).toISOString()
   };
   return {

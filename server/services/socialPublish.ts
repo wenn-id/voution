@@ -1,12 +1,13 @@
 import { contactTransition } from '../flowSteps.js';
 import { recordPublishedDeliveries } from './postInventory.js';
 import { downloadPublicMedia, mediaTransferTimeout, readBoundedBody } from '../security/publicHttps.js';
-import { fetchWithTimeout } from '../security/authGuard.js';
+import { fetchJsonWithTimeout, fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha256Hex, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { isFeatureEnabledForAccount } from './featureFlags.js';
 import {
   CTA_CARD_TEXT_LIMITS,
+  computeFlowOfferRevision,
   formatFlowDmFallbackText
 } from './flowEngine.js';
 import {
@@ -2865,7 +2866,7 @@ export async function dispatchOutboundSocialReply(params: {
       const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
       if (effectiveMode === 'comment_reply' && params.commentId) {
         requestDispatched = true;
-        const res = await fetchWithTimeout(
+        const res = await fetchJsonWithTimeout<{ id?: string; error?: { message?: string } }>(
           `${graphBase}/${encodeURIComponent(params.commentId)}/replies`,
           {
             method: 'POST',
@@ -2873,7 +2874,7 @@ export async function dispatchOutboundSocialReply(params: {
             body: JSON.stringify({ message: params.text, access_token: rawToken })
           }
         );
-        const body = (await res.json().catch(() => ({}))) as { id?: string; error?: { message?: string } };
+        const body = res.data ?? {};
         if (!res.ok) {
           return {
             status: 'FAILED',
@@ -2945,7 +2946,7 @@ export async function dispatchOutboundSocialReply(params: {
     if (params.network === 'facebook') {
       if (effectiveMode === 'comment_reply' && params.commentId) {
         requestDispatched = true;
-        const res = await fetchWithTimeout(
+        const res = await fetchJsonWithTimeout<{ id?: string; error?: { message?: string } }>(
           metaGraphUrl(`${encodeURIComponent(params.commentId)}/comments`, params.env),
           {
             method: 'POST',
@@ -2953,7 +2954,7 @@ export async function dispatchOutboundSocialReply(params: {
             body: JSON.stringify({ message: params.text, access_token: cred.accessToken })
           }
         );
-        const body = (await res.json().catch(() => ({}))) as { id?: string; error?: { message?: string } };
+        const body = res.data ?? {};
         if (!res.ok) {
           return {
             status: 'FAILED',
@@ -3227,6 +3228,12 @@ export async function processPendingFlowDeliveries(params: {
           return { save: true, value: true };
         });
       }
+      cancelled += 1;
+      continue;
+    }
+
+    if (row.flowRevision && row.flowRevision !== computeFlowOfferRevision(activeFlow)) {
+      await params.repo.cancelFlowDelivery(row.deliveryKey, 'Offer changed after this DM was queued.');
       cancelled += 1;
       continue;
     }

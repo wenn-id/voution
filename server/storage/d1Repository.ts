@@ -1,3 +1,4 @@
+import { migrateStoredFlows } from './flowMigration.js';
 import { referrerHostSql } from '../services/referrerHost.js';
 import {
   markInventoryIncomplete,
@@ -612,6 +613,7 @@ async function mapUserRow(
   previousEncryptionKeys: string[] = []
 ): Promise<UserAccountRow> {
   const workspace = JSON.parse(String(raw.workspace_json));
+  migrateStoredFlows(workspace.flows);
   const rawTotp = raw.totp_secret ? String(raw.totp_secret) : null;
   const totpSecret = rawTotp
     ? await decryptAtRest(rawTotp, encryptionKey, previousEncryptionKeys)
@@ -5477,9 +5479,9 @@ export class D1PlatformRepository implements PlatformRepository {
         transitions.push(this.db.prepare(
           `DELETE FROM flow_contact_states
            WHERE blog_id = ? AND network = ? AND sender_id = ? AND flow_id = ?
-             AND post_id IS ? AND updated_at <= ? AND (? IS NULL OR ${CONTACT_STEP_SQL} = ?)
+             AND post_id IS ? AND ((? IS NULL AND updated_at < ?) OR ${CONTACT_STEP_SQL} = ?)
              AND ${firstReceipt}`
-        ).bind(...identity, state.postId, state.updatedAt, expectedKey, expectedKey, params.deliveryKey));
+        ).bind(...identity, state.postId, expectedKey, state.updatedAt, expectedKey, params.deliveryKey));
       } else {
         transitions.push(this.db.prepare(
           `INSERT INTO flow_contact_states (
@@ -5493,9 +5495,9 @@ export class D1PlatformRepository implements PlatformRepository {
            ON CONFLICT(blog_id, network, sender_id, flow_id) DO UPDATE SET
              stage = excluded.stage, flow_revision = excluded.flow_revision, post_id = excluded.post_id,
              fallback_keyword = excluded.fallback_keyword, updated_at = excluded.updated_at, expires_at = excluded.expires_at
-           WHERE flow_contact_states.updated_at <= excluded.updated_at`
+           WHERE ? IS NOT NULL OR flow_contact_states.updated_at < excluded.updated_at`
         ).bind(...identity, state.stage, state.flowRevision, state.postId, state.fallbackKeyword,
-          state.updatedAt, state.expiresAt, params.deliveryKey, expectedKey, ...identity, expectedKey));
+          state.updatedAt, state.expiresAt, params.deliveryKey, expectedKey, ...identity, expectedKey, expectedKey));
       }
     }
     await this.db.batch([

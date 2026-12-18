@@ -42,6 +42,10 @@ const EXT_ID = /^ext-(?:fb-reel|[a-z]+)-(.+)$/;
 
 /** Provider post ID of a row. Imported rows written before the field existed carry it in their id. */
 export function providerPostIdOf(row: Pick<EvolutionPostRow, 'id' | 'providerPostId'>): string | undefined {
+  // Older syncs stripped only ext-fb- and stored reel-123 instead of 123.
+  if (row.providerPostId && row.id === `ext-fb-${row.providerPostId}` && /^reel-\d+$/.test(row.providerPostId)) {
+    return row.providerPostId.slice(5);
+  }
   if (typeof row.providerPostId === 'string' && row.providerPostId) return row.providerPostId;
   const m = EXT_ID.exec(row.id);
   return m ? m[1] : undefined;

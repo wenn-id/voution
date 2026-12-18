@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { contactTransition, stepKey } from '../flowSteps.js';
+import { dispatchOutboundSocialReply } from '../services/socialPublish.js';
+import { migrateStoredFlows } from '../storage/flowMigration.js';
 import { evaluateInboundFlows } from '../services/flowEngine.js';
 import { providerPostIdOf } from '../services/postInventory.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
@@ -24,6 +26,16 @@ describe.each(['memory', 'D1'])('%s flow delivery invariants', (driver) => {
   const create = () => driver === 'memory'
     ? new MemoryPlatformRepository()
     : new D1PlatformRepository(createSqliteD1Adapter().db);
+
+  it('keeps the newer offer when an older opening receipt arrives last', async () => {
+    const repo = create();
+    const newer = { ...opening, deliveryKey: 'new', flowRevision: 'v2', createdAt: at(10), dedupeKey: null };
+    await repo.enqueueFlowDeliveries([opening, newer]);
+    await repo.recordFlowDeliverySent(receipt(newer, at(20)));
+    await repo.recordFlowDeliverySent(receipt(opening, at(300)));
+    const states = await repo.listFlowContactStates(2, 'instagram', 'sender', at(301));
+    expect(states.map((state) => state.flowRevision)).toEqual(['v2']);
+  });
 
   it('holds pending and retrying deliveries until send, then starts cooldown', async () => {
     const repo = create();
@@ -99,4 +111,77 @@ it('prunes expired D1 state and delivered text while keeping outstanding reserva
   expect(sqlite.prepare('SELECT delivery_key FROM flow_dedupe_records').all()).toEqual([{ delivery_key: 'queued' }]);
   expect(sqlite.prepare('SELECT * FROM flow_contact_states').all()).toEqual([]);
   sqlite.close();
+});
+
+it('repairs only legacy Facebook targets and preserves configured spam rules on hydration', () => {
+  const flows = [
+    { network: 'facebook', triggerType: 'spam_guard', keywords: ['INFO'], spamKeywords: ['SCAM'] },
+    { network: 'facebook', targetPostIds: ['reel-123', '123', 'reel-custom'] },
+    { network: 'instagram', targetPostIds: ['reel-123'] }
+  ] as AutomationFlow[];
+  migrateStoredFlows(flows);
+  expect(flows[0].keywords).toEqual(['SCAM']);
+  expect(flows[1].targetPostIds).toEqual(['123', 'reel-custom']);
+  expect(flows[2].targetPostIds).toEqual(['reel-123']);
+  expect(providerPostIdOf({ id: 'ext-fb-reel-123', providerPostId: 'reel-123' })).toBe('123');
+});
+
+it.each(['exhaust', 'cancel', 'bulk', 'cleanup'])('serializes %s with an in-flight enqueue', async (operation) => {
+  let release!: () => void;
+  let started!: () => void;
+  const writing = new Promise<void>((resolve) => { started = resolve; });
+  const write = vi.fn().mockResolvedValue(undefined);
+  const repo = new MemoryPlatformRepository(undefined, write);
+  await repo.enqueueFlowDeliveries([opening]);
+  write.mockImplementationOnce(() => new Promise<void>((resolve) => {
+    release = resolve;
+    started();
+  }));
+  const enqueue = repo.enqueueFlowDeliveries([{ ...opening, flowId: 'other', deliveryKey: 'other' }]);
+  await writing;
+  const removal = operation === 'exhaust' ? repo.failFlowDelivery('first', 'failed', at(1), true)
+    : operation === 'cancel' ? repo.cancelFlowDelivery('first', 'cancelled')
+    : operation === 'bulk' ? repo.cancelPendingFlowDeliveries({ userId: 1, flowId: 'flow', reason: 'paused' })
+    : repo.deleteFlowStateForFlow('flow');
+  expect(await repo.listActiveFlowDedupeKeys(['flow'], 'sender:reel', at(2))).toEqual(['flow']);
+  release();
+  await Promise.all([enqueue, removal]);
+  expect(await repo.listActiveFlowDedupeKeys(['flow', 'other'], 'sender:reel', at(2))).toEqual(['other']);
+  expect(write.mock.calls.at(-1)[0].flowDedupeRecords).toHaveLength(1);
+});
+
+it('retains the delivery and reservation when persisting cancellation fails', async () => {
+  const write = vi.fn().mockResolvedValue(undefined);
+  const repo = new MemoryPlatformRepository(undefined, write);
+  await repo.enqueueFlowDeliveries([opening]);
+  write.mockRejectedValueOnce(new Error('disk full'));
+  await expect(repo.cancelFlowDelivery('first', 'paused')).rejects.toThrow('disk full');
+  expect(await repo.listActiveFlowDedupeKeys(['flow'], 'sender:reel', at(1))).toEqual(['flow']);
+  expect(await repo.listDueFlowDeliveries(at(400))).toHaveLength(1);
+});
+
+it.each(['instagram', 'facebook'] as const)('holds an ambiguous %s comment reply on body timeout', async (network) => {
+  const repo = new MemoryPlatformRepository();
+  await repo.saveOAuthCredential({
+    blogId: 2, network, userId: 1, accountId: '42', accountHandle: 'brand',
+    accessToken: 'write-token', refreshToken: null, expiresAt: null, updatedAt: at(0)
+  });
+  vi.useFakeTimers();
+  const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_, init) =>
+    new Response(new ReadableStream({
+      start(controller) {
+        init!.signal!.addEventListener('abort', () => controller.error(new Error('timeout')));
+      }
+    })));
+  try {
+    const reply = dispatchOutboundSocialReply({
+      repo, blogId: 2, network, channelType: 'COMMENT', commentId: '123', text: 'Sent'
+    });
+    await vi.advanceTimersByTimeAsync(10001);
+    expect(await reply).toMatchObject({ status: 'FAILED', ambiguous: true });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+  } finally {
+    fetchSpy.mockRestore();
+    vi.useRealTimers();
+  }
 });

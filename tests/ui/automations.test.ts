@@ -231,3 +231,47 @@ describe('AutomationsView setup, brand/channel isolation, and CTA behavior', () 
     wrapper.unmount();
   });
 });
+
+it.each(['resolve', 'reject'])('ignores stale log and simulator requests that %s after reopening', async (outcome) => {
+  useAppStore().$patch({ activeBlogId: 10, brands: [{ blogId: 10, name: 'Ten' } as never] });
+  const flows = ['A', 'B'].map((id) => ({
+    id, name: id, blogId: 10, network: 'instagram', triggerType: 'comment', status: 'ACTIVE',
+    keywords: ['INFO'], executionsCount: 1, executions: [{ id, actionTaken: 'Fallback ' + id }]
+  }));
+  const pending: Array<(data: unknown) => void> = [];
+  request.mockImplementation(async (url: string) => {
+    if (url.startsWith('/api/v2/flows?')) return { data: flows };
+    if (url.includes('webhook-status')) return { data: makeWebhookStatus() };
+    if (url.endsWith('/timeline') || url.endsWith('/simulate')) {
+      return new Promise((resolve, reject) => {
+        pending.push((data) => outcome === 'reject' ? reject(new Error('Old failure')) : resolve({ data }));
+      });
+    }
+    return { data: [] };
+  });
+  const wrapper = mountAutomations();
+  await flushPromises();
+  const button = (label: string, index = 0) => wrapper.findAll('button').filter((b) => b.text() === label)[index];
+  await button('Logs').trigger('click');
+  document.querySelector<HTMLButtonElement>('.bm-modal__close')!.click();
+  await flushPromises();
+  await button('Logs', 1).trigger('click');
+  pending[0]([{ id: 'A', actionTaken: 'Old log' }]);
+  await flushPromises();
+  expect(document.body.textContent).toContain('Loading execution timeline');
+  pending[1]([{ id: 'B', actionTaken: 'New log' }]);
+  await flushPromises();
+  expect(document.body.textContent).toContain(outcome === 'reject' ? 'Fallback B' : 'New log');
+  document.querySelector<HTMLButtonElement>('.bm-modal__close')!.click();
+  await button('Edit').trigger('click');
+  await wrapper.get('#sim-text').setValue('INFO');
+  await button('Run simulation').trigger('click');
+  await button('Back to list').trigger('click');
+  await button('Edit', 1).trigger('click');
+  pending[2]({ matched: true, matches: [], skipped: [] });
+  await flushPromises();
+  expect(wrapper.text()).not.toContain('WOULD SEND DM');
+  expect(wrapper.text()).not.toContain('Old failure');
+  expect(button('Run simulation').attributes('disabled')).toBeUndefined();
+  wrapper.unmount();
+});

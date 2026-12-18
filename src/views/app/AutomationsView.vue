@@ -895,7 +895,7 @@
         :open="logsModalOpen"
         :wide="true"
         :title="`Execution logs: ${logsFlowName}`"
-        @close="logsModalOpen = false"
+        @close="closeLogsModal"
       >
         <div v-if="loadingLogs" class="bm-auto-hint">Loading execution timeline...</div>
         <BmStateView
@@ -1067,6 +1067,7 @@ const simFollowerState = ref<'unknown' | 'yes' | 'no'>('unknown');
 const simulating = ref(false);
 const simResult = ref<SimulationResult | null>(null);
 
+let logsRequestId = 0;
 const logsModalOpen = ref(false);
 const logsFlowName = ref('');
 const loadingLogs = ref(false);
@@ -1323,6 +1324,7 @@ function onChannelChange(): void {
 
 function openNewBuilder(): void {
   builderSessionId += 1;
+  simulating.value = false;
   errorBanner.value = '';
   savedBanner.value = '';
   editingFlowId.value = null;
@@ -1336,6 +1338,7 @@ function openNewBuilder(): void {
 
 function openEditBuilder(fl: AutomationFlow): void {
   builderSessionId += 1;
+  simulating.value = false;
   errorBanner.value = '';
   savedBanner.value = '';
   editingFlowId.value = fl.id;
@@ -1380,6 +1383,7 @@ function openEditBuilder(fl: AutomationFlow): void {
 
 function applyTemplate(tpl: FlowTemplate): void {
   builderSessionId += 1;
+  simulating.value = false;
   errorBanner.value = '';
   savedBanner.value = '';
   editingFlowId.value = null;
@@ -1426,6 +1430,7 @@ function applyTemplate(tpl: FlowTemplate): void {
 
 function closeBuilder(): void {
   builderSessionId += 1;
+  simulating.value = false;
   builderOpen.value = false;
   editingFlowId.value = null;
   simResult.value = null;
@@ -1595,7 +1600,16 @@ async function deleteFlow(fl: AutomationFlow): Promise<void> {
   }
 }
 
+function closeLogsModal(): void {
+  logsRequestId += 1;
+  logsModalOpen.value = false;
+  loadingLogs.value = false;
+  logsEntries.value = [];
+}
+
 async function openLogsModal(fl: AutomationFlow): Promise<void> {
+  const requestId = ++logsRequestId;
+  logsEntries.value = [];
   logsFlowName.value = fl.name;
   logsModalOpen.value = true;
   loadingLogs.value = true;
@@ -1603,11 +1617,11 @@ async function openLogsModal(fl: AutomationFlow): Promise<void> {
     const res = await apiRequest<{ data: AutomationFlow['executions'] }>(
       `/api/v2/flows/${encodeURIComponent(fl.id)}/executions/timeline`
     );
-    logsEntries.value = res.data;
+    if (requestId === logsRequestId) logsEntries.value = res.data;
   } catch {
-    logsEntries.value = fl.executions || [];
+    if (requestId === logsRequestId) logsEntries.value = fl.executions || [];
   } finally {
-    loadingLogs.value = false;
+    if (requestId === logsRequestId) loadingLogs.value = false;
   }
 }
 
@@ -1618,6 +1632,7 @@ async function runSimulation(): Promise<void> {
     return;
   }
   errorBanner.value = '';
+  const sessionId = builderSessionId;
   simulating.value = true;
   try {
     const eventKind =
@@ -1637,11 +1652,13 @@ async function runSimulation(): Promise<void> {
         flowDraft: buildPayloadFromDraft()
       })
     });
-    simResult.value = res.data;
+    if (sessionId === builderSessionId) simResult.value = res.data;
   } catch (err) {
-    errorBanner.value = err instanceof Error ? err.message : 'Simulation failed.';
+    if (sessionId === builderSessionId) {
+      errorBanner.value = err instanceof Error ? err.message : 'Simulation failed.';
+    }
   } finally {
-    simulating.value = false;
+    if (sessionId === builderSessionId) simulating.value = false;
   }
 }
 
@@ -1663,6 +1680,7 @@ watch(
     selectablePosts.value = [];
     errorBanner.value = '';
     savedBanner.value = '';
+    closeLogsModal();
     closeBuilder();
     void loadWorkspaceData();
   }

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { processPendingFlowDeliveries } from '../services/socialPublish.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildBrowserTestApp as buildApp } from './testBrowserApp.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
@@ -22,6 +23,45 @@ function signMetaWebhook(secret: string, body: string): string {
 describe('ManyChat-style Comment-to-DM Pro Automations', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('repairs saved legacy guards and Reel targets before an unrelated PATCH and cancels obsolete queued offers', async () => {
+    const repo = new MemoryPlatformRepository();
+    const app = await buildApp(repo);
+    const reg = await app.inject({
+      method: 'POST', url: '/api/v2/auth/register',
+      payload: { email: 'migration@voution.test', name: 'Legacy', password: 'StrongPassword123!' }
+    });
+    const headers = { cookie: extractCookie(reg.headers['set-cookie']) };
+    const userId = Number(reg.json().user.userId);
+    const blogId = Number(reg.json().primaryBlogId);
+    const created = await app.inject({
+      method: 'POST', url: '/api/v2/flows', headers,
+      payload: { blogId, name: 'Guard', network: 'facebook', triggerType: 'spam_guard', spamKeywords: ['SCAM'] }
+    });
+    expect(created.json().data.keywords).toEqual(['SCAM']);
+    const user = (await repo.getUserById(userId))!;
+    const guard = user.workspace.flows[0];
+    guard.keywords = ['INFO'];
+    user.workspace.flows.push({ ...guard, id: 'reel', triggerType: 'comment', postScope: 'specific',
+      targetPostIds: ['reel-123'], dmText: 'Updated offer' });
+    await repo.saveUser(user);
+    const updated = await app.inject({
+      method: 'PATCH', url: `/api/v2/flows/${guard.id}`, headers, payload: { name: 'Renamed' }
+    });
+    expect(updated.json().data).toMatchObject({ keywords: ['SCAM'], spamKeywords: ['SCAM'] });
+    const saved = (await repo.getUserById(userId))!;
+    expect(saved.workspace.flows.find((f) => f.id === 'reel')?.targetPostIds).toEqual(['123']);
+    const now = new Date().toISOString();
+    await repo.enqueueFlowDeliveries([{
+      deliveryKey: 'delayed', userId, blogId, threadId: 't', flowId: 'reel', network: 'facebook',
+      senderId: 'sender', commentId: 'comment', contactHandle: 'name', triggerText: 'INFO',
+      dmPayload: 'Old offer', flowRevision: 'obsolete', stepKind: 'opening', status: 'PENDING',
+      attempts: 0, lastError: null, nextRetryAt: now, claimedAt: null, createdAt: now, updatedAt: now
+    }]);
+    const cancel = vi.spyOn(repo, 'cancelFlowDelivery');
+    expect(await processPendingFlowDeliveries({ repo })).toMatchObject({ attempted: 0, cancelled: 1 });
+    expect(cancel).toHaveBeenCalledWith('delayed', expect.stringContaining('Offer changed'));
   });
 
   it('matches keywords accurately across word, exact, and contains modes and encodes/decodes rich DM payloads', () => {
