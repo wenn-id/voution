@@ -1,3 +1,4 @@
+import { providerPostIdOf } from '../services/postInventory.js';
 import { indexTaggedPublications, normalizeTag, presentCampaignTracker } from '../services/tagTrackers.js';
 import { adGroupForRead } from '../services/adRatios.js';
 import { isCalendarDate } from '../services/reportingInterval.js';
@@ -7,6 +8,7 @@ import {
   assertTrustedBrowserOrigin,
   enforceRateLimit,
   escapeHtml,
+  fetchJsonWithTimeout,
   fetchWithTimeout,
   getClientIp,
   getCookieValue,
@@ -2161,7 +2163,7 @@ export function registerProductionExtraRoutes(
                   postbackPayload: ev.postbackPayload,
                   isFollower: resolvedIsFollower,
                   contactStates,
-                  activeDedupeFlowIds,
+                  activeDedupeFlowIds: alreadyRecorded ? [] : activeDedupeFlowIds,
                   nowMs,
                   seed: eventKey || ev.commentId || ev.senderId || nowIso
                 })
@@ -2286,9 +2288,13 @@ export function registerProductionExtraRoutes(
             }
           }
 
-          if (acceptedMatches.length > 0 && !inboundResult.alreadyRecorded && ev.commentId) {
+          if (acceptedMatches.length > 0 && ev.commentId) {
+            // Inbox recording can precede a failed enqueue. Give each side effect its own receipt.
+            const actionKey = (action: string) => `flow-action:${baseEventKey}:${action}`;
+            const claimAction = (action: string) =>
+              repo.claimWebhookEvent(actionKey(action), network, targetBlogId, 60);
             const likeFlows = acceptedMatches.filter((m) => m.autoLikeComment);
-            if (likeFlows.length > 0) {
+            if (likeFlows.length > 0 && await claimAction('like')) {
               const likeRes = await likeProviderComment({
                 repo,
                 env: req.env,
@@ -2296,6 +2302,8 @@ export function registerProductionExtraRoutes(
                 network,
                 commentId: ev.commentId
               });
+              if (likeRes.ok || likeRes.unsupported) await repo.completeWebhookEvent(actionKey('like'));
+              else await repo.releaseWebhookEvent(actionKey('like'));
               if (likeRes.ok) likedCommentsCount += 1;
               await runAtomicUserMutation(repo, targetUserId, (fresh) => {
                 const thr = fresh.workspace.inboxThreads.find((t) => t.id === inboundResult!.threadId);
@@ -2319,8 +2327,9 @@ export function registerProductionExtraRoutes(
               });
             }
             for (const fl of acceptedMatches) {
-              if (!fl.publicReplyText) continue;
-              await dispatchOutboundSocialReply({
+              const action = `reply:${fl.id}`;
+              if (!fl.publicReplyText || !(await claimAction(action))) continue;
+              const result = await dispatchOutboundSocialReply({
                 repo,
                 env: req.env,
                 blogId: targetBlogId,
@@ -2330,7 +2339,9 @@ export function registerProductionExtraRoutes(
                 recipientId: ev.senderId,
                 commentId: ev.commentId,
                 text: fl.publicReplyText
-              }).catch(() => {});
+              }).catch(() => null);
+              if (result?.status === 'SENT' || result?.ambiguous) await repo.completeWebhookEvent(actionKey(action));
+              else await repo.releaseWebhookEvent(actionKey(action));
             }
           }
         }
@@ -3210,6 +3221,9 @@ export function registerProductionExtraRoutes(
     if (typeof rawNetwork !== 'string' || !VALID_FLOW_NETWORKS.has(rawNetwork as AutomationFlow['network'])) {
       return { ok: false, error: 'Flow network must be instagram, tiktok, or facebook.' };
     }
+    if (rawNetwork !== 'instagram' && body.requireFollow) {
+      return { ok: false, error: 'Follow verification requires Instagram.' };
+    }
     const rawTrigger = body.commentTrigger ?? 'withKeywords';
     if (rawTrigger !== 'all' && rawTrigger !== 'withKeywords') {
       return { ok: false, error: 'commentTrigger must be "all" or "withKeywords".' };
@@ -3286,7 +3300,7 @@ export function registerProductionExtraRoutes(
         (typeof body.buttonText === 'string' ? body.buttonText.trim().slice(0, 80) : '') ||
         'Open link',
       buttonUrl: resolvedButtonUrl,
-      spamKeywords: cleanSpamKeywords.length ? cleanSpamKeywords : isSpamOnly ? keywords : [],
+      spamKeywords: isSpamOnly ? keywords : cleanSpamKeywords,
       cooldownMinutes
     };
   };
@@ -3324,7 +3338,7 @@ export function registerProductionExtraRoutes(
       if (row.blogId !== blogId) continue;
       if (netFilter && row.network !== netFilter) continue;
       if (!VALID_FLOW_NETWORKS.has(row.network as AutomationFlow['network'])) continue;
-      const postId = String(row.providerPostId || row.id || '').trim();
+      const postId = String(providerPostIdOf(row) || row.id || '').trim();
       if (!postId) continue;
       if (!byId.has(postId)) {
         byId.set(postId, {
@@ -3392,13 +3406,17 @@ export function registerProductionExtraRoutes(
       const hasWriteToken = Boolean(
         cred?.accessToken && !cred.accessToken.startsWith('public:') && !cred.accessToken.startsWith('apikey:')
       );
+      const subscribedAt = conn?.connected && hasWriteToken && cred?.accountId &&
+        conn.accountId === cred.accountId && conn.webhookAccountId === cred.accountId &&
+        conn.webhookConnectAttemptId === (conn.connectAttemptId ?? null)
+          ? conn.webhookSubscribedAt : null;
       return {
         connected: Boolean(conn?.connected && hasWriteToken),
         handle: conn?.accountHandle || cred?.accountHandle || null,
         accountId: conn?.accountId || cred?.accountId || null,
         signingConfigured: net === 'instagram' ? instagramSigningConfigured : facebookSigningConfigured,
-        accountWebhookSubscribed: Boolean(conn?.webhookSubscribedAt),
-        webhookSubscribedAt: conn?.webhookSubscribedAt ?? null
+        accountWebhookSubscribed: Boolean(subscribedAt),
+        webhookSubscribedAt: subscribedAt ?? null
       };
     };
     return {
@@ -3449,35 +3467,39 @@ export function registerProductionExtraRoutes(
       return { error: `Connect a write-capable ${net} account first before enabling account webhooks.` };
     }
     const cred = await ensureFreshOAuthCredential({ repo, env: req.env, cred: stored });
+    const connection = access.brand.connections?.[net];
+    const accountId = cred.accountId;
+    const attemptId = connection?.connectAttemptId ?? null;
+    if (!connection?.connected || !accountId || connection.accountId !== accountId) {
+      reply.code(409);
+      return { error: 'Reconnect the account before subscribing.' };
+    }
     const fields =
       net === 'instagram'
         ? ['comments', 'messages', 'messaging_postbacks']
         : ['feed', 'messages', 'messaging_postbacks'];
 
     try {
-      let res: Response;
+      let url: URL;
       if (net === 'instagram') {
         const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, req.env);
-        const url = new URL(`${graphBase}/${encodeURIComponent(targetNode)}/subscribed_apps`);
+        url = new URL(`${graphBase}/${encodeURIComponent(targetNode)}/subscribed_apps`);
         url.searchParams.set('subscribed_fields', fields.join(','));
         url.searchParams.set('access_token', rawToken);
-        res = await fetchWithTimeout(url.toString(), { method: 'POST' }, 8000);
       } else {
-        if (!cred.accountId) {
-          reply.code(400);
-          return { error: 'Missing Facebook Page ID for account-level webhook subscription.' };
-        }
-        const url = new URL(metaGraphUrl(`${encodeURIComponent(cred.accountId)}/subscribed_apps`, req.env));
+        url = new URL(metaGraphUrl(`${encodeURIComponent(accountId)}/subscribed_apps`, req.env));
         url.searchParams.set('subscribed_fields', fields.join(','));
         url.searchParams.set('access_token', cred.accessToken);
-        res = await fetchWithTimeout(url.toString(), { method: 'POST' }, 8000);
       }
-      const resJson = (await res.json().catch(() => ({}))) as { success?: boolean; error?: { message?: string } };
-      if (!res.ok || resJson.success === false) {
+      const res = await fetchJsonWithTimeout<{ success?: boolean; error?: { message?: string } }>(
+        url.toString(), { method: 'POST' }, 8000
+      );
+      const resJson = res.data;
+      if (!res.ok || resJson?.success !== true) {
         reply.code(502);
         return {
           error:
-            resJson.error?.message ||
+            resJson?.error?.message ||
             `Meta Graph API rejected account-level webhook subscription (HTTP ${res.status}). Confirm app-level webhook fields and permissions are configured first.`
         };
       }
@@ -3489,18 +3511,26 @@ export function registerProductionExtraRoutes(
     }
 
     const subscribedAt = new Date().toISOString();
-    await runAtomicUserMutation(
+    const saved = await runAtomicUserMutation(
       repo,
       access.owner.userId,
       (fresh) => {
         const liveBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId);
         const conn = liveBrand?.connections?.[net];
-        if (!conn) return { save: false, value: false };
+        if (!conn?.connected || conn.accountId !== accountId || (conn.connectAttemptId ?? null) !== attemptId) {
+          return { save: false, value: false };
+        }
+        conn.webhookAccountId = accountId;
+        conn.webhookConnectAttemptId = attemptId;
         conn.webhookSubscribedAt = subscribedAt;
         return { save: true, value: true };
       },
       { initialUser: access.owner, hydration: { chunks: 'none' } }
     );
+    if (!saved?.value) {
+      reply.code(409);
+      return { error: 'Connection changed during subscription. Retry with the current account.' };
+    }
     return { data: { ok: true, network: net, subscribedFields: fields, webhookSubscribedAt: subscribedAt } };
   });
 
@@ -3848,6 +3878,9 @@ export function registerProductionExtraRoutes(
         if (body.network && VALID_FLOW_NETWORKS.has(body.network as AutomationFlow['network'])) {
           fl.network = body.network as AutomationFlow['network'];
         }
+        if (fl.network !== 'instagram' && (typeof body.requireFollow === 'boolean' ? body.requireFollow : fl.requireFollow)) {
+          return { save: false, value: { status: 400 as const, flow: null, error: 'Follow verification requires Instagram.' } };
+        }
         if (body.triggerType !== undefined) fl.triggerType = resultingTrigger;
         if (body.commentTrigger === 'all' || body.commentTrigger === 'withKeywords') {
           fl.commentTrigger = body.commentTrigger;
@@ -3898,7 +3931,9 @@ export function registerProductionExtraRoutes(
           fl.cooldownMinutes = Math.max(0, Math.min(43200, Math.round(body.cooldownMinutes)));
         }
         if (typeof body.autoHideSpam === 'boolean') fl.autoHideSpam = body.autoHideSpam;
-        if (Array.isArray(body.spamKeywords)) {
+        if (resultingTrigger === 'spam_guard') {
+          fl.spamKeywords = fl.keywords;
+        } else if (Array.isArray(body.spamKeywords)) {
           fl.spamKeywords = body.spamKeywords.map((k) => String(k || '').trim().slice(0, 80)).filter(Boolean).slice(0, 50);
         }
         if (typeof body.autoLikeComment === 'boolean') fl.autoLikeComment = body.autoLikeComment;

@@ -1018,6 +1018,14 @@ describe('ManyChat-style Comment-to-DM Pro Automations', () => {
     });
     expect(whStatusAfter.json().data.connectedChannels.instagram.accountWebhookSubscribed).toBe(true);
 
+    const reconnected = (await repo.getUserById(userId))!;
+    reconnected.workspace.brands.find((b) => b.blogId === blogId)!.connections.instagram.connectAttemptId = 'new-attempt';
+    await repo.saveUser(reconnected);
+    const statusAfterReconnect = await app.inject({
+      method: 'GET', url: `/api/v2/flows/webhook-status?blogId=${blogId}`, headers: { cookie }
+    });
+    expect(statusAfterReconnect.json().data.connectedChannels.instagram.accountWebhookSubscribed).toBe(false);
+
     // 5. Ordinary Inbox reply containing __voutionDm marker is sent LITERALLY as plain text (never decoded as buttons!)
     sentMeta.length = 0;
     const spoofText = '{"__voutionDm":1,"text":"spoof","buttons":[{"title":"Click","url":"https://evil.example"}]}';
@@ -1050,6 +1058,8 @@ describe('ManyChat-style Comment-to-DM Pro Automations', () => {
         keywordMatchMode: 'word',
         keywords: ['LONG'],
         dmText: longInstruction,
+        sendPublicReply: true,
+        publicReplies: ['Check your inbox'],
         dmButtons: [{ title: 'Open checklist', url: 'https://voution.com/bio/long' }],
         dedupePerUserPerPost: true,
         cooldownMinutes: 0,
@@ -1058,6 +1068,17 @@ describe('ManyChat-style Comment-to-DM Pro Automations', () => {
     });
     expect(createLong.statusCode).toBe(200);
     const longFlowId = String(createLong.json().data.id);
+
+    const unsupported = { blogId, network: 'facebook', name: 'Invalid', dmText: 'Hi', requireFollow: true };
+    for (const [url, payload] of [
+      ['/api/v2/flows', unsupported],
+      ['/api/v2/flows/simulate', { blogId, network: 'facebook', text: 'Hi', flowDraft: unsupported }],
+      [`/api/v2/flows/${longFlowId}`, unsupported]
+    ] as const) {
+      const res = await app.inject({ method: url.endsWith(longFlowId) ? 'PATCH' : 'POST', url, headers: { cookie }, payload });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().error).toContain('Instagram');
+    }
 
     // 7. Transient enqueueFlowDeliveriesAtomic failure must NOT permanently block redelivery!
     const origEnqueue = repo.enqueueFlowDeliveriesAtomic.bind(repo);
@@ -1102,7 +1123,8 @@ describe('ManyChat-style Comment-to-DM Pro Automations', () => {
     });
     expect(whRedeliver.statusCode).toBe(200);
     expect(whRedeliver.json().deliveredFlows).toBe(1);
-    const deliveredMsg = sentMeta[0].body.message as { text?: string; attachment?: unknown };
+    expect(sentMeta.filter((m) => m.url.includes('/cmt_long_retry_1/replies'))).toHaveLength(1);
+    const deliveredMsg = sentMeta.find((m) => m.url.includes('/messages'))!.body.message as { text?: string; attachment?: unknown };
     expect(deliveredMsg.attachment).toBeUndefined();
     expect(deliveredMsg.text).toContain(longInstruction);
     expect(deliveredMsg.text).toContain('[Open checklist] https://voution.com/bio/long');

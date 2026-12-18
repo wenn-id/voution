@@ -201,7 +201,7 @@ describe('AutomationsView setup, brand/channel isolation, and CTA behavior', () 
         };
       }
       if (url === '/api/v2/flows/templates') return { data: [] };
-      if (url.startsWith('/api/v2/flows/webhook-status')) return { data: makeWebhookStatus() };
+      if (url.startsWith('/api/v2/flows/webhook-status')) throw new Error('Status unavailable');
       if (url.startsWith('/api/v2/smart-links/links/lite')) return { data: [] };
       if (url.startsWith('/api/v2/flows/posts')) return { data: [] };
       return { data: [] };
@@ -210,6 +210,8 @@ describe('AutomationsView setup, brand/channel isolation, and CTA behavior', () 
     const wrapper = mountAutomations();
     await flushPromises();
 
+    await wrapper.findAll('button').find((b) => b.text() === 'Webhook Setup')!.trigger('click');
+    expect(wrapper.text()).toContain('Status unavailable');
     const editBtn = wrapper.findAll('button').find((b) => b.text() === 'Edit');
     expect(editBtn).toBeDefined();
     await editBtn!.trigger('click');

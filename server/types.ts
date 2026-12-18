@@ -64,6 +64,8 @@ export interface BrandConnection {
   lastTestAt?: string | null;
   /** Meta channels: ISO timestamp when account-level Graph API /subscribed_apps succeeded. */
   webhookSubscribedAt?: string | null;
+  webhookAccountId?: string;
+  webhookConnectAttemptId?: string | null;
 }
 
 export interface BrandWhiteLabel {
@@ -1272,6 +1274,12 @@ export interface FlowContactStateRow {
   fallbackKeyword: string | null;
   updatedAt: string;
   expiresAt: string;
+}
+
+export interface FlowContactTransition {
+  state: FlowContactStateRow;
+  expectedKey: string | null;
+  clear: boolean;
 }
 
 export interface FlowDedupeRecordRow {
@@ -2530,6 +2538,7 @@ export interface PlatformRepository {
   claimFlowDelivery(deliveryKey: string, staleSeconds?: number): Promise<boolean>;
   completeFlowDelivery(deliveryKey: string): Promise<void>;
   recordFlowDeliverySent(params: {
+    transition?: FlowContactTransition;
     deliveryKey: string;
     providerMessageId?: string;
     deliveryDetail: string;

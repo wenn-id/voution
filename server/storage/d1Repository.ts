@@ -53,6 +53,7 @@ import {
   type DeletedBrandAdminEntry,
   type EvolutionPostRow,
   type FlowContactStateRow,
+  type FlowContactTransition,
   type FlowDeliveryReceiptRow,
   type FlowDeliveryStepKind,
   type StructuredFlowDmPayload,
@@ -639,6 +640,9 @@ async function mapUserRow(
     updatedAt: String(raw.updated_at)
   };
 }
+
+// SQL equivalent of stepKey in flowSteps.ts.
+const CONTACT_STEP_SQL = "'step:' || json_array(sender_id, post_id, stage, flow_revision, updated_at)";
 
 export class D1PlatformRepository implements PlatformRepository {
   readonly driver = 'd1' as const;
@@ -2666,6 +2670,7 @@ export class D1PlatformRepository implements PlatformRepository {
         (await this.getBrandOwner(blogId))?.userId !== userId) {
       throw new Error('Expected a deleted brand owned by this user');
     }
+    const flowIds = ws.flows.filter(flow => flow.blogId === blogId).map(flow => flow.id);
     const links = ws.smartLinks.filter(link => link.blogId === blogId).map(link => link.id);
     for (const collection of Object.values(ws)) {
       if (!Array.isArray(collection)) continue;
@@ -2681,7 +2686,7 @@ export class D1PlatformRepository implements PlatformRepository {
       member.assignedBrands = member.assignedBrands.filter(id => id !== blogId);
       return member.assignedBrands.length > 0 || member.role === 'OWNER';
     });
-    await this.saveUserInternal(user, undefined, { blogId, links });
+    await this.saveUserInternal(user, undefined, { blogId, links, flowIds });
     return this.drainMediaErasure(env);
   }
 
@@ -2733,8 +2738,9 @@ export class D1PlatformRepository implements PlatformRepository {
       .first<{ pending: number }>())!.pending;
   }
 
-  private async erasureStatements(userId: number, brand?: { blogId: number; links: string[]; token: string }) {
+  private async erasureStatements(userId: number, brand?: { blogId: number; flowIds: string[]; links: string[]; token: string }) {
     await this.prepareErasureQueue();
+    await this.ensureFlowAuxTables();
     const tables = await this.db.prepare(
       "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('media_holds','smart_link_counts')"
     ).all<{ name: string }>();
@@ -2750,6 +2756,20 @@ export class D1PlatformRepository implements PlatformRepository {
         SELECT id, r2_key FROM media_assets WHERE data_base64 IS NULL AND ${owner}`, ...args),
       statement(`DELETE FROM webhook_event_completions WHERE event_key IN
         (SELECT event_key FROM processed_webhook_events WHERE ${blogs})`, ...args),
+      statement(`DELETE FROM flow_delivery_extensions WHERE delivery_key IN
+        (SELECT delivery_key FROM pending_flow_deliveries WHERE ${owner})`, ...args),
+      statement(`DELETE FROM flow_dedupe_records WHERE delivery_key IN
+        (SELECT delivery_key FROM pending_flow_deliveries WHERE ${owner})`, ...args),
+      // Permanent reservations can outlive their delivery rows.
+      brand
+        ? statement('DELETE FROM flow_dedupe_records WHERE flow_id IN (SELECT value FROM json_each(?))',
+            JSON.stringify(brand.flowIds))
+        : statement(`DELETE FROM flow_dedupe_records WHERE flow_id IN
+            (SELECT json_extract(f.value, '$.id') FROM users u, json_each(u.workspace_json, '$.flows') f
+             WHERE u.user_id = ?)`, userId),
+      brand
+        ? statement('DELETE FROM flow_contact_states WHERE blog_id = ?', brand.blogId)
+        : statement(`DELETE FROM flow_contact_states WHERE ${blogs}`, ...args),
       statement(`DELETE FROM flow_delivery_receipts WHERE delivery_key IN
         (SELECT delivery_key FROM pending_flow_deliveries WHERE ${owner})`, ...args),
       ...['processed_webhook_events', 'web_events', 'web_event_facts'].map(table =>
@@ -2787,7 +2807,7 @@ export class D1PlatformRepository implements PlatformRepository {
   }
 
   private async saveUserInternal(user: UserAccountRow, options?: SaveUserOptions,
-    erase?: { blogId: number; links: string[] }): Promise<void> {
+    erase?: { blogId: number; flowIds: string[]; links: string[] }): Promise<void> {
     const now = new Date().toISOString();
     const expectedVersion =
       typeof user.version === 'number' && Number.isFinite(user.version) ? user.version : 0;
@@ -4995,26 +5015,32 @@ export class D1PlatformRepository implements PlatformRepository {
       const structuredJson = r.structuredPayload ? JSON.stringify(r.structuredPayload) : null;
 
       if (r.dedupeKey) {
-        const pendingExpiresIso =
-          cooldownMinutes > 0
-            ? new Date(Date.parse(createdAt) + cooldownMinutes * 60_000).toISOString()
-            : null;
+        const continuation = r.dedupeKey.startsWith('step:');
         const batchRes = await this.db.batch([
-          this.db
-            .prepare(
-              `DELETE FROM flow_dedupe_records
-               WHERE flow_id = ? AND dedupe_key = ?
-                 AND expires_at IS NOT NULL AND expires_at <= ?`
-            )
-            .bind(r.flowId, r.dedupeKey, createdAt),
-          this.db
-            .prepare(
-              `INSERT INTO flow_dedupe_records (
-                 flow_id, dedupe_key, delivery_key, state, cooldown_minutes, reserved_at, sent_at, expires_at
-               ) VALUES (?, ?, ?, 'PENDING', ?, ?, NULL, ?)
-               ON CONFLICT(flow_id, dedupe_key) DO NOTHING`
-            )
-            .bind(r.flowId, r.dedupeKey, r.deliveryKey, cooldownMinutes, createdAt, pendingExpiresIso),
+          this.db.prepare(
+            `DELETE FROM flow_dedupe_records
+             WHERE flow_id = ? AND dedupe_key = ? AND state = 'SENT'
+               AND NOT EXISTS (SELECT 1 FROM pending_flow_deliveries WHERE delivery_key = ?)
+               AND (expires_at <= ? OR (? = 0 AND EXISTS (
+                 SELECT 1 FROM flow_contact_states
+                 WHERE blog_id = ? AND network = ? AND sender_id = ? AND flow_id = ?
+                   AND post_id IS ? AND flow_revision <> ? AND expires_at > ?
+               )))`
+          ).bind(r.flowId, r.dedupeKey, r.deliveryKey, createdAt, Number(continuation),
+            r.blogId, r.network, r.senderId, r.flowId, r.postId ?? null, r.flowRevision ?? null, createdAt),
+          this.db.prepare(
+            `INSERT OR IGNORE INTO flow_dedupe_records (
+               flow_id, dedupe_key, delivery_key, state, cooldown_minutes, reserved_at, sent_at, expires_at
+             )
+             SELECT ?, ?, ?, 'PENDING', ?, ?, NULL, NULL
+             WHERE NOT EXISTS (SELECT 1 FROM pending_flow_deliveries WHERE delivery_key = ?)
+               AND (? = 0 OR EXISTS (
+                 SELECT 1 FROM flow_contact_states
+                 WHERE blog_id = ? AND network = ? AND sender_id = ? AND flow_id = ?
+                   AND expires_at > ? AND ${CONTACT_STEP_SQL} = ?
+               ))`
+          ).bind(r.flowId, r.dedupeKey, r.deliveryKey, continuation ? 1440 : cooldownMinutes, createdAt,
+            r.deliveryKey, Number(continuation), r.blogId, r.network, r.senderId, r.flowId, createdAt, r.dedupeKey),
           this.db
             .prepare(
               `INSERT OR IGNORE INTO pending_flow_deliveries (
@@ -5135,7 +5161,7 @@ export class D1PlatformRepository implements PlatformRepository {
         .prepare(
           `SELECT flow_id FROM flow_dedupe_records
            WHERE dedupe_key = ? AND flow_id IN (${ph})
-             AND (expires_at IS NULL OR expires_at > ?)`
+             AND (state <> 'SENT' OR expires_at IS NULL OR expires_at > ?)`
         )
         .bind(dedupeKey, ...chunk, nowIso)
         .all<{ flow_id: string }>();
@@ -5422,6 +5448,7 @@ export class D1PlatformRepository implements PlatformRepository {
   }
 
   async recordFlowDeliverySent(params: {
+    transition?: FlowContactTransition;
     deliveryKey: string;
     providerMessageId?: string;
     deliveryDetail: string;
@@ -5440,7 +5467,39 @@ export class D1PlatformRepository implements PlatformRepository {
       cooldownMin > 0 && Number.isFinite(sentMs)
         ? new Date(sentMs + cooldownMin * 60_000).toISOString()
         : null;
+    const transitions = [];
+    if (params.transition) {
+      const { state, expectedKey, clear } = params.transition;
+      const identity = [state.blogId, state.network, state.senderId, state.flowId];
+      // Check the exact source step and the receipt inside the same D1 transaction.
+      const firstReceipt = 'NOT EXISTS (SELECT 1 FROM flow_delivery_receipts WHERE delivery_key = ?)';
+      if (clear) {
+        transitions.push(this.db.prepare(
+          `DELETE FROM flow_contact_states
+           WHERE blog_id = ? AND network = ? AND sender_id = ? AND flow_id = ?
+             AND post_id IS ? AND updated_at <= ? AND (? IS NULL OR ${CONTACT_STEP_SQL} = ?)
+             AND ${firstReceipt}`
+        ).bind(...identity, state.postId, state.updatedAt, expectedKey, expectedKey, params.deliveryKey));
+      } else {
+        transitions.push(this.db.prepare(
+          `INSERT INTO flow_contact_states (
+             blog_id, network, sender_id, flow_id, stage, flow_revision, post_id, fallback_keyword, updated_at, expires_at
+           )
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE ${firstReceipt} AND (? IS NULL OR EXISTS (
+             SELECT 1 FROM flow_contact_states WHERE blog_id = ? AND network = ? AND sender_id = ?
+               AND flow_id = ? AND ${CONTACT_STEP_SQL} = ?
+           ))
+           ON CONFLICT(blog_id, network, sender_id, flow_id) DO UPDATE SET
+             stage = excluded.stage, flow_revision = excluded.flow_revision, post_id = excluded.post_id,
+             fallback_keyword = excluded.fallback_keyword, updated_at = excluded.updated_at, expires_at = excluded.expires_at
+           WHERE flow_contact_states.updated_at <= excluded.updated_at`
+        ).bind(...identity, state.stage, state.flowRevision, state.postId, state.fallbackKeyword,
+          state.updatedAt, state.expiresAt, params.deliveryKey, expectedKey, ...identity, expectedKey));
+      }
+    }
     await this.db.batch([
+      ...transitions,
       this.db
         .prepare(
           `INSERT INTO flow_delivery_receipts (
@@ -5718,7 +5777,7 @@ export class D1PlatformRepository implements PlatformRepository {
         )
         .bind(exhausted ? 'EXHAUSTED' : 'FAILED', error.slice(0, 500), nextRetryAt, nowIso, deliveryKey)
     ];
-    if (releaseDedupe) {
+    if (exhausted || releaseDedupe) {
       stmts.push(
         this.db
           .prepare(`DELETE FROM flow_dedupe_records WHERE delivery_key = ? AND state = 'PENDING'`)
@@ -6565,6 +6624,8 @@ export class D1PlatformRepository implements PlatformRepository {
            (SELECT COUNT(*) FROM rate_limits WHERE reset_at <= ?) AS rl,
            (SELECT MIN(created_at) FROM web_events) AS oldest,
            (SELECT COUNT(*) FROM invitations WHERE status IN ('ACCEPTED', 'REVOKED') OR created_at <= ?) AS inv,
+           (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
+             AND name IN ('flow_contact_states', 'flow_dedupe_records', 'flow_delivery_extensions')) AS flow_tables,
            (SELECT COUNT(*) FROM pending_flow_deliveries p
              WHERE p.status IN ('SENT', 'EXHAUSTED', 'CANCELLED')
                AND p.updated_at <= ?
@@ -6583,6 +6644,7 @@ export class D1PlatformRepository implements PlatformRepository {
         rl: number;
         oldest: string | null;
         inv: number;
+        flow_tables: number;
         pfd: number;
         fdr: number;
       }>();
@@ -6663,6 +6725,16 @@ export class D1PlatformRepository implements PlatformRepository {
                )`
           )
           .bind(thirtyDaysAgoIso)
+      );
+    }
+    // Avoid creating the optional flow tables during cron on installations that do not use them.
+    if (counts?.flow_tables === 3) {
+      pruneBatch.push(
+        this.db.prepare('DELETE FROM flow_contact_states WHERE expires_at <= ?').bind(nowIso),
+        this.db.prepare("DELETE FROM flow_dedupe_records WHERE state = 'SENT' AND expires_at <= ?").bind(nowIso),
+        this.db.prepare(`DELETE FROM flow_delivery_extensions WHERE NOT EXISTS (
+          SELECT 1 FROM pending_flow_deliveries p WHERE p.delivery_key = flow_delivery_extensions.delivery_key
+        )`)
       );
     }
     if (Number(counts?.fdr ?? 0) > 0) {

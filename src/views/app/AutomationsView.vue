@@ -77,6 +77,7 @@
         </section>
 
         <!-- Collapsible Meta Webhook Setup & Health Card -->
+        <p v-if="webhookDrawerOpen && webhookError" role="alert">{{ webhookError }}</p>
         <section v-if="webhookDrawerOpen && webhookStatus" class="bm-card bm-auto-webhook">
           <div class="bm-auto-webhook__head">
             <div>
@@ -290,7 +291,7 @@
            ================================================================ -->
       <section v-else class="bm-auto-builder">
         <!-- LEFT: Step-by-Step Builder Cards -->
-        <div class="bm-auto-builder__steps">
+        <div class="bm-auto-builder__steps" :inert="savingFlow">
           <!-- STEP 1: Trigger, Post Picker & Keywords -->
           <article class="bm-card bm-auto-step">
             <div class="bm-auto-step__head">
@@ -577,7 +578,7 @@
                 </div>
               </div>
 
-              <label class="bm-check-row">
+              <label v-if="draft.network === 'instagram'" class="bm-check-row">
                 <input v-model="draft.requireFollow" type="checkbox" />
                 <span>Require Instagram follow before sending link (live Graph API verification)</span>
               </label>
@@ -1044,6 +1045,7 @@ const savedBanner = ref('');
 const flows = ref<AutomationFlow[]>([]);
 const flowTemplates = ref<FlowTemplate[]>([]);
 const brandSmartLinks = ref<SmartLink[]>([]);
+const webhookError = ref('');
 const webhookStatus = ref<WebhookStatusData | null>(null);
 const webhookDrawerOpen = ref(false);
 const subscribingNet = ref<'instagram' | 'facebook' | null>(null);
@@ -1089,8 +1091,10 @@ function makeDefaultDraft(): FlowDraftForm {
     keywordMatchMode: 'word',
     keywordsText: 'MAU, LINK, INFO',
     excludeKeywordsText: '',
-    dmText: 'Here is the link you requested! Tap the button below to open it.',
-    dmButtons: defaultLink ? [{ title: 'Open link', url: defaultLink }] : [{ title: 'Open link', url: '' }],
+    dmText: defaultLink
+      ? 'Here is the link you requested! Tap the button below to open it.'
+      : 'Thanks for your comment! How can we help?',
+    dmButtons: defaultLink ? [{ title: 'Open link', url: defaultLink }] : [],
     openingDmEnabled: false,
     openingDmText: 'Hey! Tap the button below and I will send your link right away.',
     openingButtonText: 'Send me the link',
@@ -1214,6 +1218,7 @@ function formatTimestamp(iso: string): string {
 
 async function loadWorkspaceData(): Promise<void> {
   const seq = ++workspaceLoadSeq;
+  webhookError.value = '';
   const blogId = store.activeBlogId;
   if (!blogId) {
     flows.value = [];
@@ -1225,21 +1230,27 @@ async function loadWorkspaceData(): Promise<void> {
   loading.value = true;
   errorBanner.value = '';
   try {
-    const [flRes, tplRes, whRes, slRes] = await Promise.all([
+    void apiRequest<{ data: WebhookStatusData }>(`/api/v2/flows/webhook-status?blogId=${blogId}`)
+      .then(({ data }) => {
+        if (seq === workspaceLoadSeq && store.activeBlogId === blogId) webhookStatus.value = data;
+      })
+      .catch((err) => {
+        if (seq !== workspaceLoadSeq || store.activeBlogId !== blogId) return;
+        webhookStatus.value = null;
+        webhookError.value = err instanceof Error ? err.message : 'Unable to load webhook status.';
+      });
+    const [flRes, tplRes, slRes] = await Promise.all([
       apiRequest<{ data: AutomationFlow[] }>(`/api/v2/flows?blogId=${blogId}`),
       apiRequest<{ data: FlowTemplate[] }>('/api/v2/flows/templates'),
-      apiRequest<{ data: WebhookStatusData }>(`/api/v2/flows/webhook-status?blogId=${blogId}`),
       apiRequest<{ data: SmartLink[] }>(`/api/v2/smart-links/links/lite?blogId=${blogId}`).catch(() => ({ data: [] }))
     ]);
     if (seq !== workspaceLoadSeq || store.activeBlogId !== blogId) return;
     flows.value = flRes.data;
     flowTemplates.value = tplRes.data;
-    webhookStatus.value = whRes.data;
     brandSmartLinks.value = slRes.data;
   } catch (err) {
     if (seq !== workspaceLoadSeq || store.activeBlogId !== blogId) return;
     flows.value = [];
-    webhookStatus.value = null;
     brandSmartLinks.value = [];
     errorBanner.value = err instanceof Error ? err.message : 'Unable to load automations.';
   } finally {
@@ -1301,6 +1312,8 @@ async function loadSelectablePosts(): Promise<void> {
 }
 
 function onChannelChange(): void {
+  manualPostIdInput.value = '';
+  if (draft.value.network !== 'instagram') draft.value.requireFollow = false;
   draft.value.targetPostIds = [];
   simPostId.value = '';
   selectablePosts.value = [];
@@ -1347,7 +1360,7 @@ function openEditBuilder(fl: AutomationFlow): void {
     openingDmText: fl.openingDmText || 'Hey! Tap the button below and I will send your link right away.',
     openingButtonText: fl.openingButtonText || 'Send me the link',
     followUpText: fl.followUpText || '',
-    requireFollow: Boolean(fl.requireFollow),
+    requireFollow: fl.network === 'instagram' && Boolean(fl.requireFollow),
     followPromptText: fl.followPromptText || '',
     delayPreset: fl.delayPreset || 'instant',
     dedupePerUserPerPost: Boolean(fl.dedupePerUserPerPost),
@@ -1393,7 +1406,7 @@ function applyTemplate(tpl: FlowTemplate): void {
     openingDmText: tpl.openingDmText || 'Hey! Tap the button below and I will send your link right away.',
     openingButtonText: tpl.openingButtonText || 'Send me the link',
     followUpText: '',
-    requireFollow: Boolean(tpl.requireFollow),
+    requireFollow: tpl.network === 'instagram' && Boolean(tpl.requireFollow),
     followPromptText: tpl.followPromptText || 'Please follow our account first, then tap "I\'m following!" to unlock your link.',
     delayPreset: tpl.delayPreset || 'casual',
     dedupePerUserPerPost: tpl.dedupePerUserPerPost ?? true,
@@ -1466,6 +1479,9 @@ function buildPayloadFromDraft(): Record<string, unknown> {
     .map((k) => k.trim())
     .filter(Boolean);
   const publicReplies = draft.value.publicReplies.map((r) => r.trim()).filter(Boolean);
+  if (draft.value.triggerType !== 'spam_guard' && draft.value.dmButtons.some((b) => !b.url.trim())) {
+    throw new Error('Enter a URL for each CTA button or remove the button.');
+  }
   const cleanButtons = draft.value.dmButtons
     .filter((b) => b.title.trim() || b.url.trim())
     .map((b) => ({ title: b.title.trim() || 'Open link', url: b.url.trim() }));
@@ -1498,7 +1514,7 @@ function buildPayloadFromDraft(): Record<string, unknown> {
     publicReplies,
     autoLikeComment: draft.value.triggerType === 'comment' && draft.value.autoLikeComment,
     autoHideSpam: draft.value.triggerType === 'spam_guard' || (draft.value.triggerType === 'comment' && draft.value.autoHideSpam),
-    spamKeywords
+    spamKeywords: draft.value.triggerType === 'spam_guard' ? keywords : spamKeywords
   };
 }
 

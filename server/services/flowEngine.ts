@@ -1,4 +1,5 @@
-import { fetchWithTimeout } from '../security/authGuard.js';
+import { stepKey } from '../flowSteps.js';
+import { fetchJsonWithTimeout, fetchWithTimeout } from '../security/authGuard.js';
 import {
   ensureFreshOAuthCredential,
   metaGraphUrl,
@@ -576,7 +577,7 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
             autoLikeComment: false,
             publicReplyText: null,
             matchedKeyword: postback.action,
-            dedupeKey: null,
+            dedupeKey: stepKey(pendingState),
             cooldownMinutes: 0,
             postId: pendingState.postId
           }
@@ -603,7 +604,7 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
           autoLikeComment: false,
           publicReplyText: null,
           matchedKeyword: postback.action,
-          dedupeKey: null,
+          dedupeKey: stepKey(pendingState),
           cooldownMinutes: 0,
           postId: pendingState.postId
         }
@@ -612,18 +613,19 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
     };
   }
 
+  const incomingPostId = typeof input.postId === 'string' ? input.postId.trim() : '';
+  const targetsPost = (flow: AutomationFlow) =>
+    normalizeFlowPostScope(flow.postScope) !== 'specific' ||
+    (incomingPostId && flow.targetPostIds?.some((id) => id.trim() === incomingPostId));
+
   // 1. Check spam keyword auto-hide rules first on comments (suppresses DM replies on spam!)
   const spamMatches: MatchedSpamFlow[] = [];
   if (input.eventKind === 'comment') {
     for (const f of active) {
       const tType = normalizeFlowTriggerType(f.triggerType);
       const wantsHide = Boolean(f.autoHideSpam) || tType === 'spam_guard';
-      if (!wantsHide) continue;
-      const list = f.spamKeywords?.length
-        ? f.spamKeywords
-        : tType === 'spam_guard'
-          ? f.keywords
-          : [];
+      if (!wantsHide || !targetsPost(f)) continue;
+      const list = tType === 'spam_guard' ? f.keywords : f.spamKeywords;
       const hit = matchesAnyKeyword(input.text, list, 'contains');
       if (hit) {
         spamMatches.push({ id: f.id, name: f.name, matchedKeyword: hit });
@@ -638,7 +640,6 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
   const dmMatches: MatchedAutomationFlow[] = [];
   const resumedFlowIds = new Set<string>();
   const normToken = compactAckToken(input.text);
-  const incomingPostId = typeof input.postId === 'string' ? input.postId.trim() : '';
   const senderId = typeof input.senderId === 'string' ? input.senderId.trim() : '';
 
   if (input.eventKind === 'dm_keyword' && stateByFlow.size > 0 && normToken) {
@@ -683,7 +684,7 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
           autoLikeComment: false,
           publicReplyText: null,
           matchedKeyword: matchesOpeningReply ? 'opening_text_continue' : 'follow_text_confirm',
-          dedupeKey: null,
+          dedupeKey: stepKey(pendingState),
           cooldownMinutes: 0,
           postId: pendingState.postId
         });
@@ -703,7 +704,7 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
           autoLikeComment: false,
           publicReplyText: null,
           matchedKeyword: matchesOpeningReply ? 'opening_text_continue' : 'follow_text_confirm',
-          dedupeKey: null,
+          dedupeKey: stepKey(pendingState),
           cooldownMinutes: 0,
           postId: pendingState.postId
         });
@@ -719,20 +720,15 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
     if (tType !== input.eventKind) continue;
 
     // Specific Post / Reel targeting on comments
-    if (input.eventKind === 'comment' && normalizeFlowPostScope(f.postScope) === 'specific') {
-      const targetIds = Array.isArray(f.targetPostIds)
-        ? f.targetPostIds.map((id) => String(id || '').trim()).filter(Boolean)
-        : [];
-      if (!incomingPostId || !targetIds.includes(incomingPostId)) {
-        skipped.push({
-          id: f.id,
-          name: f.name,
-          reason: incomingPostId
-            ? `Post ${incomingPostId} is not in this flow's selected posts`
-            : 'Flow targets specific post(s), but incoming comment had no post ID'
-        });
-        continue;
-      }
+    if (input.eventKind === 'comment' && !targetsPost(f)) {
+      skipped.push({
+        id: f.id,
+        name: f.name,
+        reason: incomingPostId
+          ? `Post ${incomingPostId} is not in this flow's selected posts`
+          : 'Flow targets specific post(s), but incoming comment had no post ID'
+      });
+      continue;
     }
 
     // Exclude keywords check (never trigger if comment/DM contains excluded words)
@@ -771,7 +767,11 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
       typeof f.cooldownMinutes === 'number' && Number.isFinite(f.cooldownMinutes)
         ? Math.max(0, Math.round(f.cooldownMinutes))
         : 0;
-    if (f.dedupePerUserPerPost && activeDedupeSet.has(f.id)) {
+    const currentRev = computeFlowOfferRevision(f);
+    const unfinished = stateByFlow.get(f.id);
+    const restart = unfinished && unfinished.postId === (incomingPostId || null) &&
+      unfinished.flowRevision !== currentRev;
+    if (f.dedupePerUserPerPost && activeDedupeSet.has(f.id) && !restart) {
       skipped.push({
         id: f.id,
         name: f.name,
@@ -783,7 +783,6 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
       continue;
     }
 
-    const currentRev = computeFlowOfferRevision(f);
     const requireFollow = Boolean(f.requireFollow);
     const useOpeningStep = Boolean(f.openingDmEnabled);
 
@@ -872,13 +871,13 @@ export async function checkInstagramFollowerStatus(params: {
     }
     const cred = await ensureFreshOAuthCredential({ repo: params.repo, env: params.env, cred: stored });
     const { rawToken, graphBase } = resolveInstagramGraphContext(cred, params.env);
-    const res = await fetchWithTimeout(
+    const res = await fetchJsonWithTimeout<{ is_user_follow_business?: unknown }>(
       `${graphBase}/${encodeURIComponent(params.senderId.trim())}?fields=is_user_follow_business&access_token=${encodeURIComponent(rawToken)}`,
       undefined,
       4000
     );
     if (!res.ok) return null;
-    const json = (await res.json().catch(() => ({}))) as { is_user_follow_business?: unknown };
+    const json = res.data ?? {};
     return typeof json.is_user_follow_business === 'boolean' ? json.is_user_follow_business : null;
   } catch {
     return null;

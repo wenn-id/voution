@@ -38,7 +38,7 @@ export const POST_INVENTORY_BACKFILL_PAGES = 2;
 export const POST_ROWS_WORKSPACE_CEILING = 360;
 export const POST_ROWS_CHANNEL_FLOOR = 15;
 
-const EXT_ID = /^ext-[a-z]+-(.+)$/;
+const EXT_ID = /^ext-(?:fb-reel|[a-z]+)-(.+)$/;
 
 /** Provider post ID of a row. Imported rows written before the field existed carry it in their id. */
 export function providerPostIdOf(row: Pick<EvolutionPostRow, 'id' | 'providerPostId'>): string | undefined {

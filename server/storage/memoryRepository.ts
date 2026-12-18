@@ -1,3 +1,4 @@
+import { stepKey } from '../flowSteps.js';
 import { referrerHostLabel } from '../services/referrerHost.js';
 import { inferContentKind } from '../services/contentInsights.js';
 import { mergePostRowPair, postInstant, postInventoryKeyOf, postLocalDate } from '../services/postInventory.js';
@@ -43,6 +44,7 @@ import {
   type DeletedBrandAdminEntry,
   type EvolutionPostRow,
   type FlowContactStateRow,
+  type FlowContactTransition,
   type FlowDedupeRecordRow,
   type FlowDeliveryReceiptRow,
   type InvitationRow,
@@ -1578,51 +1580,62 @@ export class MemoryPlatformRepository implements PlatformRepository {
   ): Promise<{ enqueuedKeys: string[]; skippedDedupeKeys: string[] }> {
     await this.ensureReady();
     if (rows.length === 0) return { enqueuedKeys: [], skippedDedupeKeys: [] };
-    if (!this.data.pendingFlowDeliveries) this.data.pendingFlowDeliveries = [];
-    if (!this.data.flowDedupeRecords) this.data.flowDedupeRecords = [];
-    const fallbackIso = new Date().toISOString();
-    const enqueuedKeys: string[] = [];
-    const skippedDedupeKeys: string[] = [];
-    let mutated = false;
+    return this.withPersistLock(async () => {
+      const deliveries = [...(this.data.pendingFlowDeliveries ?? [])];
+      let records = [...(this.data.flowDedupeRecords ?? [])];
+      const fallbackIso = new Date().toISOString();
+      const enqueuedKeys: string[] = [];
+      const skippedDedupeKeys: string[] = [];
+      let mutated = false;
 
-    for (const r of rows) {
-      const createdAt = r.createdAt || fallbackIso;
-      const cooldownMinutes =
-        typeof r.cooldownMinutes === 'number' && Number.isFinite(r.cooldownMinutes)
-          ? Math.max(0, Math.round(r.cooldownMinutes))
-          : 0;
-      if (r.dedupeKey) {
-        this.data.flowDedupeRecords = this.data.flowDedupeRecords.filter(
-          (d) => !(d.flowId === r.flowId && d.dedupeKey === r.dedupeKey && d.expiresAt !== null && d.expiresAt <= createdAt)
-        );
-        const existingRes = this.data.flowDedupeRecords.find(
-          (d) => d.flowId === r.flowId && d.dedupeKey === r.dedupeKey
-        );
-        if (existingRes && existingRes.deliveryKey !== r.deliveryKey) {
-          skippedDedupeKeys.push(r.deliveryKey);
+      for (const r of rows) {
+        const createdAt = r.createdAt || fallbackIso;
+        const cooldownMinutes =
+          typeof r.cooldownMinutes === 'number' && Number.isFinite(r.cooldownMinutes)
+            ? Math.max(0, Math.round(r.cooldownMinutes))
+            : 0;
+        if (deliveries.some((d) => d.deliveryKey === r.deliveryKey)) {
+          enqueuedKeys.push(r.deliveryKey);
           continue;
         }
-        if (!existingRes) {
-          const pendingExpiresIso =
-            cooldownMinutes > 0
-              ? new Date(Date.parse(createdAt) + cooldownMinutes * 60_000).toISOString()
-              : null;
-          this.data.flowDedupeRecords.push({
-            flowId: r.flowId,
-            dedupeKey: r.dedupeKey,
-            deliveryKey: r.deliveryKey,
-            state: 'PENDING',
-            cooldownMinutes,
-            reservedAt: createdAt,
-            sentAt: null,
-            expiresAt: pendingExpiresIso
-          });
-          mutated = true;
+        if (r.dedupeKey) {
+          const current = this.data.flowContactStates?.find((s) =>
+            s.flowId === r.flowId && s.blogId === r.blogId && s.network === r.network &&
+            s.senderId === r.senderId && s.expiresAt > createdAt);
+          const continuation = r.dedupeKey.startsWith('step:');
+          if (continuation && (!current || stepKey(current) !== r.dedupeKey)) {
+            skippedDedupeKeys.push(r.deliveryKey);
+            continue;
+          }
+          const restart = !continuation && current && current.postId === (r.postId ?? null) &&
+            current.flowRevision !== r.flowRevision;
+          records = records.filter(
+            (d) => !(d.flowId === r.flowId && d.dedupeKey === r.dedupeKey && d.state === 'SENT' &&
+              (restart || (d.expiresAt !== null && d.expiresAt <= createdAt)))
+          );
+          const existingRes = records.find(
+            (d) => d.flowId === r.flowId && d.dedupeKey === r.dedupeKey
+          );
+          if (existingRes && existingRes.deliveryKey !== r.deliveryKey) {
+            skippedDedupeKeys.push(r.deliveryKey);
+            continue;
+          }
+          if (!existingRes) {
+            records.push({
+              flowId: r.flowId,
+              dedupeKey: r.dedupeKey,
+              deliveryKey: r.deliveryKey,
+              state: 'PENDING',
+              cooldownMinutes: continuation ? 1440 : cooldownMinutes,
+              reservedAt: createdAt,
+              sentAt: null,
+              expiresAt: null
+            });
+            mutated = true;
+          }
         }
-      }
 
-      if (!this.data.pendingFlowDeliveries.some((d) => d.deliveryKey === r.deliveryKey)) {
-        this.data.pendingFlowDeliveries.push({
+        deliveries.push({
           ...r,
           structuredPayload: r.structuredPayload ? structuredClone(r.structuredPayload) : null,
           cooldownMinutes,
@@ -1632,11 +1645,16 @@ export class MemoryPlatformRepository implements PlatformRepository {
           claimedAt: null
         });
         mutated = true;
+        enqueuedKeys.push(r.deliveryKey);
       }
-      enqueuedKeys.push(r.deliveryKey);
-    }
-    if (mutated) await this.flush();
-    return { enqueuedKeys, skippedDedupeKeys };
+      if (mutated) {
+        // Publish both arrays only after the local-file snapshot has been renamed successfully.
+        const staged = { pendingFlowDeliveries: deliveries, flowDedupeRecords: records };
+        await this.onMutate?.({ ...this.data, ...staged });
+        Object.assign(this.data, staged);
+      }
+      return { enqueuedKeys, skippedDedupeKeys };
+    });
   }
 
   async listActiveFlowDedupeKeys(flowIds: string[], dedupeKey: string, nowIso: string): Promise<string[]> {
@@ -1648,7 +1666,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
         (d) =>
           d.dedupeKey === dedupeKey &&
           set.has(d.flowId) &&
-          (d.expiresAt === null || d.expiresAt > nowIso)
+          (d.state !== 'SENT' || d.expiresAt === null || d.expiresAt > nowIso)
       )
       .map((d) => d.flowId);
   }
@@ -1771,6 +1789,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
   }
 
   async recordFlowDeliverySent(params: {
+    transition?: FlowContactTransition;
     deliveryKey: string;
     providerMessageId?: string;
     deliveryDetail: string;
@@ -1778,41 +1797,54 @@ export class MemoryPlatformRepository implements PlatformRepository {
     sentAt: string;
   }): Promise<void> {
     await this.ensureReady();
-    if (!this.data.flowDeliveryReceipts) this.data.flowDeliveryReceipts = [];
-    const existing = this.data.flowDeliveryReceipts.find((r) => r.deliveryKey === params.deliveryKey);
-    if (existing) {
-      existing.providerMessageId = params.providerMessageId ?? existing.providerMessageId;
-      existing.deliveryDetail = params.deliveryDetail.slice(0, 500);
-      if (params.deliveredText !== undefined) existing.deliveredText = params.deliveredText;
-      existing.sentAt = params.sentAt;
-    } else {
-      this.data.flowDeliveryReceipts.push({
+    await this.withPersistLock(async () => {
+      const receipts = this.data.flowDeliveryReceipts ?? [];
+      const existing = receipts.find((r) => r.deliveryKey === params.deliveryKey);
+      if (existing) return;
+      const nextReceipts = [...receipts, {
         deliveryKey: params.deliveryKey,
         providerMessageId: params.providerMessageId ?? null,
         deliveryDetail: params.deliveryDetail.slice(0, 500),
         deliveredText: params.deliveredText ?? null,
         inboxRecorded: false,
         sentAt: params.sentAt
-      });
-    }
-    const hit = (this.data.pendingFlowDeliveries ?? []).find((d) => d.deliveryKey === params.deliveryKey);
-    if (hit) {
-      hit.status = 'SENT';
-      hit.claimedAt = null;
-      hit.lastError = null;
-      hit.updatedAt = params.sentAt;
-    }
-    const dedupeHit = (this.data.flowDedupeRecords ?? []).find((d) => d.deliveryKey === params.deliveryKey);
-    if (dedupeHit) {
-      dedupeHit.state = 'SENT';
-      dedupeHit.sentAt = params.sentAt;
-      const sentMs = Date.parse(params.sentAt);
-      dedupeHit.expiresAt =
-        dedupeHit.cooldownMinutes > 0 && Number.isFinite(sentMs)
-          ? new Date(sentMs + dedupeHit.cooldownMinutes * 60_000).toISOString()
-          : null;
-    }
-    await this.flush();
+      }];
+      let states = this.data.flowContactStates ?? [];
+      if (params.transition) {
+        const { state, expectedKey, clear } = params.transition;
+        const current = states.find((s) => s.blogId === state.blogId && s.network === state.network &&
+          s.senderId === state.senderId && s.flowId === state.flowId);
+        const matches = expectedKey ? current && stepKey(current) === expectedKey :
+          !current || (current.updatedAt <= params.sentAt && (!clear || current.postId === state.postId));
+        if (matches) {
+          states = states.filter((s) => s !== current);
+          if (!clear) states.push(state);
+        }
+      }
+      const deliveries = (this.data.pendingFlowDeliveries ?? []).map((r) => r.deliveryKey === params.deliveryKey ? { ...r } : r);
+      const records = (this.data.flowDedupeRecords ?? []).map((r) => r.deliveryKey === params.deliveryKey ? { ...r } : r);
+      const hit = deliveries.find((d) => d.deliveryKey === params.deliveryKey);
+      if (hit) {
+        hit.status = 'SENT';
+        hit.claimedAt = null;
+        hit.lastError = null;
+        hit.updatedAt = params.sentAt;
+      }
+      const dedupeHit = records.find((d) => d.deliveryKey === params.deliveryKey);
+      if (dedupeHit) {
+        dedupeHit.state = 'SENT';
+        dedupeHit.sentAt = params.sentAt;
+        const sentMs = Date.parse(params.sentAt);
+        dedupeHit.expiresAt =
+          dedupeHit.cooldownMinutes > 0 && Number.isFinite(sentMs)
+            ? new Date(sentMs + dedupeHit.cooldownMinutes * 60_000).toISOString()
+            : null;
+      }
+      const staged = { pendingFlowDeliveries: deliveries, flowDedupeRecords: records,
+        flowDeliveryReceipts: nextReceipts, flowContactStates: states };
+      await this.onMutate?.({ ...this.data, ...staged });
+      Object.assign(this.data, staged);
+    });
   }
 
   async markFlowDeliveryInboxRecorded(deliveryKey: string): Promise<void> {
@@ -1962,7 +1994,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
     hit.nextRetryAt = nextRetryAt;
     hit.claimedAt = null;
     hit.updatedAt = new Date().toISOString();
-    if (releaseDedupe && this.data.flowDedupeRecords) {
+    if ((exhausted || releaseDedupe) && this.data.flowDedupeRecords) {
       this.data.flowDedupeRecords = this.data.flowDedupeRecords.filter(
         (rec) => !(rec.deliveryKey === deliveryKey && rec.state === 'PENDING')
       );
@@ -2787,6 +2819,10 @@ export class MemoryPlatformRepository implements PlatformRepository {
     await this.ensureReady();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
+    this.data.flowContactStates = this.data.flowContactStates?.filter((s) => s.expiresAt > nowIso);
+    this.data.flowDedupeRecords = this.data.flowDedupeRecords?.filter(
+      (r) => r.state !== 'SENT' || !r.expiresAt || r.expiresAt > nowIso
+    );
     this.retentionPruneState = { lastPruneAt: nowIso, deferredTicks: 0 };
     const oauthCutoffIso = new Date(nowMs - 3600 * 1000).toISOString();
     const oldestRaw = this.data.webEvents.reduce<string | null>(

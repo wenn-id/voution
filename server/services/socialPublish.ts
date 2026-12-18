@@ -1,3 +1,4 @@
+import { contactTransition } from '../flowSteps.js';
 import { recordPublishedDeliveries } from './postInventory.js';
 import { downloadPublicMedia, mediaTransferTimeout, readBoundedBody } from '../security/publicHttps.js';
 import { fetchWithTimeout } from '../security/authGuard.js';
@@ -3261,45 +3262,13 @@ export async function processPendingFlowDeliveries(params: {
       const exactSentText = delivery.deliveredText ?? row.dmPayload;
       // Persist durable receipt + SENT status FIRST before updating workspace inbox history
       await params.repo.recordFlowDeliverySent({
+        transition: contactTransition(row, attemptIso),
         deliveryKey: row.deliveryKey,
         providerMessageId: delivery.providerMessageId,
         deliveryDetail: delivery.detail,
         deliveredText: exactSentText,
         sentAt: attemptIso
       });
-      // Record or clear pending interactive continuation state for this contact & flow revision
-      if (row.senderId && row.flowRevision) {
-        const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
-        if (row.stepKind === 'opening') {
-          await params.repo.upsertFlowContactState({
-            blogId: row.blogId,
-            network: row.network,
-            senderId: row.senderId,
-            flowId: row.flowId,
-            stage: 'awaiting_opening_reply',
-            flowRevision: row.flowRevision,
-            postId: row.postId ?? null,
-            fallbackKeyword: 'SEND',
-            updatedAt: attemptIso,
-            expiresAt
-          });
-        } else if (row.stepKind === 'follow_gate' || row.stepKind === 'follow_verify') {
-          await params.repo.upsertFlowContactState({
-            blogId: row.blogId,
-            network: row.network,
-            senderId: row.senderId,
-            flowId: row.flowId,
-            stage: 'awaiting_follow_confirm',
-            flowRevision: row.flowRevision,
-            postId: row.postId ?? null,
-            fallbackKeyword: row.stepKind === 'follow_verify' ? 'VERIFY' : 'DONE',
-            updatedAt: attemptIso,
-            expiresAt
-          });
-        } else if (row.stepKind === 'main') {
-          await params.repo.deleteFlowContactState(row.blogId, row.network, row.senderId, row.flowId);
-        }
-      }
       delivered += 1;
       await appendFlowDeliveryReceiptToWorkspace({
         repo: params.repo,
