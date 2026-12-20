@@ -243,6 +243,7 @@ export interface BrandAlertConfig {
 }
 
 export interface Brand {
+  webhookReview?: Array<{ network: 'instagram' | 'facebook'; accountId: string; attemptedAt: string }>;
   blogId: number;
   userId: number;
   name: string;
@@ -2514,7 +2515,7 @@ export interface PlatformRepository {
 
   enqueueFlowDeliveries(rows: PendingFlowDeliveryRow[]): Promise<number>;
   enqueueFlowDeliveriesAtomic(
-    rows: PendingFlowDeliveryRow[]
+    rows: PendingFlowDeliveryRow[], options?: { requireLiveBrand: boolean }
   ): Promise<{ enqueuedKeys: string[]; skippedDedupeKeys: string[] }>;
   listActiveFlowDedupeKeys(flowIds: string[], dedupeKey: string, nowIso: string): Promise<string[]>;
   upsertFlowContactState(row: FlowContactStateRow, sourceDeliveryKey: string): Promise<void>;
@@ -2557,6 +2558,7 @@ export interface PlatformRepository {
     staleIso: string,
     options?: { onlyUserId?: number; limit?: number }
   ): Promise<{ markedAmbiguous: PendingFlowDeliveryRow[]; recoveredSent: number }>;
+  getFlowDeliveryReceipt(deliveryKey: string): Promise<FlowDeliveryReceiptRow | null>;
   markFlowDeliveryAmbiguous(deliveryKey: string, reason: string): Promise<void>;
   cancelFlowDelivery(deliveryKey: string, reason: string): Promise<void>;
   cancelPendingFlowDeliveries(filter: {

@@ -1588,7 +1588,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
   }
 
   async enqueueFlowDeliveriesAtomic(
-    rows: PendingFlowDeliveryRow[]
+    rows: PendingFlowDeliveryRow[], options?: { requireLiveBrand: boolean }
   ): Promise<{ enqueuedKeys: string[]; skippedDedupeKeys: string[] }> {
     await this.ensureReady();
     if (rows.length === 0) return { enqueuedKeys: [], skippedDedupeKeys: [] };
@@ -1601,6 +1601,12 @@ export class MemoryPlatformRepository implements PlatformRepository {
       let mutated = false;
 
       for (const r of rows) {
+        if (options?.requireLiveBrand && !this.data.users.some((u) =>
+          u.userId === r.userId && u.status === 'ACTIVE' &&
+          u.workspace.brands.some((b) => b.blogId === r.blogId && !b.deleted))) {
+          skippedDedupeKeys.push(r.deliveryKey);
+          continue;
+        }
         const createdAt = r.createdAt || fallbackIso;
         const cooldownMinutes =
           typeof r.cooldownMinutes === 'number' && Number.isFinite(r.cooldownMinutes)
@@ -1710,7 +1716,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
     return (this.data.pendingFlowDeliveries ?? []).filter((row) =>
       row.blogId === blogId && row.network === network && row.senderId === senderId &&
       row.updatedAt > since && ['SENDING', 'AMBIGUOUS', 'SENT'].includes(row.status))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 50);
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 50);
   }
 
   async listFlowContactStates(
@@ -1960,6 +1966,11 @@ export class MemoryPlatformRepository implements PlatformRepository {
       }
       return { markedAmbiguous, recoveredSent };
     });
+  }
+
+  async getFlowDeliveryReceipt(deliveryKey: string): Promise<FlowDeliveryReceiptRow | null> {
+    await this.ensureReady();
+    return this.data.flowDeliveryReceipts?.find((r) => r.deliveryKey === deliveryKey) ?? null;
   }
 
   async markFlowDeliveryAmbiguous(deliveryKey: string, reason: string): Promise<void> {

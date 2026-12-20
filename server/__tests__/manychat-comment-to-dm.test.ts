@@ -808,7 +808,7 @@ describe('ManyChat-style Comment-to-DM Pro Automations', () => {
               sender: { id: 'ig_user_42' },
               recipient: { id: 'ig_biz_700' },
               timestamp: 1734500010,
-              message: { mid: 'mid_reply_send_1', text: 'SEND' }
+              message: { mid: 'mid_reply_send_1', text: fallbackBodyText.match(/SEND [a-f0-9]{12}/)![0] }
             }
           ]
         }
@@ -1042,6 +1042,16 @@ describe('ManyChat-style Comment-to-DM Pro Automations', () => {
       return new Response(JSON.stringify({ message_id: `mid_a_${sentMeta.length}` }), { status: 200 });
     });
 
+    vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response('unreadable'));
+    const uncertain = await app.inject({
+      method: 'POST', url: '/api/v2/flows/webhook-subscribe', headers: { cookie },
+      payload: { blogId, network: 'instagram' }
+    });
+    expect(uncertain.json().code).toBe('WEBHOOK_RECONCILIATION_REQUIRED');
+    const pending = await app.inject({
+      method: 'GET', url: `/api/v2/flows/webhook-status?blogId=${blogId}`, headers: { cookie }
+    });
+    expect(pending.json().data.webhookReview[0].accountId).toBe('ig_biz_800');
     const subRes = await app.inject({
       method: 'POST',
       url: '/api/v2/flows/webhook-subscribe',
@@ -1056,6 +1066,7 @@ describe('ManyChat-style Comment-to-DM Pro Automations', () => {
       url: `/api/v2/flows/webhook-status?blogId=${blogId}`,
       headers: { cookie }
     });
+    expect(whStatusAfter.json().data.webhookReview).toEqual([]);
     expect(whStatusAfter.json().data.connectedChannels.instagram.accountWebhookSubscribed).toBe(true);
 
     const reconnected = (await repo.getUserById(userId))!;

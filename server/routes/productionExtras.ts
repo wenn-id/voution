@@ -119,6 +119,7 @@ import {
   resolveProviderCredentials
 } from '../services/socialTransport.js';
 import {
+  canAdminBrandRole,
   canMutateBrandRole,
   findWorkspaceOwnerForItem,
   listAccessibleBrands,
@@ -2274,14 +2275,8 @@ export function registerProductionExtraRoutes(
           });
 
           const candidateRows = candidatePairs.map((p) => p.row);
-          let enqueuedSet: Set<string>;
-          if (candidateRows.some((r) => Boolean(r.dedupeKey))) {
-            const enq = await repo.enqueueFlowDeliveriesAtomic(candidateRows);
-            enqueuedSet = new Set(enq.enqueuedKeys);
-          } else {
-            await repo.enqueueFlowDeliveries(candidateRows);
-            enqueuedSet = new Set(candidateRows.map((r) => r.deliveryKey));
-          }
+          const enq = await repo.enqueueFlowDeliveriesAtomic(candidateRows, { requireLiveBrand: true });
+          const enqueuedSet = new Set(enq.enqueuedKeys);
           const acceptedMatches: MatchedAutomationFlow[] = [];
           for (const pair of candidatePairs) {
             if (!enqueuedSet.has(pair.row.deliveryKey)) continue;
@@ -3433,6 +3428,7 @@ export function registerProductionExtraRoutes(
     return {
       data: {
         flowsEnabled: isFeatureEnabledForAccount(user, meta, 'ENABLE_FLOWS'),
+        webhookReview: canAdminBrandRole(access.role) ? access.brand.webhookReview ?? [] : [],
         instagramCallbackUrl: `${origin}/api/v2/webhooks/instagram`,
         facebookCallbackUrl: `${origin}/api/v2/webhooks/facebook`,
         verifyTokenConfigured: Boolean(req.env?.META_WEBHOOK_VERIFY_TOKEN?.trim()),
@@ -3486,6 +3482,23 @@ export function registerProductionExtraRoutes(
       reply.code(409);
       return { error: 'Reconnect the account before subscribing.' };
     }
+    // Store uncertainty on the brand so a reconnect cannot hide the affected account.
+    const attemptedAt = new Date().toISOString();
+    const needsReview = async () => {
+      await runAtomicUserMutation(repo, access.owner.userId, (fresh) => {
+        const brand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId && !b.deleted);
+        if (!brand) return { save: false, value: false };
+        const previous = (brand.webhookReview ?? []).filter((entry) =>
+          entry.network !== net || entry.accountId !== accountId);
+        brand.webhookReview = [{ network: net, accountId, attemptedAt } as const, ...previous].slice(0, 20);
+        return { save: true, value: true };
+      });
+      reply.code(409);
+      return {
+        code: 'WEBHOOK_RECONCILIATION_REQUIRED',
+        error: `Check the webhook subscription for ${net} account ${accountId} in Meta before retrying. Its status could not be confirmed locally.`
+      };
+    };
     const fields =
       net === 'instagram'
         ? ['comments', 'messages', 'messaging_postbacks']
@@ -3507,6 +3520,7 @@ export function registerProductionExtraRoutes(
         url.toString(), { method: 'POST' }, 8000
       );
       const resJson = res.data;
+      if (res.status >= 500 || (res.ok && typeof resJson?.success !== 'boolean')) return needsReview();
       if (!res.ok || resJson?.success !== true) {
         reply.code(502);
         return {
@@ -3515,11 +3529,8 @@ export function registerProductionExtraRoutes(
             `Meta Graph API rejected account-level webhook subscription (HTTP ${res.status}). Confirm app-level webhook fields and permissions are configured first.`
         };
       }
-    } catch (err) {
-      reply.code(502);
-      return {
-        error: err instanceof Error ? err.message : 'Unable to reach Meta Graph API for account webhook subscription.'
-      };
+    } catch {
+      return needsReview();
     }
 
     const subscribedAt = new Date().toISOString();
@@ -3529,9 +3540,11 @@ export function registerProductionExtraRoutes(
       (fresh) => {
         const liveBrand = fresh.workspace.brands.find((b) => b.blogId === access.brand.blogId);
         const conn = liveBrand?.connections?.[net];
-        if (!conn?.connected || conn.accountId !== accountId || (conn.connectAttemptId ?? null) !== attemptId) {
+        if (!liveBrand || !conn?.connected || conn.accountId !== accountId || (conn.connectAttemptId ?? null) !== attemptId) {
           return { save: false, value: false };
         }
+        liveBrand.webhookReview = liveBrand.webhookReview?.filter((entry) =>
+          entry.network !== net || entry.accountId !== accountId);
         conn.webhookAccountId = accountId;
         conn.webhookConnectAttemptId = attemptId;
         conn.webhookSubscribedAt = subscribedAt;
@@ -3539,13 +3552,7 @@ export function registerProductionExtraRoutes(
       },
       { initialUser: access.owner, hydration: { chunks: 'none' } }
     );
-    if (!saved?.value) {
-      reply.code(409);
-      return {
-        code: 'WEBHOOK_RECONCILIATION_REQUIRED',
-        error: 'Meta enabled webhooks on the previous account while the connection changed. Review that subscription in Meta before enabling the current account.'
-      };
-    }
+    if (!saved?.value) return needsReview();
     return { data: { ok: true, network: net, subscribedFields: fields, webhookSubscribedAt: subscribedAt } };
   });
 

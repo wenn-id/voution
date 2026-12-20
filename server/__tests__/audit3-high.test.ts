@@ -1007,16 +1007,9 @@ describe('Audit 3 High Findings (#48-#57 / Audit #1-#10)', () => {
     const rawBody = JSON.stringify(payloadObj);
     const sig = `sha256=${await hmacSha256Hex(webhookSecret, rawBody)}`;
 
-    // 1. Simulate crash right during enqueueFlowDeliveries (AFTER inbound inbox comment was already saved!)
-    const origEnqueue = repo.enqueueFlowDeliveries.bind(repo);
-    let crashOnce = true;
-    vi.spyOn(repo, 'enqueueFlowDeliveries').mockImplementation(async (rows) => {
-      if (crashOnce) {
-        crashOnce = false;
-        throw new Error('Worker died after saving comment before queueing flow');
-      }
-      return origEnqueue(rows);
-    });
+    // Fail the same atomic enqueue path used by webhooks, after the inbox write.
+    vi.spyOn(repo, 'enqueueFlowDeliveriesAtomic')
+      .mockRejectedValueOnce(new Error('Worker died after saving comment before queueing flow'));
 
     // Outbound Meta Graph call fails transiently on first real attempt, then succeeds on scheduler retry
     let failOutbound = true;

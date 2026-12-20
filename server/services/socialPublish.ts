@@ -3244,21 +3244,21 @@ export async function processPendingFlowDeliveries(params: {
       continue;
     }
 
-    if (row.dedupeKey?.startsWith('step:')) {
-      const states = row.senderId
-        ? await params.repo.listFlowContactStates(row.blogId, row.network, row.senderId, new Date().toISOString())
-        : [];
-      if (!states.some((state) => state.flowId === row.flowId && stepKey(state) === row.dedupeKey)) {
-        await params.repo.cancelFlowDelivery(row.deliveryKey, 'The original prompt expired or was replaced.');
-        cancelled += 1;
-        continue;
-      }
-    }
-
-    attempted += 1;
-
     let delivery: OutboundReplyResult;
+    let dispatchStarted = false;
     try {
+      if (row.dedupeKey?.startsWith('step:')) {
+        const states = row.senderId
+          ? await params.repo.listFlowContactStates(row.blogId, row.network, row.senderId, new Date().toISOString())
+          : [];
+        if (!states.some((state) => state.flowId === row.flowId && stepKey(state) === row.dedupeKey)) {
+          await params.repo.cancelFlowDelivery(row.deliveryKey, 'The original prompt expired or was replaced.');
+          cancelled += 1;
+          continue;
+        }
+      }
+      attempted += 1;
+      dispatchStarted = true;
       delivery = await dispatchOutboundSocialReply({
         repo: params.repo,
         env: params.env,
@@ -3277,12 +3277,21 @@ export async function processPendingFlowDeliveries(params: {
       delivery = {
         status: 'FAILED',
         detail: err instanceof Error ? err.message : 'Outbound automation failed',
-        ambiguous: true
+        ambiguous: dispatchStarted
       };
     }
 
     const attemptIso = new Date().toISOString();
-    if (delivery.status === 'SENT') {
+    // A recipient can confirm the prompt before a late provider timeout.
+    const confirmed = dispatchStarted && delivery.status !== 'SENT'
+      ? await params.repo.getFlowDeliveryReceipt(row.deliveryKey)
+      : null;
+    if (confirmed) {
+      delivered += 1;
+      if (!confirmed.inboxRecorded) {
+        await appendFlowDeliveryReceiptToWorkspace({ repo: params.repo, delivery: row, ...confirmed });
+      }
+    } else if (delivery.status === 'SENT') {
       const exactSentText = delivery.deliveredText ?? row.dmPayload;
       // Persist durable receipt + SENT status FIRST before updating workspace inbox history
       await params.repo.recordFlowDeliverySent({

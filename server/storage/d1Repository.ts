@@ -4944,7 +4944,7 @@ export class D1PlatformRepository implements PlatformRepository {
     if (this.flowAuxSchemaReady) return;
     // The migration batch is atomic. Avoid rescanning every workspace on cold starts.
     const installed = await this.db.prepare(
-      "SELECT 1 AS ready FROM sqlite_master WHERE type = 'trigger' AND name = 'flow_hold_cooldown'"
+      "SELECT 1 AS ready FROM sqlite_master WHERE type = 'index' AND name = 'idx_flow_prompt_order'"
     ).first<{ ready: number }>();
     if (installed?.ready) {
       this.flowAuxSchemaReady = true;
@@ -5051,6 +5051,24 @@ export class D1PlatformRepository implements PlatformRepository {
           AND NOT EXISTS (SELECT 1 FROM pending_flow_deliveries newer
             WHERE newer.blog_id = p.blog_id AND newer.network = p.network AND newer.sender_id = p.sender_id
               AND newer.flow_id = p.flow_id AND newer.status = 'SENT' AND newer.created_at > p.created_at)`),
+      // Also repair prompts restored by an earlier migration. A tokenless payload
+      // ends in the revision itself, so require the revision AND a separate suffix.
+      this.db.prepare(`UPDATE flow_contact_states AS c
+        SET fallback_keyword = c.fallback_keyword || ' ' || substr(e.payload, -12)
+        FROM pending_flow_deliveries p JOIN (
+          SELECT delivery_key, CASE WHEN json_valid(structured_json)
+            THEN json_extract(structured_json, '$.quickReplies[0].payload') END AS payload
+          FROM flow_delivery_extensions
+        ) e USING(delivery_key)
+        WHERE p.status = 'SENT' AND c.blog_id = p.blog_id AND c.network = p.network
+          AND c.sender_id = p.sender_id AND c.flow_id = p.flow_id AND c.updated_at = p.created_at
+          AND c.fallback_keyword IN ('SEND', 'DONE', 'VERIFY')
+          AND substr(e.payload, 1, length(e.payload) - 12) = 'voution_flow:' || c.flow_id ||
+            CASE c.stage WHEN 'awaiting_opening_reply' THEN ':unlock:' ELSE ':check_follow:' END ||
+            c.flow_revision || ':'
+          AND substr(e.payload, -12) NOT GLOB '*[^0-9a-f]*'`),
+      this.db.prepare(`CREATE INDEX IF NOT EXISTS idx_flow_prompt_order
+        ON pending_flow_deliveries(blog_id, network, sender_id, created_at)`),
       // Repair reservations stranded by previous workers, without retrying the send.
       this.db.prepare(`UPDATE flow_dedupe_records AS d SET state = p.status,
         sent_at = CASE WHEN p.status = 'SENT' THEN p.updated_at END,
@@ -5068,7 +5086,7 @@ export class D1PlatformRepository implements PlatformRepository {
   }
 
   async enqueueFlowDeliveriesAtomic(
-    rows: PendingFlowDeliveryRow[]
+    rows: PendingFlowDeliveryRow[], options?: { requireLiveBrand: boolean }
   ): Promise<{ enqueuedKeys: string[]; skippedDedupeKeys: string[] }> {
     await this.ensureReady();
     if (rows.length === 0) return { enqueuedKeys: [], skippedDedupeKeys: [] };
@@ -5077,7 +5095,12 @@ export class D1PlatformRepository implements PlatformRepository {
     const enqueuedKeys: string[] = [];
     const skippedDedupeKeys: string[] = [];
 
+    // Evaluate ownership inside the same transaction as reservation and enqueue.
+    const liveBrand = `EXISTS (SELECT 1 FROM brands_index b JOIN users u ON u.user_id = b.user_id
+      WHERE b.user_id = ? AND b.blog_id = ? AND u.status = 'ACTIVE')`;
     for (const r of rows) {
+      const guard = options?.requireLiveBrand ? liveBrand : '1';
+      const owner = options?.requireLiveBrand ? [r.userId, r.blogId] : [];
       const createdAt = r.createdAt || fallbackIso;
       const updatedAt = r.updatedAt || fallbackIso;
       const nextRetryAt = r.nextRetryAt || fallbackIso;
@@ -5106,14 +5129,14 @@ export class D1PlatformRepository implements PlatformRepository {
                flow_id, dedupe_key, delivery_key, state, cooldown_minutes, reserved_at, sent_at, expires_at
              )
              SELECT ?, ?, ?, 'PENDING', ?, ?, NULL, NULL
-             WHERE NOT EXISTS (SELECT 1 FROM pending_flow_deliveries WHERE delivery_key = ?)
+             WHERE ${guard} AND NOT EXISTS (SELECT 1 FROM pending_flow_deliveries WHERE delivery_key = ?)
                AND (? = 0 OR EXISTS (
                  SELECT 1 FROM flow_contact_states
                  WHERE blog_id = ? AND network = ? AND sender_id = ? AND flow_id = ?
                    AND stage <> 'completed' AND expires_at > ? AND ${CONTACT_STEP_SQL} = ?
                ))`
           ).bind(r.flowId, r.dedupeKey, r.deliveryKey, continuation ? 1440 : cooldownMinutes, createdAt,
-            r.deliveryKey, Number(continuation), r.blogId, r.network, r.senderId, r.flowId, createdAt, r.dedupeKey),
+            ...owner, r.deliveryKey, Number(continuation), r.blogId, r.network, r.senderId, r.flowId, createdAt, r.dedupeKey),
           this.db
             .prepare(
               `INSERT OR IGNORE INTO pending_flow_deliveries (
@@ -5122,7 +5145,7 @@ export class D1PlatformRepository implements PlatformRepository {
                  status, attempts, last_error, next_retry_at, claimed_at, created_at, updated_at
                )
                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, NULL, ?, NULL, ?, ?
-               WHERE EXISTS (
+               WHERE ${guard} AND EXISTS (
                  SELECT 1 FROM flow_dedupe_records
                  WHERE flow_id = ? AND dedupe_key = ? AND delivery_key = ?
                )`
@@ -5142,6 +5165,7 @@ export class D1PlatformRepository implements PlatformRepository {
               nextRetryAt,
               createdAt,
               updatedAt,
+              ...owner,
               r.flowId,
               r.dedupeKey,
               r.deliveryKey
@@ -5176,14 +5200,14 @@ export class D1PlatformRepository implements PlatformRepository {
           skippedDedupeKeys.push(r.deliveryKey);
         }
       } else {
-        await this.db.batch([
+        const batchRes = await this.db.batch([
           this.db
             .prepare(
               `INSERT OR IGNORE INTO pending_flow_deliveries (
                  delivery_key, user_id, blog_id, thread_id, flow_id, network,
                  sender_id, comment_id, contact_handle, trigger_text, dm_payload,
                  status, attempts, last_error, next_retry_at, claimed_at, created_at, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, NULL, ?, NULL, ?, ?)`
+               ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, NULL, ?, NULL, ?, ? WHERE ${guard}`
             )
             .bind(
               r.deliveryKey,
@@ -5199,13 +5223,14 @@ export class D1PlatformRepository implements PlatformRepository {
               r.dmPayload,
               nextRetryAt,
               createdAt,
-              updatedAt
+              updatedAt, ...owner
             ),
           this.db
             .prepare(
               `INSERT OR IGNORE INTO flow_delivery_extensions (
                  delivery_key, structured_json, dedupe_key, cooldown_minutes, flow_revision, step_kind, post_id, delivered_text, created_at
-               ) VALUES (?, ?, NULL, 0, ?, ?, ?, NULL, ?)`
+               ) SELECT ?, ?, NULL, 0, ?, ?, ?, NULL, ?
+               WHERE EXISTS (SELECT 1 FROM pending_flow_deliveries WHERE delivery_key = ?)`
             )
             .bind(
               r.deliveryKey,
@@ -5213,10 +5238,13 @@ export class D1PlatformRepository implements PlatformRepository {
               r.flowRevision ?? null,
               r.stepKind ?? null,
               r.postId ?? null,
-              createdAt
-            )
+              createdAt, r.deliveryKey
+            ),
+          this.db.prepare('SELECT delivery_key FROM pending_flow_deliveries WHERE delivery_key = ?').bind(r.deliveryKey)
         ]);
-        enqueuedKeys.push(r.deliveryKey);
+        const check = batchRes[2] as { results?: Array<{ delivery_key: string }> };
+        if (check?.results?.[0]?.delivery_key === r.deliveryKey) enqueuedKeys.push(r.deliveryKey);
+        else skippedDedupeKeys.push(r.deliveryKey);
       }
     }
 
@@ -5288,7 +5316,7 @@ export class D1PlatformRepository implements PlatformRepository {
       e.step_kind AS ext_step_kind, e.post_id AS ext_post_id
       FROM pending_flow_deliveries d LEFT JOIN flow_delivery_extensions e USING(delivery_key)
       WHERE d.blog_id = ? AND d.network = ? AND d.sender_id = ? AND d.updated_at > ?
-        AND d.status IN ('SENDING','AMBIGUOUS','SENT') ORDER BY d.updated_at DESC LIMIT 50`)
+        AND d.status IN ('SENDING','AMBIGUOUS','SENT') ORDER BY d.created_at DESC LIMIT 50`)
       .bind(blogId, network, senderId, since).all<Record<string, unknown>>();
     return results.map((row) => this.mapFlowDeliveryRow(row));
   }
@@ -5758,6 +5786,17 @@ export class D1PlatformRepository implements PlatformRepository {
       await this.db.batch(stmts.slice(i, i + 100));
     }
     return { markedAmbiguous, recoveredSent };
+  }
+
+  async getFlowDeliveryReceipt(deliveryKey: string): Promise<FlowDeliveryReceiptRow | null> {
+    await this.ensureReady();
+    await this.ensureFlowAuxTables();
+    const receipt = await this.db.prepare(`SELECT r.delivery_key AS deliveryKey,
+      r.provider_message_id AS providerMessageId, r.delivery_detail AS deliveryDetail,
+      r.inbox_recorded AS inboxRecorded, r.sent_at AS sentAt, e.delivered_text AS deliveredText
+      FROM flow_delivery_receipts r LEFT JOIN flow_delivery_extensions e USING(delivery_key)
+      WHERE r.delivery_key = ?`).bind(deliveryKey).first<FlowDeliveryReceiptRow>();
+    return receipt ? { ...receipt, inboxRecorded: Boolean(receipt.inboxRecorded) } : null;
   }
 
   async markFlowDeliveryAmbiguous(deliveryKey: string, reason: string): Promise<void> {

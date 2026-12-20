@@ -89,6 +89,10 @@
             <router-link to="/brands/connections" class="bm-auto-link">Manage connections</router-link>
           </div>
 
+          <p v-for="entry in webhookStatus.webhookReview" :key="entry.network + entry.accountId" role="alert">
+            Check the webhook subscription for {{ entry.network }} account {{ entry.accountId }} in Meta.
+            The last attempt on {{ new Date(entry.attemptedAt).toLocaleString() }} could not be confirmed.
+          </p>
           <div class="bm-auto-webhook__grid">
             <div class="bm-auto-webhook__urlbox">
               <span class="bm-label">Instagram Callback URL</span>
@@ -967,6 +971,7 @@ interface WebhookChannelStatus {
 }
 
 interface WebhookStatusData {
+  webhookReview?: Array<{ network: string; accountId: string; attemptedAt: string }>;
   flowsEnabled: boolean;
   instagramCallbackUrl: string;
   facebookCallbackUrl: string;

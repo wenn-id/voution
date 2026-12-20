@@ -1,12 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import { contactTransition, stepKey } from '../flowSteps.js';
-import { dispatchOutboundSocialReply } from '../services/socialPublish.js';
+import { dispatchOutboundSocialReply, processPendingFlowDeliveries } from '../services/socialPublish.js';
 import { migrateStoredFlows } from '../storage/flowMigration.js';
 import { computeFlowOfferRevision, evaluateInboundFlows, recoverFlowPrompt } from '../services/flowEngine.js';
 import { providerPostIdOf } from '../services/postInventory.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
 import type { AutomationFlow, PendingFlowDeliveryRow } from '../types.js';
+import { buildBrowserTestApp } from './testBrowserApp.js';
 import { createSqliteD1Adapter } from './sqliteD1Helper.js';
 
 const at = (seconds: number) => new Date(Date.UTC(2026, 0, 1) + seconds * 1000).toISOString();
@@ -26,6 +27,16 @@ describe.each(['memory', 'D1'])('%s flow delivery invariants', (driver) => {
   const create = () => driver === 'memory'
     ? new MemoryPlatformRepository()
     : new D1PlatformRepository(createSqliteD1Adapter().db);
+
+  it('does not restore erased webhook data, with or without dedupe', async () => {
+    const repo = create();
+    const result = await repo.enqueueFlowDeliveriesAtomic(
+      [opening, { ...opening, deliveryKey: 'no-lock', dedupeKey: null }], { requireLiveBrand: true }
+    );
+    expect(result.enqueuedKeys).toEqual([]);
+    expect(await repo.listActiveFlowDedupeKeys(['flow'], 'sender:reel', at(20))).toEqual([]);
+    expect(await repo.listDueFlowDeliveries(at(500))).toEqual([]);
+  });
 
   it('expires finite holds after an interrupted send without retrying the original', async () => {
     const repo = create();
@@ -48,24 +59,38 @@ describe.each(['memory', 'D1'])('%s flow delivery invariants', (driver) => {
     const row = { ...opening, flowRevision: revision, structuredPayload: {
       __voutionDm: 1 as const, text: 'Ready?', quickReplies: [{ title: 'Send', payload }]
     }};
-    await repo.enqueueFlowDeliveries([row]);
+    const earlier = { ...row, deliveryKey: 'slow', dedupeKey: null, createdAt: at(-10), structuredPayload: null };
+    await repo.enqueueFlowDeliveries([row, earlier]);
     await repo.claimFlowDelivery(row.deliveryKey);
+    const nowMs = Date.now() + 9000;
+    await repo.recordFlowDeliverySent({ deliveryKey: earlier.deliveryKey, deliveryDetail: 'late',
+      sentAt: new Date(nowMs - 500).toISOString() });
     const input = { blogId: 2, network: 'instagram' as const, eventKind: 'dm_keyword' as const,
-      senderId: 'sender', flows: [flow], postbackPayload: payload, text: 'Send' };
+      senderId: 'sender', flows: [flow], postbackPayload: payload, text: 'Send', nowMs };
     const states = () => repo.listFlowContactStates(2, 'instagram', 'sender', new Date().toISOString());
     await recoverFlowPrompt(repo, { ...input, postbackPayload: payload.slice(0, -1) + '0' });
     expect(await states()).toEqual([]);
     await recoverFlowPrompt(repo, input);
     const contactStates = await states();
+    expect(contactStates[0].expiresAt).toBe(new Date(nowMs + 86400000).toISOString());
+    expect((await repo.getFlowDeliveryReceipt(row.deliveryKey))?.sentAt).toBe(new Date(nowMs).toISOString());
     expect(evaluateInboundFlows({ ...input, contactStates }).dmMatches).toHaveLength(1);
     for (const tap of ['voution_flow:flow:unlock', payload.slice(0, -13), payload.slice(0, -1) + '0']) {
       expect(evaluateInboundFlows({ ...input, contactStates, postbackPayload: tap }).dmMatches).toEqual([]);
     }
+    expect(evaluateInboundFlows({ ...input, contactStates, postbackPayload: null }).dmMatches).toEqual([]);
     const other = { ...flow, id: 'other' };
     const shared = { ...input, flows: [flow, other], postbackPayload: null,
       contactStates: [...contactStates, { ...contactStates[0], flowId: 'other',
         flowRevision: computeFlowOfferRevision(other), fallbackKeyword: 'SEND 111111111111' }] };
     expect(evaluateInboundFlows(shared).dmMatches).toEqual([]);
+    const keyword = { ...flow, id: 'keyword', triggerType: 'dm_keyword' as const,
+      commentTrigger: 'withKeywords' as const, keywords: ['SEND'] };
+    const legacy = shared.contactStates.map((s) => ({ ...s, fallbackKeyword: 'SEND' }));
+    expect(evaluateInboundFlows({ ...shared, contactStates: legacy, flows: [...shared.flows, keyword] })
+      .dmMatches.map((m) => m.id)).toEqual(['keyword']);
+    expect(evaluateInboundFlows({ ...input, contactStates: legacy, postbackPayload: payload.slice(0, -13) })
+      .dmMatches).toHaveLength(1);
     expect(evaluateInboundFlows({ ...shared, text: 'SEND abcdef123456' }).dmMatches.map((m) => m.id)).toEqual(['flow']);
   });
 
@@ -287,5 +312,70 @@ it.each(['instagram', 'facebook'] as const)('handles stalled %s 4xx bodies and a
   } finally {
     fetchSpy.mockRestore();
     vi.useRealTimers();
+  }
+});
+
+it('repairs a restored prompt without confusing the legacy revision with a button instance', async () => {
+  const { db, sqlite } = createSqliteD1Adapter();
+  const repo = new D1PlatformRepository(db);
+  const now = new Date().toISOString();
+  const rows = ['coded', 'legacy'].map((id) => ({
+    ...opening, deliveryKey: id, flowId: id, createdAt: now, updatedAt: now, flowRevision: 'abcdef123456',
+    structuredPayload: { __voutionDm: 1 as const, text: 'Ready?', quickReplies: [{
+      title: 'Yes', payload: 'voution_flow:' + id + ':unlock:abcdef123456' + (id === 'coded' ? ':fedcba654321' : '')
+    }] }
+  }));
+  await repo.enqueueFlowDeliveries(rows);
+  sqlite.exec("DROP INDEX idx_flow_prompt_order; UPDATE pending_flow_deliveries SET status = 'SENT'");
+  const migrated = new D1PlatformRepository(db);
+  const restored = await migrated.listFlowContactStates(2, 'instagram', 'sender', now);
+  expect(Object.fromEntries(restored.map((s) => [s.flowId, s.fallbackKeyword])))
+    .toEqual({ coded: 'SEND fedcba654321', legacy: 'SEND' });
+  sqlite.close();
+});
+
+it('retries a pre-dispatch state lookup and trusts a recipient receipt over a late transport error', async () => {
+  const repo = new MemoryPlatformRepository();
+  const app = await buildBrowserTestApp(repo);
+  const reg = await app.inject({
+    method: 'POST', url: '/api/v2/auth/register',
+    payload: { email: 'receipt@voution.test', name: 'Owner', password: 'StrongPassword123!' }
+  });
+  const userId = Number(reg.json().user.userId);
+  const blogId = Number(reg.json().primaryBlogId);
+  const user = (await repo.getUserById(userId))!;
+  const flow = { id: 'flow', network: 'instagram', status: 'ACTIVE', blogId, triggerType: 'comment',
+    dmText: 'Offer', keywords: ['link'], openingDmEnabled: true, executions: [], executionsCount: 0 } as AutomationFlow;
+  user.workspace.flows.push(flow);
+  await repo.saveUser(user);
+  const now = new Date().toISOString();
+  const prompt = { ...opening, blogId, userId, createdAt: now, flowRevision: computeFlowOfferRevision(flow) };
+  await repo.enqueueFlowDeliveries([prompt]);
+  await repo.recordFlowDeliverySent(receipt(prompt, now));
+  const state = (await repo.listFlowContactStates(blogId, 'instagram', 'sender', now))[0];
+  const main = { ...prompt, stepKind: 'main' as const, deliveryKey: 'main', dedupeKey: stepKey(state) };
+  await repo.enqueueFlowDeliveries([main]);
+  vi.spyOn(repo, 'listFlowContactStates').mockRejectedValueOnce(new Error('temporary read error'));
+  expect(await processPendingFlowDeliveries({ repo })).toMatchObject({ attempted: 0, failed: 1, ambiguous: 0 });
+  expect(await repo.listDueFlowDeliveries(new Date(Date.now() + 60000).toISOString()))
+    .toMatchObject([{ deliveryKey: 'main', status: 'FAILED' }]);
+  const late = { ...prompt, deliveryKey: 'late', dedupeKey: null, commentId: null };
+  await repo.enqueueFlowDeliveries([late]);
+  await repo.saveOAuthCredential({
+    blogId, network: 'instagram', userId, accountId: '42', accountHandle: 'brand',
+    accessToken: 'write-token', refreshToken: null, expiresAt: null, updatedAt: now
+  });
+  const send = vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+    await repo.recordFlowDeliverySent(receipt(late, now));
+    throw new Error('connection lost');
+  });
+  try {
+    expect(await processPendingFlowDeliveries({ repo, deliveryKeys: ['late'] }))
+      .toMatchObject({ delivered: 1, ambiguous: 0, failed: 0 });
+    expect(send).toHaveBeenCalledOnce();
+    expect((await repo.getFlowDeliveryReceipt('late'))?.inboxRecorded).toBe(true);
+  } finally {
+    send.mockRestore();
+    await app.close();
   }
 });

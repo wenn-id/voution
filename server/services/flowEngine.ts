@@ -26,7 +26,7 @@ export const DEFAULT_FOLLOW_PROMPT_TEXT =
   'Thanks for reaching out! Please follow our account first, then reply DONE to receive your link.';
 
 export const DEFAULT_FOLLOW_VERIFY_PROMPT_TEXT =
-  'Thanks for reaching out! Tap the button below (or reply VERIFY) so we can verify your follow status and send your link.';
+  'Thanks for reaching out! Tap the button below so we can verify your follow status and send your link.';
 
 export const DEFAULT_OPENING_DM_TEXT =
   'Hey! Tap the button below and I will send your link right away.';
@@ -467,9 +467,11 @@ function buildFollowGateContent(
   stepKind: 'follow_gate' | 'follow_verify';
 } {
   const stepKind: 'follow_gate' | 'follow_verify' = followStatusUnknown ? 'follow_verify' : 'follow_gate';
+  const instance = randomToken('', 6);
   const promptText = followStatusUnknown
     ? DEFAULT_FOLLOW_VERIFY_PROMPT_TEXT
-    : f.followPromptText?.trim() || DEFAULT_FOLLOW_PROMPT_TEXT;
+    : (f.followPromptText?.trim() || DEFAULT_FOLLOW_PROMPT_TEXT)
+        .replace(/reply DONE\b/gi, (word) => word + ' ' + instance);
   const usesInteractive =
     followStatusUnknown ||
     Boolean(f.openingDmEnabled) ||
@@ -478,7 +480,7 @@ function buildFollowGateContent(
     const quickReplies: FlowQuickReplyButton[] = [
       {
         title: followStatusUnknown ? 'Verify & get link' : "I'm following!",
-        payload: buildFlowPostbackPayload(f.id, 'check_follow', flowRevision) + ':' + randomToken('', 6)
+        payload: buildFlowPostbackPayload(f.id, 'check_follow', flowRevision) + ':' + instance
       }
     ];
     return {
@@ -488,7 +490,7 @@ function buildFollowGateContent(
     };
   }
   return {
-    dmPayload: promptText + '\n\nReply DONE ' + randomToken('', 6) + ' once you have followed.',
+    dmPayload: promptText.includes(instance) ? promptText : promptText + '\n\nReply DONE ' + instance + ' once you have followed.',
     structuredPayload: null,
     stepKind
   };
@@ -543,7 +545,8 @@ export async function recoverFlowPrompt(repo: PlatformRepository, input: Inbound
       continue;
     }
     if (row.flowRevision !== revision || row.stepKind === 'main') continue;
-    const transition = contactTransition(row, row.updatedAt);
+    const sentAt = row.status === 'SENT' ? row.updatedAt : new Date(now).toISOString();
+    const transition = contactTransition(row, sentAt);
     if (!transition) continue;
     const matches = tap?.instance
       ? row.structuredPayload?.quickReplies?.some((q) => q.payload === input.postbackPayload)
@@ -551,7 +554,7 @@ export async function recoverFlowPrompt(repo: PlatformRepository, input: Inbound
     if (!matches) continue;
     if (row.status !== 'SENT') {
       await repo.recordFlowDeliverySent({
-        deliveryKey: row.deliveryKey, transition, sentAt: row.updatedAt,
+        deliveryKey: row.deliveryKey, transition, sentAt,
         deliveryDetail: 'Confirmed by recipient response to this prompt'
       });
     } else if (!transition.expectedKey) {
@@ -601,7 +604,9 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
     if (
       pendingState.flowRevision !== currentRev ||
       postback.revision !== currentRev ||
-      !postback.instance || pendingState.fallbackKeyword?.split(' ')[1] !== postback.instance
+      // Legacy buttons carried only a revision. Never accept them for a coded prompt.
+      !pendingState.fallbackKeyword ||
+      (pendingState.fallbackKeyword.split(' ')[1] ?? null) !== postback.instance
     ) {
       skipped.push({
         id: targetFlow.id,
@@ -705,6 +710,8 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
       if (pendingState.flowRevision !== currentRev) continue;
 
       const fallbackToken = pendingState.fallbackKeyword ? compactAckToken(pendingState.fallbackKeyword) : '';
+      const coded = / [a-f0-9]{12}$/.test(pendingState.fallbackKeyword ?? '');
+      if (coded && normToken !== fallbackToken) continue;
       const openingBtnToken = compactAckToken(f.openingButtonText || DEFAULT_OPENING_BUTTON_TEXT);
 
       const matchesOpeningReply =
@@ -721,7 +728,10 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
       if (!matchesOpeningReply && !matchesFollowConfirm) continue;
 
       // Never interpret a shared reply as authorization for two offers.
-      if (dmMatches.length) return { spamMatches, dmMatches: [], skipped };
+      if (dmMatches.length) {
+        dmMatches.length = 0;
+        break;
+      }
       const requireFollow = Boolean(f.requireFollow);
       if (requireFollow && input.isFollower !== true) {
         const followUnknown = input.isFollower !== false;
@@ -768,10 +778,11 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
     }
   }
 
-  if (dmMatches.length) return { spamMatches, dmMatches, skipped };
+  const resumedId = dmMatches[0]?.id;
 
   // 3. Match fresh DM / Comment / Story reply / Story mention triggers
   for (const f of active) {
+    if (f.id === resumedId) continue;
     const tType = normalizeFlowTriggerType(f.triggerType);
     if (tType === 'spam_guard') continue;
     if (tType !== input.eventKind) continue;
