@@ -62,6 +62,10 @@ export interface BrandConnection {
   metaGrantorHash?: string | null;
   /** Website only: when the last Connections test beacon was accepted. Not traffic; never counted. */
   lastTestAt?: string | null;
+  /** Meta channels: ISO timestamp when account-level Graph API /subscribed_apps succeeded. */
+  webhookSubscribedAt?: string | null;
+  webhookAccountId?: string;
+  webhookConnectAttemptId?: string | null;
 }
 
 export interface BrandWhiteLabel {
@@ -239,6 +243,7 @@ export interface BrandAlertConfig {
 }
 
 export interface Brand {
+  webhookReview?: Array<{ network: 'instagram' | 'facebook'; accountId: string; attemptedAt: string }>;
   blogId: number;
   userId: number;
   name: string;
@@ -1236,6 +1241,59 @@ export type FlowTriggerType =
 
 export type FlowDelayPreset = 'instant' | 'casual' | 'human' | 'relaxed';
 
+export type FlowKeywordMatchMode = 'contains' | 'word' | 'exact';
+
+export type FlowPostScope = 'any' | 'specific';
+
+export interface FlowDmButton {
+  title: string;
+  url: string;
+}
+
+export interface FlowQuickReplyButton {
+  title: string;
+  payload: string;
+}
+
+export interface StructuredFlowDmPayload {
+  __voutionDm: 1;
+  text: string;
+  buttons?: FlowDmButton[];
+  quickReplies?: FlowQuickReplyButton[];
+}
+
+export type FlowDeliveryStepKind = 'opening' | 'follow_gate' | 'follow_verify' | 'main';
+
+export interface FlowContactStateRow {
+  blogId: number;
+  network: NetworkKey;
+  senderId: string;
+  flowId: string;
+  stage: 'awaiting_opening_reply' | 'awaiting_follow_confirm' | 'completed';
+  flowRevision: string;
+  postId: string | null;
+  fallbackKeyword: string | null;
+  updatedAt: string;
+  expiresAt: string;
+}
+
+export interface FlowContactTransition {
+  state: FlowContactStateRow;
+  expectedKey: string | null;
+  clear: boolean;
+}
+
+export interface FlowDedupeRecordRow {
+  flowId: string;
+  dedupeKey: string;
+  deliveryKey: string;
+  state: 'PENDING' | 'SENT' | 'AMBIGUOUS';
+  cooldownMinutes: number;
+  reservedAt: string;
+  sentAt: string | null;
+  expiresAt: string | null;
+}
+
 export interface AutomationFlow {
   id: string;
   blogId: number;
@@ -1243,15 +1301,27 @@ export interface AutomationFlow {
   network: 'instagram' | 'tiktok' | 'facebook';
   triggerType?: FlowTriggerType;
   commentTrigger: 'all' | 'withKeywords';
+  keywordMatchMode?: FlowKeywordMatchMode;
   keywords: string[];
+  excludeKeywords?: string[];
+  postScope?: FlowPostScope;
+  targetPostIds?: string[];
   publicReplies: string[];
   dmText: string;
+  dmButtons?: FlowDmButton[];
+  openingDmEnabled?: boolean;
+  openingDmText?: string;
+  openingButtonText?: string;
   followUpText: string;
   buttonText: string;
   buttonUrl: string;
   requireFollow?: boolean;
   followPromptText?: string;
   delayPreset?: FlowDelayPreset;
+  dedupePerUserPerPost?: boolean;
+  cooldownMinutes?: number;
+  /** Bounded map of "${senderId}:${postKey}" -> last sent ISO timestamp for per-user dedup/cooldown. */
+  sentTracker?: Record<string, string>;
   autoHideSpam?: boolean;
   spamKeywords?: string[];
   autoLikeComment?: boolean;
@@ -1290,11 +1360,28 @@ export interface FlowTemplate {
   name: string;
   description: string;
   network: 'instagram' | 'tiktok' | 'facebook';
+  triggerType?: FlowTriggerType;
   commentTrigger: 'all' | 'withKeywords';
+  keywordMatchMode?: FlowKeywordMatchMode;
+  postScope?: FlowPostScope;
   keywords: string[];
+  excludeKeywords?: string[];
   publicReplies: string[];
   dmText: string;
+  dmButtons?: FlowDmButton[];
+  openingDmEnabled?: boolean;
+  openingDmText?: string;
+  openingButtonText?: string;
   buttonText: string;
+  requireFollow?: boolean;
+  followPromptText?: string;
+  delayPreset?: FlowDelayPreset;
+  dedupePerUserPerPost?: boolean;
+  cooldownMinutes?: number;
+  autoHideSpam?: boolean;
+  spamKeywords?: string[];
+  autoLikeComment?: boolean;
+  sendPublicReply?: boolean;
 }
 
 export interface ReviewTask {
@@ -2185,7 +2272,15 @@ export interface PendingFlowDeliveryRow {
   commentId: string | null;
   contactHandle: string;
   triggerText: string;
+  /** Always human-readable text so rollbacks to older workers never leak internal JSON envelopes. */
   dmPayload: string;
+  /** Optional rich interactive payload stored out-of-band in flow_delivery_extensions. */
+  structuredPayload?: StructuredFlowDmPayload | null;
+  dedupeKey?: string | null;
+  cooldownMinutes?: number;
+  flowRevision?: string | null;
+  stepKind?: FlowDeliveryStepKind | null;
+  postId?: string | null;
   status: 'PENDING' | 'SENDING' | 'SENT' | 'FAILED' | 'EXHAUSTED' | 'CANCELLED' | 'AMBIGUOUS';
   attempts: number;
   lastError: string | null;
@@ -2199,6 +2294,7 @@ export interface FlowDeliveryReceiptRow {
   deliveryKey: string;
   providerMessageId: string | null;
   deliveryDetail: string;
+  deliveredText?: string | null;
   inboxRecorded: boolean;
   sentAt: string;
 }
@@ -2418,6 +2514,27 @@ export interface PlatformRepository {
   releaseWebhookEvent(eventKey: string): Promise<void>;
 
   enqueueFlowDeliveries(rows: PendingFlowDeliveryRow[]): Promise<number>;
+  enqueueFlowDeliveriesAtomic(
+    rows: PendingFlowDeliveryRow[], options?: { requireLiveBrand: boolean }
+  ): Promise<{ enqueuedKeys: string[]; skippedDedupeKeys: string[] }>;
+  listActiveFlowDedupeKeys(flowIds: string[], dedupeKey: string, nowIso: string): Promise<string[]>;
+  upsertFlowContactState(row: FlowContactStateRow, sourceDeliveryKey: string): Promise<void>;
+  listRecentContactDeliveries(
+    blogId: number, network: NetworkKey, senderId: string, since: string
+  ): Promise<PendingFlowDeliveryRow[]>;
+  listFlowContactStates(
+    blogId: number,
+    network: NetworkKey,
+    senderId: string,
+    nowIso: string
+  ): Promise<FlowContactStateRow[]>;
+  deleteFlowContactState(
+    blogId: number,
+    network: NetworkKey,
+    senderId: string,
+    flowId: string
+  ): Promise<void>;
+  deleteFlowStateForFlow(flowId: string): Promise<void>;
   listDueFlowDeliveries(
     nowIso: string,
     options?: { deliveryKeys?: string[]; onlyUserId?: number; limit?: number; staleSeconds?: number }
@@ -2425,9 +2542,11 @@ export interface PlatformRepository {
   claimFlowDelivery(deliveryKey: string, staleSeconds?: number): Promise<boolean>;
   completeFlowDelivery(deliveryKey: string): Promise<void>;
   recordFlowDeliverySent(params: {
+    transition?: FlowContactTransition;
     deliveryKey: string;
     providerMessageId?: string;
     deliveryDetail: string;
+    deliveredText?: string;
     sentAt: string;
   }): Promise<void>;
   markFlowDeliveryInboxRecorded(deliveryKey: string): Promise<void>;
@@ -2439,6 +2558,7 @@ export interface PlatformRepository {
     staleIso: string,
     options?: { onlyUserId?: number; limit?: number }
   ): Promise<{ markedAmbiguous: PendingFlowDeliveryRow[]; recoveredSent: number }>;
+  getFlowDeliveryReceipt(deliveryKey: string): Promise<FlowDeliveryReceiptRow | null>;
   markFlowDeliveryAmbiguous(deliveryKey: string, reason: string): Promise<void>;
   cancelFlowDelivery(deliveryKey: string, reason: string): Promise<void>;
   cancelPendingFlowDeliveries(filter: {
@@ -2451,7 +2571,8 @@ export interface PlatformRepository {
     deliveryKey: string,
     error: string,
     nextRetryAt: string,
-    exhausted: boolean
+    exhausted: boolean,
+    releaseDedupe?: boolean
   ): Promise<void>;
 
   listAllDeletedBrands(): Promise<DeletedBrandAdminEntry[]>;

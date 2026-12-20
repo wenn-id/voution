@@ -86,3 +86,24 @@ SQLite WAL mode requires consistent online snapshots rather than raw `cp` of the
 ## Rollback
 
 If readiness, sign-in, or the scheduler check fails, check schema and credential-format compatibility before switching checkouts against a retained database. Starting with the SEC-16 hashed-token release, workspace saves and newly issued verification/invitation flows store API tokens, pending email verification tokens, and invitations as `sha256:` hashes; readers on SEC-16+ releases accept both legacy plaintext and `sha256:` hashes, while pre-SEC-16 checkouts match raw tokens only and cannot authenticate or redeem hashed credentials. Roll back in-place against a retained database only to a target revision that already supports `sha256:` credential verification. If rolling back to a pre-SEC-16 revision, restore the consistent pre-upgrade SQLite backup taken in Release step 3 (preserving the current database for reconciliation first) and review orders and publishing receipts created after that backup before resuming the scheduler. Otherwise, return the service to the previous compatible checkout and its matching `APP_REVISION`, then restart and repeat the verification.
+
+### Flow compatibility and reconciliation
+
+Before switching versions, pause webhook ingress at the proxy and let the current scheduler drain due work. Stop all scheduler processes before inspecting the same SQLite backup used for rollback. Run these checks on a database that has initialized the Flow tables.
+
+```sql
+SELECT status, COUNT(*) FROM pending_flow_deliveries
+WHERE status IN ('PENDING', 'FAILED', 'SENDING', 'AMBIGUOUS') GROUP BY status;
+SELECT COUNT(*) AS open_prompts FROM flow_contact_states
+WHERE stage <> 'completed' AND expires_at > strftime('%Y-%m-%dT%H:%M:%fZ','now');
+SELECT p.status, d.state, COUNT(*) FROM flow_dedupe_records d
+JOIN pending_flow_deliveries p USING (delivery_key)
+WHERE d.state = 'PENDING' AND p.status IN ('SENT', 'AMBIGUOUS') GROUP BY p.status, d.state;
+SELECT name FROM sqlite_master WHERE type = 'trigger' AND name IN
+  ('flow_require_capable_worker', 'flow_erase_brand', 'flow_erase_extension', 'flow_hold_cooldown');
+```
+
+- Keep the current Flow worker and webhook handler together. A release without prompt tokens, contact transitions and cooldown support cannot take over the retained queue. If work or open prompts remain, roll forward with a compatible build. The claim trigger blocks older workers from sending structured deliveries. It does not upgrade their inbound handlers.
+- If a full downgrade is necessary, keep automations offline, preserve the current database and use the pre-upgrade backup. Reconcile receipts and replay brand and account erasures made after the backup before reopening access. Never restore erased records to production. Check that deleted brands have no contact states or flow ownership rows and that removed deliveries have no extensions.
+- On return to this version, initialize Flow storage with a read of the affected contact or a Flow worker processing queued work. The migration repairs terminal reservations and recent stranded prompts. Repeat the checks above. Confirm all four triggers exist and the third query returns no rows. Investigate missing receipts against Meta before resuming ingress. Never requeue an uncertain send. Finite holds expire after the configured cooldown, while permanent holds remain until reconciled. A recipient can confirm an interrupted prompt with its original button or the exact reply code. Generic replies only continue legacy prompts without a code. A legacy button must still carry the matching offer revision.
+- Reconnect existing Facebook Pages to grant `pages_manage_metadata`. Have a brand Owner or Admin enable the Page subscription and verify the account in Meta. If the connection changed during setup, reconcile the previous account there first.

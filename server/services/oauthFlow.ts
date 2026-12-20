@@ -279,7 +279,7 @@ export async function buildOAuthAuthorizeUrl(params: {
     const scopes =
       network === 'metaAds'
         ? 'ads_read,ads_management,pages_show_list'
-        : 'pages_show_list,pages_read_engagement,read_insights,pages_manage_posts,instagram_basic,instagram_content_publish,instagram_manage_insights,instagram_manage_messages';
+        : 'pages_show_list,pages_manage_metadata,pages_read_engagement,read_insights,pages_manage_posts,instagram_basic,instagram_content_publish,instagram_manage_insights,instagram_manage_messages';
     const u = new URL(`https://www.facebook.com/${resolveMetaGraphVersion(env)}/dialog/oauth`);
     u.searchParams.set('client_id', meta.clientId);
     u.searchParams.set('redirect_uri', callbackUri);

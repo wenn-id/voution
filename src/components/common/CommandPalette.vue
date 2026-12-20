@@ -105,9 +105,16 @@ const allItems = computed<PaletteAction[]>(() => {
       run: () => go('/evolution/web/real-time')
     },
     {
+      id: 'nav-automations',
+      category: 'Engage',
+      label: 'Automations & Comment-to-DM Flows',
+      hint: '/automations',
+      run: () => go('/automations')
+    },
+    {
       id: 'nav-planner',
       category: 'Publishing',
-      label: 'Planning Calendar, AI Composer & Flows',
+      label: 'Planning Calendar & AI Composer',
       hint: '/planner',
       run: () => go('/planner')
     },

@@ -20,6 +20,7 @@ const StudioPublicView = () => import('@/views/StudioPublicView.vue');
 const EvolutionView = () => import('@/views/app/EvolutionView.vue');
 const ReportingView = () => import('@/views/app/ReportingView.vue');
 const InboxView = () => import('@/views/app/InboxView.vue');
+const AutomationsView = () => import('@/views/app/AutomationsView.vue');
 const PlannerView = () => import('@/views/app/PlannerView.vue');
 const SmartLinkView = () => import('@/views/app/SmartLinkView.vue');
 const AdvertisingView = () => import('@/views/app/AdvertisingView.vue');
@@ -152,9 +153,13 @@ const router = createRouter({
     // Inbox
     { path: '/inbox', component: InboxView, meta: { title: 'Unified Inbox | Voution' } },
 
-    // Planner, AutoLists, Flows, Library, Trash
-    { path: '/planner', component: PlannerView, meta: { title: 'Planning Calendar & Flows | Voution' } },
-    { path: '/planner/:section', component: PlannerView, meta: { title: 'Planning Calendar & Flows | Voution' } },
+    // Automations (ManyChat-style Comment-to-DM & DM Flows)
+    { path: '/automations', component: AutomationsView, meta: { title: 'Automations & Comment-to-DM | Voution' } },
+
+    // Planner, AutoLists, Library, Trash (/planner/flows redirects to dedicated Automations studio)
+    { path: '/planner/flows', redirect: '/automations' },
+    { path: '/planner', component: PlannerView, meta: { title: 'Planning Calendar & AutoLists | Voution' } },
+    { path: '/planner/:section', component: PlannerView, meta: { title: 'Planning Calendar & AutoLists | Voution' } },
 
     // SmartLinks
     { path: '/smartlink', component: SmartLinkView, meta: { title: 'SmartLinks 3D Studio | Voution' } },
