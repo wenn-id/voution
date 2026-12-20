@@ -83,7 +83,7 @@
             <div>
               <h2>Meta Webhook Configuration &amp; Account Subscription</h2>
               <p class="bm-page-sub">
-                Configure app-level webhooks in Meta, then enable account-level subscriptions below so live comments, DMs, and button taps arrive.
+                As a brand Owner or Admin, configure app-level webhooks in Meta, then enable account-level subscriptions below so live comments, DMs, and button taps arrive.
               </p>
             </div>
             <router-link to="/brands/connections" class="bm-auto-link">Manage connections</router-link>
@@ -136,6 +136,7 @@
                 </BmButton>
               </div>
               <small class="bm-auto-hint">
+                Reconnect existing Facebook Pages to grant <code>pages_manage_metadata</code> before enabling webhooks.<br />
                 Subscribe fields: <code>{{ webhookStatus.requiredSubscriptions.facebook.join(', ') }}</code>
               </small>
               <div class="bm-auto-webhook__subrow">
@@ -1053,6 +1054,7 @@ const subscribingNet = ref<'instagram' | 'facebook' | null>(null);
 let workspaceLoadSeq = 0;
 let postsLoadSeq = 0;
 let builderSessionId = 0;
+let simulationRequestId = 0;
 
 const builderOpen = ref(false);
 const editingFlowId = ref<string | null>(null);
@@ -1313,6 +1315,8 @@ async function loadSelectablePosts(): Promise<void> {
 }
 
 function onChannelChange(): void {
+  simulationRequestId++;
+  simulating.value = false;
   manualPostIdInput.value = '';
   if (draft.value.network !== 'instagram') draft.value.requireFollow = false;
   draft.value.targetPostIds = [];
@@ -1633,6 +1637,8 @@ async function runSimulation(): Promise<void> {
   }
   errorBanner.value = '';
   const sessionId = builderSessionId;
+  const requestId = ++simulationRequestId;
+  const isCurrent = () => sessionId === builderSessionId && requestId === simulationRequestId;
   simulating.value = true;
   try {
     const eventKind =
@@ -1652,13 +1658,13 @@ async function runSimulation(): Promise<void> {
         flowDraft: buildPayloadFromDraft()
       })
     });
-    if (sessionId === builderSessionId) simResult.value = res.data;
+    if (isCurrent()) simResult.value = res.data;
   } catch (err) {
-    if (sessionId === builderSessionId) {
+    if (isCurrent()) {
       errorBanner.value = err instanceof Error ? err.message : 'Simulation failed.';
     }
   } finally {
-    if (sessionId === builderSessionId) simulating.value = false;
+    if (isCurrent()) simulating.value = false;
   }
 }
 

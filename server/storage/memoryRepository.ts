@@ -171,6 +171,16 @@ export class MemoryPlatformRepository implements PlatformRepository {
 
   constructor(initial?: PlatformSnapshot, onMutate?: (snapshot: PlatformSnapshot) => Promise<void>) {
     this.data = initial ?? createEmptySnapshot();
+    if (initial?.flowDedupeRecords?.length) {
+      const rows = new Map(initial.pendingFlowDeliveries?.map((r) => [r.deliveryKey, r]));
+      this.data.flowDedupeRecords = initial.flowDedupeRecords.map((record) => {
+        const row = rows.get(record.deliveryKey);
+        if (!row || record.state === 'SENT' || record.expiresAt) return record;
+        if (row.status === 'AMBIGUOUS') return holdReservation(record, row.updatedAt);
+        if (row.status !== 'SENT') return record;
+        return { ...holdReservation(record, row.updatedAt), state: 'SENT', sentAt: row.updatedAt };
+      });
+    }
     this.onMutate = onMutate;
   }
 
@@ -1603,7 +1613,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
         if (r.dedupeKey) {
           const current = this.data.flowContactStates?.find((s) =>
             s.flowId === r.flowId && s.blogId === r.blogId && s.network === r.network &&
-            s.senderId === r.senderId && s.expiresAt > createdAt);
+            s.senderId === r.senderId && s.stage !== 'completed' && s.expiresAt > createdAt);
           const continuation = r.dedupeKey.startsWith('step:');
           if (continuation && (!current || stepKey(current) !== r.dedupeKey)) {
             skippedDedupeKeys.push(r.deliveryKey);
@@ -1612,8 +1622,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
           const restart = !continuation && current && current.postId === (r.postId ?? null) &&
             current.flowRevision !== r.flowRevision;
           records = records.filter(
-            (d) => !(d.flowId === r.flowId && d.dedupeKey === r.dedupeKey && d.state === 'SENT' &&
-              (restart || (d.expiresAt !== null && d.expiresAt <= createdAt)))
+            (d) => !(d.flowId === r.flowId && d.dedupeKey === r.dedupeKey && d.state !== 'PENDING' &&
+              ((restart && d.state === 'SENT') || (d.expiresAt !== null && d.expiresAt <= createdAt)))
           );
           const existingRes = records.find(
             (d) => d.flowId === r.flowId && d.dedupeKey === r.dedupeKey
@@ -1667,7 +1677,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
         (d) =>
           d.dedupeKey === dedupeKey &&
           set.has(d.flowId) &&
-          (d.state !== 'SENT' || d.expiresAt === null || d.expiresAt > nowIso)
+          (d.state === 'PENDING' || d.expiresAt === null || d.expiresAt > nowIso)
       )
       .map((d) => d.flowId);
   }
@@ -1680,14 +1690,27 @@ export class MemoryPlatformRepository implements PlatformRepository {
     Object.assign(this.data, changes);
   }
 
-  async upsertFlowContactState(row: FlowContactStateRow): Promise<void> {
+  async upsertFlowContactState(row: FlowContactStateRow, sourceDeliveryKey: string): Promise<void> {
     await this.ensureReady();
     await this.withPersistLock(async () => {
+      if (!this.data.pendingFlowDeliveries?.some((d) => d.deliveryKey === sourceDeliveryKey)) return;
+      if (this.data.flowContactStates?.some((s) => s.blogId === row.blogId && s.network === row.network &&
+        s.senderId === row.senderId && s.flowId === row.flowId && s.updatedAt >= row.updatedAt)) return;
       const states = (this.data.flowContactStates ?? []).filter((s) =>
         s.blogId !== row.blogId || s.network !== row.network ||
         s.senderId !== row.senderId || s.flowId !== row.flowId);
       await this.commitFlowChanges({ flowContactStates: [...states, { ...row }] });
     });
+  }
+
+  async listRecentContactDeliveries(
+    blogId: number, network: NetworkKey, senderId: string, since: string
+  ): Promise<PendingFlowDeliveryRow[]> {
+    await this.ensureReady();
+    return (this.data.pendingFlowDeliveries ?? []).filter((row) =>
+      row.blogId === blogId && row.network === network && row.senderId === senderId &&
+      row.updatedAt > since && ['SENDING', 'AMBIGUOUS', 'SENT'].includes(row.status))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 50);
   }
 
   async listFlowContactStates(
@@ -1703,7 +1726,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
         (s) =>
           s.blogId === blogId &&
           s.network === network &&
-          s.senderId === senderId &&
+          s.senderId === senderId && s.stage !== 'completed' &&
           s.expiresAt > nowIso
       )
       .map((s) => ({ ...s }));
@@ -1779,7 +1802,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
         flowDedupeRecords = flowDedupeRecords.filter((r) => r.state !== 'PENDING' || !keys.has(r.deliveryKey));
       } else if (patch.status === 'AMBIGUOUS') {
         flowDedupeRecords = flowDedupeRecords.map((r) =>
-          r.state === 'PENDING' && keys.has(r.deliveryKey) ? { ...r, state: 'AMBIGUOUS' } : r);
+          keys.has(r.deliveryKey) ? holdReservation(r, updatedAt) : r);
       }
       await this.commitFlowChanges({ pendingFlowDeliveries, flowDedupeRecords });
       return keys.size;
@@ -1809,6 +1832,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
   }): Promise<void> {
     await this.ensureReady();
     await this.withPersistLock(async () => {
+      if (!this.data.pendingFlowDeliveries?.some((row) => row.deliveryKey === params.deliveryKey)) return;
       const receipts = this.data.flowDeliveryReceipts ?? [];
       const existing = receipts.find((r) => r.deliveryKey === params.deliveryKey);
       if (existing) return;
@@ -1829,7 +1853,8 @@ export class MemoryPlatformRepository implements PlatformRepository {
           !current || (current.updatedAt < state.updatedAt && (!clear || current.postId === state.postId));
         if (matches) {
           states = states.filter((s) => s !== current);
-          if (!clear) states.push(state);
+          // Retain the ordering watermark without exposing a resumable step.
+          states.push(clear ? { ...state, stage: 'completed', fallbackKeyword: null } : state);
         }
       }
       const deliveries = (this.data.pendingFlowDeliveries ?? []).map((r) => r.deliveryKey === params.deliveryKey ? { ...r } : r);
@@ -1927,7 +1952,12 @@ export class MemoryPlatformRepository implements PlatformRepository {
           markedAmbiguous.push({ ...d });
         }
       }
-      if (count > 0) await this.commitFlowChanges({ pendingFlowDeliveries });
+      if (count > 0) {
+        const held = new Set(markedAmbiguous.map((row) => row.deliveryKey));
+        const flowDedupeRecords = (this.data.flowDedupeRecords ?? []).map((r) =>
+          held.has(r.deliveryKey) ? holdReservation(r, nowIso) : r);
+        await this.commitFlowChanges({ pendingFlowDeliveries, flowDedupeRecords });
+      }
       return { markedAmbiguous, recoveredSent };
     });
   }
@@ -2794,7 +2824,7 @@ export class MemoryPlatformRepository implements PlatformRepository {
     const nowIso = new Date(nowMs).toISOString();
     await this.removeFlowState(
       (s) => s.expiresAt <= nowIso,
-      (r) => r.state === 'SENT' && r.expiresAt !== null && r.expiresAt <= nowIso
+      (r) => r.state !== 'PENDING' && r.expiresAt !== null && r.expiresAt <= nowIso
     );
 
     this.retentionPruneState = { lastPruneAt: nowIso, deferredTicks: 0 };
@@ -2851,4 +2881,15 @@ export class MemoryPlatformRepository implements PlatformRepository {
     }
     return summary;
   }
+}
+
+function holdReservation(row: FlowDedupeRecordRow, now: string): FlowDedupeRecordRow {
+  if (row.state === 'SENT') return row;
+  return {
+    ...row,
+    state: 'AMBIGUOUS',
+    expiresAt: row.cooldownMinutes > 0
+      ? new Date(Date.parse(now) + row.cooldownMinutes * 60_000).toISOString()
+      : null
+  };
 }

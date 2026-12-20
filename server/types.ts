@@ -1268,7 +1268,7 @@ export interface FlowContactStateRow {
   network: NetworkKey;
   senderId: string;
   flowId: string;
-  stage: 'awaiting_opening_reply' | 'awaiting_follow_confirm';
+  stage: 'awaiting_opening_reply' | 'awaiting_follow_confirm' | 'completed';
   flowRevision: string;
   postId: string | null;
   fallbackKeyword: string | null;
@@ -2517,7 +2517,10 @@ export interface PlatformRepository {
     rows: PendingFlowDeliveryRow[]
   ): Promise<{ enqueuedKeys: string[]; skippedDedupeKeys: string[] }>;
   listActiveFlowDedupeKeys(flowIds: string[], dedupeKey: string, nowIso: string): Promise<string[]>;
-  upsertFlowContactState(row: FlowContactStateRow): Promise<void>;
+  upsertFlowContactState(row: FlowContactStateRow, sourceDeliveryKey: string): Promise<void>;
+  listRecentContactDeliveries(
+    blogId: number, network: NetworkKey, senderId: string, since: string
+  ): Promise<PendingFlowDeliveryRow[]>;
   listFlowContactStates(
     blogId: number,
     network: NetworkKey,

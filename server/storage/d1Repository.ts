@@ -4942,6 +4942,14 @@ export class D1PlatformRepository implements PlatformRepository {
 
   private async ensureFlowAuxTables(): Promise<void> {
     if (this.flowAuxSchemaReady) return;
+    // The migration batch is atomic. Avoid rescanning every workspace on cold starts.
+    const installed = await this.db.prepare(
+      "SELECT 1 AS ready FROM sqlite_master WHERE type = 'trigger' AND name = 'flow_hold_cooldown'"
+    ).first<{ ready: number }>();
+    if (installed?.ready) {
+      this.flowAuxSchemaReady = true;
+      return;
+    }
     await this.db.batch([
       this.db.prepare(
         `CREATE TABLE IF NOT EXISTS flow_delivery_extensions (
@@ -4986,7 +4994,70 @@ export class D1PlatformRepository implements PlatformRepository {
            expires_at TEXT NOT NULL,
            PRIMARY KEY (blog_id, network, sender_id, flow_id)
          )`
-      )
+      ),
+      this.db.prepare(`CREATE INDEX IF NOT EXISTS idx_flow_sender
+        ON pending_flow_deliveries(blog_id, network, sender_id, updated_at)`),
+      // Keep ownership after retention drops the queue row. Older builds still
+      // delete brands_index during erasure, even though they ignore flow tables.
+      this.db.prepare(`CREATE TABLE IF NOT EXISTS flow_brand_owners (
+        flow_id TEXT PRIMARY KEY, blog_id INTEGER NOT NULL
+      )`),
+      this.db.prepare(`INSERT OR IGNORE INTO flow_brand_owners
+        SELECT DISTINCT flow_id, blog_id FROM pending_flow_deliveries`),
+      this.db.prepare(`INSERT OR IGNORE INTO flow_brand_owners
+        SELECT json_extract(f.value, '$.id'), json_extract(f.value, '$.blogId')
+        FROM users u, json_each(u.workspace_json, '$.flows') f
+        WHERE EXISTS (SELECT 1 FROM flow_dedupe_records WHERE flow_id = json_extract(f.value, '$.id'))`),
+      this.db.prepare(`CREATE TRIGGER IF NOT EXISTS flow_remember_owner AFTER INSERT ON pending_flow_deliveries
+        BEGIN INSERT OR IGNORE INTO flow_brand_owners VALUES (NEW.flow_id, NEW.blog_id); END`),
+      this.db.prepare(`CREATE TRIGGER IF NOT EXISTS flow_erase_brand AFTER DELETE ON brands_index
+        BEGIN
+          DELETE FROM flow_contact_states WHERE blog_id = OLD.blog_id;
+          DELETE FROM flow_dedupe_records WHERE flow_id IN
+            (SELECT flow_id FROM flow_brand_owners WHERE blog_id = OLD.blog_id);
+          DELETE FROM flow_brand_owners WHERE blog_id = OLD.blog_id;
+        END`),
+      this.db.prepare(`CREATE TRIGGER IF NOT EXISTS flow_erase_extension AFTER DELETE ON pending_flow_deliveries
+        BEGIN DELETE FROM flow_delivery_extensions WHERE delivery_key = OLD.delivery_key; END`),
+      // A rollback worker cannot interpret structured rows or commit their transitions.
+      this.db.prepare(`CREATE TRIGGER IF NOT EXISTS flow_require_capable_worker
+        BEFORE UPDATE OF status ON pending_flow_deliveries
+        WHEN NEW.status = 'SENDING' AND OLD.status IN ('PENDING','FAILED')
+          AND COALESCE(NEW.claimed_at, '') NOT GLOB '*:flow2_*'
+          AND EXISTS (SELECT 1 FROM flow_delivery_extensions WHERE delivery_key = NEW.delivery_key AND flow_revision IS NOT NULL)
+        BEGIN SELECT RAISE(IGNORE); END`),
+      this.db.prepare(`CREATE TRIGGER IF NOT EXISTS flow_hold_cooldown
+        AFTER UPDATE OF status ON pending_flow_deliveries WHEN NEW.status = 'AMBIGUOUS'
+        BEGIN
+          UPDATE flow_dedupe_records SET state = 'AMBIGUOUS',
+            expires_at = CASE WHEN cooldown_minutes > 0 THEN
+              strftime('%Y-%m-%dT%H:%M:%fZ', NEW.updated_at, '+' || cooldown_minutes || ' minutes') END
+          WHERE delivery_key = NEW.delivery_key AND state = 'PENDING';
+        END`),
+      // A pre-upgrade text-only worker may already have acknowledged an opening.
+      // Restore only an unexpired, latest prompt with a stranded reservation.
+      this.db.prepare(`INSERT OR IGNORE INTO flow_contact_states (
+        blog_id, network, sender_id, flow_id, stage, flow_revision, post_id, fallback_keyword, updated_at, expires_at
+      ) SELECT p.blog_id, p.network, p.sender_id, p.flow_id,
+          CASE WHEN e.step_kind = 'opening' THEN 'awaiting_opening_reply' ELSE 'awaiting_follow_confirm' END,
+          e.flow_revision, e.post_id,
+          CASE e.step_kind WHEN 'opening' THEN 'SEND' WHEN 'follow_verify' THEN 'VERIFY' ELSE 'DONE' END,
+          p.created_at, strftime('%Y-%m-%dT%H:%M:%fZ', p.updated_at, '+1 day')
+        FROM pending_flow_deliveries p JOIN flow_delivery_extensions e USING(delivery_key)
+        JOIN flow_dedupe_records d USING(delivery_key)
+        WHERE p.status = 'SENT' AND d.state = 'PENDING' AND p.sender_id IS NOT NULL
+          AND e.flow_revision IS NOT NULL AND e.step_kind IN ('opening','follow_gate','follow_verify')
+          AND p.updated_at > strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')
+          AND NOT EXISTS (SELECT 1 FROM pending_flow_deliveries newer
+            WHERE newer.blog_id = p.blog_id AND newer.network = p.network AND newer.sender_id = p.sender_id
+              AND newer.flow_id = p.flow_id AND newer.status = 'SENT' AND newer.created_at > p.created_at)`),
+      // Repair reservations stranded by previous workers, without retrying the send.
+      this.db.prepare(`UPDATE flow_dedupe_records AS d SET state = p.status,
+        sent_at = CASE WHEN p.status = 'SENT' THEN p.updated_at END,
+        expires_at = CASE WHEN d.cooldown_minutes > 0 THEN
+          strftime('%Y-%m-%dT%H:%M:%fZ', p.updated_at, '+' || d.cooldown_minutes || ' minutes') END
+        FROM pending_flow_deliveries p WHERE d.delivery_key = p.delivery_key
+          AND p.status IN ('SENT','AMBIGUOUS') AND d.state <> 'SENT' AND d.expires_at IS NULL`)
     ]);
     this.flowAuxSchemaReady = true;
   }
@@ -5021,12 +5092,12 @@ export class D1PlatformRepository implements PlatformRepository {
         const batchRes = await this.db.batch([
           this.db.prepare(
             `DELETE FROM flow_dedupe_records
-             WHERE flow_id = ? AND dedupe_key = ? AND state = 'SENT'
+             WHERE flow_id = ? AND dedupe_key = ? AND state IN ('SENT','AMBIGUOUS')
                AND NOT EXISTS (SELECT 1 FROM pending_flow_deliveries WHERE delivery_key = ?)
-               AND (expires_at <= ? OR (? = 0 AND EXISTS (
+               AND (expires_at <= ? OR (state = 'SENT' AND ? = 0 AND EXISTS (
                  SELECT 1 FROM flow_contact_states
                  WHERE blog_id = ? AND network = ? AND sender_id = ? AND flow_id = ?
-                   AND post_id IS ? AND flow_revision <> ? AND expires_at > ?
+                   AND stage <> 'completed' AND post_id IS ? AND flow_revision <> ? AND expires_at > ?
                )))`
           ).bind(r.flowId, r.dedupeKey, r.deliveryKey, createdAt, Number(continuation),
             r.blogId, r.network, r.senderId, r.flowId, r.postId ?? null, r.flowRevision ?? null, createdAt),
@@ -5039,7 +5110,7 @@ export class D1PlatformRepository implements PlatformRepository {
                AND (? = 0 OR EXISTS (
                  SELECT 1 FROM flow_contact_states
                  WHERE blog_id = ? AND network = ? AND sender_id = ? AND flow_id = ?
-                   AND expires_at > ? AND ${CONTACT_STEP_SQL} = ?
+                   AND stage <> 'completed' AND expires_at > ? AND ${CONTACT_STEP_SQL} = ?
                ))`
           ).bind(r.flowId, r.dedupeKey, r.deliveryKey, continuation ? 1440 : cooldownMinutes, createdAt,
             r.deliveryKey, Number(continuation), r.blogId, r.network, r.senderId, r.flowId, createdAt, r.dedupeKey),
@@ -5163,7 +5234,7 @@ export class D1PlatformRepository implements PlatformRepository {
         .prepare(
           `SELECT flow_id FROM flow_dedupe_records
            WHERE dedupe_key = ? AND flow_id IN (${ph})
-             AND (state <> 'SENT' OR expires_at IS NULL OR expires_at > ?)`
+             AND (state = 'PENDING' OR expires_at IS NULL OR expires_at > ?)`
         )
         .bind(dedupeKey, ...chunk, nowIso)
         .all<{ flow_id: string }>();
@@ -5174,21 +5245,23 @@ export class D1PlatformRepository implements PlatformRepository {
     return out;
   }
 
-  async upsertFlowContactState(row: FlowContactStateRow): Promise<void> {
+  async upsertFlowContactState(row: FlowContactStateRow, sourceDeliveryKey: string): Promise<void> {
     await this.ensureReady();
     await this.ensureFlowAuxTables();
     await this.db
       .prepare(
         `INSERT INTO flow_contact_states (
            blog_id, network, sender_id, flow_id, stage, flow_revision, post_id, fallback_keyword, updated_at, expires_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE EXISTS (SELECT 1 FROM pending_flow_deliveries WHERE delivery_key = ?)
          ON CONFLICT(blog_id, network, sender_id, flow_id) DO UPDATE SET
            stage = excluded.stage,
            flow_revision = excluded.flow_revision,
            post_id = excluded.post_id,
            fallback_keyword = excluded.fallback_keyword,
            updated_at = excluded.updated_at,
-           expires_at = excluded.expires_at`
+           expires_at = excluded.expires_at
+         WHERE flow_contact_states.updated_at < excluded.updated_at`
       )
       .bind(
         row.blogId,
@@ -5200,9 +5273,24 @@ export class D1PlatformRepository implements PlatformRepository {
         row.postId ?? null,
         row.fallbackKeyword ?? null,
         row.updatedAt,
-        row.expiresAt
+        row.expiresAt, sourceDeliveryKey
       )
       .run();
+  }
+
+  async listRecentContactDeliveries(
+    blogId: number, network: NetworkKey, senderId: string, since: string
+  ): Promise<PendingFlowDeliveryRow[]> {
+    await this.ensureReady();
+    await this.ensureFlowAuxTables();
+    const { results } = await this.db.prepare(`SELECT d.*, e.structured_json AS ext_structured_json,
+      e.dedupe_key AS ext_dedupe_key, e.flow_revision AS ext_flow_revision,
+      e.step_kind AS ext_step_kind, e.post_id AS ext_post_id
+      FROM pending_flow_deliveries d LEFT JOIN flow_delivery_extensions e USING(delivery_key)
+      WHERE d.blog_id = ? AND d.network = ? AND d.sender_id = ? AND d.updated_at > ?
+        AND d.status IN ('SENDING','AMBIGUOUS','SENT') ORDER BY d.updated_at DESC LIMIT 50`)
+      .bind(blogId, network, senderId, since).all<Record<string, unknown>>();
+    return results.map((row) => this.mapFlowDeliveryRow(row));
   }
 
   async listFlowContactStates(
@@ -5217,7 +5305,7 @@ export class D1PlatformRepository implements PlatformRepository {
     const res = await this.db
       .prepare(
         `SELECT * FROM flow_contact_states
-         WHERE blog_id = ? AND network = ? AND sender_id = ? AND expires_at > ?`
+         WHERE blog_id = ? AND network = ? AND sender_id = ? AND stage <> 'completed' AND expires_at > ?`
       )
       .bind(blogId, network, senderId, nowIso)
       .all<Record<string, unknown>>();
@@ -5417,7 +5505,7 @@ export class D1PlatformRepository implements PlatformRepository {
   async claimFlowDelivery(deliveryKey: string, _staleSeconds = 90): Promise<boolean> {
     await this.ensureReady();
     const nowIso = new Date().toISOString();
-    const claimMarker = `${nowIso}:${randomToken('fd', 4)}`;
+    const claimMarker = `${nowIso}:${randomToken('flow2', 4)}`;
     const results = await this.db.batch([
       this.db
         .prepare(
@@ -5474,14 +5562,16 @@ export class D1PlatformRepository implements PlatformRepository {
       const { state, expectedKey, clear } = params.transition;
       const identity = [state.blogId, state.network, state.senderId, state.flowId];
       // Check the exact source step and the receipt inside the same D1 transaction.
-      const firstReceipt = 'NOT EXISTS (SELECT 1 FROM flow_delivery_receipts WHERE delivery_key = ?)';
+      const firstReceipt = `EXISTS (SELECT 1 FROM pending_flow_deliveries WHERE delivery_key = ?)
+        AND NOT EXISTS (SELECT 1 FROM flow_delivery_receipts WHERE delivery_key = ?)`;
       if (clear) {
         transitions.push(this.db.prepare(
-          `DELETE FROM flow_contact_states
+          `UPDATE flow_contact_states SET stage = 'completed', fallback_keyword = NULL, updated_at = ?, expires_at = ?
            WHERE blog_id = ? AND network = ? AND sender_id = ? AND flow_id = ?
              AND post_id IS ? AND ((? IS NULL AND updated_at < ?) OR ${CONTACT_STEP_SQL} = ?)
              AND ${firstReceipt}`
-        ).bind(...identity, state.postId, expectedKey, state.updatedAt, expectedKey, params.deliveryKey));
+        ).bind(state.updatedAt, state.expiresAt, ...identity, state.postId, expectedKey, state.updatedAt,
+          expectedKey, params.deliveryKey, params.deliveryKey));
       } else {
         transitions.push(this.db.prepare(
           `INSERT INTO flow_contact_states (
@@ -5497,7 +5587,7 @@ export class D1PlatformRepository implements PlatformRepository {
              fallback_keyword = excluded.fallback_keyword, updated_at = excluded.updated_at, expires_at = excluded.expires_at
            WHERE ? IS NOT NULL OR flow_contact_states.updated_at < excluded.updated_at`
         ).bind(...identity, state.stage, state.flowRevision, state.postId, state.fallbackKeyword,
-          state.updatedAt, state.expiresAt, params.deliveryKey, expectedKey, ...identity, expectedKey, expectedKey));
+          state.updatedAt, state.expiresAt, params.deliveryKey, params.deliveryKey, expectedKey, ...identity, expectedKey, expectedKey));
       }
     }
     await this.db.batch([
@@ -5506,7 +5596,7 @@ export class D1PlatformRepository implements PlatformRepository {
         .prepare(
           `INSERT INTO flow_delivery_receipts (
              delivery_key, provider_message_id, delivery_detail, inbox_recorded, sent_at
-           ) VALUES (?, ?, ?, 0, ?)
+           ) SELECT ?, ?, ?, 0, ? WHERE EXISTS (SELECT 1 FROM pending_flow_deliveries WHERE delivery_key = ?)
            ON CONFLICT(delivery_key) DO UPDATE SET
              provider_message_id = COALESCE(excluded.provider_message_id, flow_delivery_receipts.provider_message_id),
              delivery_detail = excluded.delivery_detail,
@@ -5516,7 +5606,7 @@ export class D1PlatformRepository implements PlatformRepository {
           params.deliveryKey,
           params.providerMessageId ?? null,
           params.deliveryDetail.slice(0, 500),
-          params.sentAt
+          params.sentAt, params.deliveryKey
         ),
       this.db
         .prepare(
@@ -5623,6 +5713,7 @@ export class D1PlatformRepository implements PlatformRepository {
       return { markedAmbiguous: [], recoveredSent: 0 };
     }
 
+    await this.ensureFlowAuxTables();
     const nowIso = new Date().toISOString();
     const ambiguousReason =
       'Previous outbound send expired in-flight before confirmation; held in AMBIGUOUS state for reconciliation instead of resending.';
@@ -6733,7 +6824,7 @@ export class D1PlatformRepository implements PlatformRepository {
     if (counts?.flow_tables === 3) {
       pruneBatch.push(
         this.db.prepare('DELETE FROM flow_contact_states WHERE expires_at <= ?').bind(nowIso),
-        this.db.prepare("DELETE FROM flow_dedupe_records WHERE state = 'SENT' AND expires_at <= ?").bind(nowIso),
+        this.db.prepare("DELETE FROM flow_dedupe_records WHERE state <> 'PENDING' AND expires_at <= ?").bind(nowIso),
         this.db.prepare(`DELETE FROM flow_delivery_extensions WHERE NOT EXISTS (
           SELECT 1 FROM pending_flow_deliveries p WHERE p.delivery_key = flow_delivery_extensions.delivery_key
         )`)

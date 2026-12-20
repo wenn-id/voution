@@ -1,4 +1,5 @@
-import { stepKey } from '../flowSteps.js';
+import { randomToken } from '../security/crypto.js';
+import { contactTransition, stepKey } from '../flowSteps.js';
 import { fetchJsonWithTimeout, fetchWithTimeout } from '../security/authGuard.js';
 import {
   ensureFreshOAuthCredential,
@@ -99,15 +100,17 @@ export function formatFlowDmFallbackText(
     return lines.join('\n');
   }
   const quickReplies = Array.isArray(payload.quickReplies) ? payload.quickReplies : [];
+  const instance = parseFlowPostbackPayload(quickReplies[0]?.payload)?.instance;
+  const suffix = instance ? ' ' + instance : '';
   if (quickReplies.length > 0) {
     if (stepKind === 'opening') {
-      return `${base}\n\nReply SEND to receive your link.`.trim();
+      return `${base}\n\nReply SEND${suffix} to receive your link.`.trim();
     }
     if (stepKind === 'follow_verify') {
-      return `${base}\n\nReply VERIFY so we can check your follow status and send your link.`.trim();
+      return `${base}\n\nReply VERIFY${suffix} so we can check your follow status and send your link.`.trim();
     }
     if (stepKind === 'follow_gate') {
-      return `${base}\n\nReply DONE once you have followed.`.trim();
+      return `${base}\n\nReply DONE${suffix} once you have followed.`.trim();
     }
     return `${base}\n\nReply SEND to continue.`.trim();
   }
@@ -227,15 +230,16 @@ export function buildFlowPostbackPayload(
 
 export function parseFlowPostbackPayload(
   raw: string | null | undefined
-): { flowId: string; action: 'unlock' | 'check_follow'; revision: string | null } | null {
+): { flowId: string; action: 'unlock' | 'check_follow'; revision: string | null; instance: string | null } | null {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  const match = /^voution_flow:([A-Za-z0-9_-]{3,80}):(unlock|check_follow)(?::([a-f0-9]{6,24}))?$/.exec(trimmed);
+  const match = /^voution_flow:([A-Za-z0-9_-]{3,80}):(unlock|check_follow)(?::([a-f0-9]{6,24})(?::([a-f0-9]{12}))?)?$/.exec(trimmed);
   if (!match) return null;
   return {
     flowId: match[1],
     action: match[2] as 'unlock' | 'check_follow',
-    revision: match[3] || null
+    revision: match[3] || null,
+    instance: match[4] || null
   };
 }
 
@@ -474,7 +478,7 @@ function buildFollowGateContent(
     const quickReplies: FlowQuickReplyButton[] = [
       {
         title: followStatusUnknown ? 'Verify & get link' : "I'm following!",
-        payload: buildFlowPostbackPayload(f.id, 'check_follow', flowRevision)
+        payload: buildFlowPostbackPayload(f.id, 'check_follow', flowRevision) + ':' + randomToken('', 6)
       }
     ];
     return {
@@ -484,7 +488,7 @@ function buildFollowGateContent(
     };
   }
   return {
-    dmPayload: promptText,
+    dmPayload: promptText + '\n\nReply DONE ' + randomToken('', 6) + ' once you have followed.',
     structuredPayload: null,
     stepKind
   };
@@ -501,13 +505,60 @@ function buildOpeningStepContent(
   const quickReplies: FlowQuickReplyButton[] = [
     {
       title: f.openingButtonText?.trim() || DEFAULT_OPENING_BUTTON_TEXT,
-      payload: buildFlowPostbackPayload(f.id, 'unlock', flowRevision)
+      payload: buildFlowPostbackPayload(f.id, 'unlock', flowRevision) + ':' + randomToken('', 6)
     }
   ];
   return {
     dmPayload: formatFlowDmFallbackText({ text, quickReplies }, 'opening'),
     structuredPayload: buildStructuredFlowDmPayload({ text, quickReplies })
   };
+}
+
+// A reply may race the receipt transaction, or arrive after a worker crash.
+// Only the exact random token on the dispatched prompt proves an uncertain send.
+export async function recoverFlowPrompt(repo: PlatformRepository, input: InboundFlowMatchInput): Promise<void> {
+  if (input.eventKind !== 'dm_keyword' || !input.senderId) return;
+  const tap = parseFlowPostbackPayload(input.postbackPayload);
+  const token = compactAckToken(input.text);
+  const legacyAck = !input.postbackPayload && FOLLOW_UNLOCK_WORDS.has(token);
+  if (!tap?.instance && !legacyAck && !/^(send|verify|done)[a-f0-9]{12}$/.test(token)) return;
+  const now = input.nowMs ?? Date.now();
+  const recent = await repo.listRecentContactDeliveries(
+    input.blogId, input.network, input.senderId, new Date(now - 86400000).toISOString()
+  );
+  const seen = new Set<string>();
+  for (const row of recent) {
+    if (seen.has(row.flowId)) continue;
+    seen.add(row.flowId);
+    const flow = input.flows.find((f) => f.id === row.flowId && f.status === 'ACTIVE' &&
+      f.blogId === input.blogId && f.network === input.network);
+    if (!flow) continue;
+    const revision = computeFlowOfferRevision(flow);
+    if (legacyAck && row.status === 'SENT' && !row.flowRevision && !row.commentId &&
+        flow.requireFollow && flow.triggerType === 'dm_keyword' &&
+        row.dmPayload === (flow.followPromptText?.trim() || DEFAULT_FOLLOW_PROMPT_TEXT)) {
+      // Only migrate a documented, delivered DM gate. Normal follower verification still runs.
+      const transition = contactTransition({ ...row, stepKind: 'follow_gate', flowRevision: revision }, row.updatedAt);
+      if (transition) await repo.upsertFlowContactState(transition.state, row.deliveryKey);
+      continue;
+    }
+    if (row.flowRevision !== revision || row.stepKind === 'main') continue;
+    const transition = contactTransition(row, row.updatedAt);
+    if (!transition) continue;
+    const matches = tap?.instance
+      ? row.structuredPayload?.quickReplies?.some((q) => q.payload === input.postbackPayload)
+      : !input.postbackPayload && !legacyAck && compactAckToken(transition.state.fallbackKeyword ?? '') === token;
+    if (!matches) continue;
+    if (row.status !== 'SENT') {
+      await repo.recordFlowDeliverySent({
+        deliveryKey: row.deliveryKey, transition, sentAt: row.updatedAt,
+        deliveryDetail: 'Confirmed by recipient response to this prompt'
+      });
+    } else if (!transition.expectedKey) {
+      await repo.upsertFlowContactState(transition.state, row.deliveryKey);
+    }
+    return;
+  }
 }
 
 export function evaluateInboundFlows(input: InboundFlowMatchInput): {
@@ -526,6 +577,9 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
 
   // 0. Handle explicit interactive Quick Reply / Postback button taps (2-step Opening DM & Follow Gate)
   const postback = parseFlowPostbackPayload(input.postbackPayload);
+  if (!postback && input.postbackPayload?.trim().startsWith(FLOW_POSTBACK_PREFIX)) {
+    return { spamMatches: [], dmMatches: [], skipped };
+  }
   if (postback) {
     const targetFlow = active.find((f) => f.id === postback.flowId);
     if (!targetFlow) {
@@ -546,7 +600,8 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
     }
     if (
       pendingState.flowRevision !== currentRev ||
-      (postback.revision && postback.revision !== currentRev)
+      postback.revision !== currentRev ||
+      !postback.instance || pendingState.fallbackKeyword?.split(' ')[1] !== postback.instance
     ) {
       skipped.push({
         id: targetFlow.id,
@@ -638,7 +693,7 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
 
   // 2. Resume pending contact states on text DM replies (quick-reply fallback & follow-gate DONE/VERIFY)
   const dmMatches: MatchedAutomationFlow[] = [];
-  const resumedFlowIds = new Set<string>();
+
   const normToken = compactAckToken(input.text);
   const senderId = typeof input.senderId === 'string' ? input.senderId.trim() : '';
 
@@ -665,7 +720,8 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
 
       if (!matchesOpeningReply && !matchesFollowConfirm) continue;
 
-      resumedFlowIds.add(f.id);
+      // Never interpret a shared reply as authorization for two offers.
+      if (dmMatches.length) return { spamMatches, dmMatches: [], skipped };
       const requireFollow = Boolean(f.requireFollow);
       if (requireFollow && input.isFollower !== true) {
         const followUnknown = input.isFollower !== false;
@@ -712,9 +768,10 @@ export function evaluateInboundFlows(input: InboundFlowMatchInput): {
     }
   }
 
+  if (dmMatches.length) return { spamMatches, dmMatches, skipped };
+
   // 3. Match fresh DM / Comment / Story reply / Story mention triggers
   for (const f of active) {
-    if (resumedFlowIds.has(f.id)) continue;
     const tType = normalizeFlowTriggerType(f.triggerType);
     if (tType === 'spam_guard') continue;
     if (tType !== input.eventKind) continue;

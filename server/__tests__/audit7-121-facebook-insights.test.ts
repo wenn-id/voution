@@ -58,6 +58,7 @@ describe('audit #121: Facebook Page Insights failures are reported, never read a
     const scopes = (new URL(authorizeUrl).searchParams.get('scope') ?? '').split(',');
     expect(scopes).toContain('read_insights');
     expect(scopes).toContain('pages_read_engagement');
+    expect(scopes).toContain('pages_manage_metadata');
     await h.app.close();
   });
 

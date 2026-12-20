@@ -1,7 +1,7 @@
-import { contactTransition } from '../flowSteps.js';
+import { contactTransition, stepKey } from '../flowSteps.js';
 import { recordPublishedDeliveries } from './postInventory.js';
 import { downloadPublicMedia, mediaTransferTimeout, readBoundedBody } from '../security/publicHttps.js';
-import { fetchJsonWithTimeout, fetchWithTimeout } from '../security/authGuard.js';
+import { fetchWithTimeout } from '../security/authGuard.js';
 import { hmacSha256Hex, randomToken, sha256Hex, timingSafeEqualStr } from '../security/crypto.js';
 import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { isFeatureEnabledForAccount } from './featureFlags.js';
@@ -2809,7 +2809,25 @@ function buildMetaMessagePayload(
   };
 }
 
+// A successful Meta status is sufficient for inbox replies. Automation actions
+// also track ambiguous receipts so they can hold the webhook idempotency key.
+async function sendMetaRequest(url: string, init: RequestInit, requireReceipt = false) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const resp = await fetch(url, { ...init, signal: controller.signal });
+    const respBody = await resp.json().catch((error) => {
+      if (requireReceipt && resp.ok) throw error;
+      return {};
+    }) as { message_id?: string; id?: string; error?: { message?: string } } | null;
+    return { resp, respBody: respBody ?? {} };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function dispatchOutboundSocialReply(params: {
+  requireReplyReceipt?: boolean;
   repo: PlatformRepository;
   env?: EdgeEnv;
   blogId: number;
@@ -2866,15 +2884,15 @@ export async function dispatchOutboundSocialReply(params: {
       const { rawToken, graphBase, targetNode } = resolveInstagramGraphContext(cred, params.env);
       if (effectiveMode === 'comment_reply' && params.commentId) {
         requestDispatched = true;
-        const res = await fetchJsonWithTimeout<{ id?: string; error?: { message?: string } }>(
+        const { resp: res, respBody: body } = await sendMetaRequest(
           `${graphBase}/${encodeURIComponent(params.commentId)}/replies`,
           {
             method: 'POST',
             headers: jsonHeaders,
             body: JSON.stringify({ message: params.text, access_token: rawToken })
-          }
+          },
+          params.requireReplyReceipt
         );
-        const body = res.data ?? {};
         if (!res.ok) {
           return {
             status: 'FAILED',
@@ -2896,7 +2914,7 @@ export async function dispatchOutboundSocialReply(params: {
         params.idempotencyKey
       );
       const sendIgMessage = async (messageObj: Record<string, unknown>) => {
-        const resp = await fetchWithTimeout(`${graphBase}/${targetNode}/messages`, {
+        return sendMetaRequest(`${graphBase}/${targetNode}/messages`, {
           method: 'POST',
           headers: jsonHeaders,
           body: JSON.stringify({
@@ -2905,12 +2923,6 @@ export async function dispatchOutboundSocialReply(params: {
             access_token: rawToken
           })
         });
-        const respBody = (await resp.json().catch(() => ({}))) as {
-          message_id?: string;
-          id?: string;
-          error?: { message?: string };
-        };
-        return { resp, respBody };
       };
       requestDispatched = true;
       let { resp: res, respBody: body } = await sendIgMessage(prepared.messageObj);
@@ -2946,15 +2958,15 @@ export async function dispatchOutboundSocialReply(params: {
     if (params.network === 'facebook') {
       if (effectiveMode === 'comment_reply' && params.commentId) {
         requestDispatched = true;
-        const res = await fetchJsonWithTimeout<{ id?: string; error?: { message?: string } }>(
+        const { resp: res, respBody: body } = await sendMetaRequest(
           metaGraphUrl(`${encodeURIComponent(params.commentId)}/comments`, params.env),
           {
             method: 'POST',
             headers: jsonHeaders,
             body: JSON.stringify({ message: params.text, access_token: cred.accessToken })
-          }
+          },
+          params.requireReplyReceipt
         );
-        const body = res.data ?? {};
         if (!res.ok) {
           return {
             status: 'FAILED',
@@ -2983,7 +2995,7 @@ export async function dispatchOutboundSocialReply(params: {
         params.idempotencyKey
       );
       const sendFbMessage = async (messageObj: Record<string, unknown>) => {
-        const resp = await fetchWithTimeout(
+        return sendMetaRequest(
           metaGraphUrl(`${encodeURIComponent(cred.accountId!)}/messages`, params.env),
           {
             method: 'POST',
@@ -2995,12 +3007,6 @@ export async function dispatchOutboundSocialReply(params: {
             })
           }
         );
-        const respBody = (await resp.json().catch(() => ({}))) as {
-          message_id?: string;
-          id?: string;
-          error?: { message?: string };
-        };
-        return { resp, respBody };
       };
       requestDispatched = true;
       let { resp: res, respBody: body } = await sendFbMessage(prepared.messageObj);
@@ -3236,6 +3242,17 @@ export async function processPendingFlowDeliveries(params: {
       await params.repo.cancelFlowDelivery(row.deliveryKey, 'Offer changed after this DM was queued.');
       cancelled += 1;
       continue;
+    }
+
+    if (row.dedupeKey?.startsWith('step:')) {
+      const states = row.senderId
+        ? await params.repo.listFlowContactStates(row.blogId, row.network, row.senderId, new Date().toISOString())
+        : [];
+      if (!states.some((state) => state.flowId === row.flowId && stepKey(state) === row.dedupeKey)) {
+        await params.repo.cancelFlowDelivery(row.deliveryKey, 'The original prompt expired or was replaced.');
+        cancelled += 1;
+        continue;
+      }
     }
 
     attempted += 1;

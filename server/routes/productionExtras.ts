@@ -73,6 +73,7 @@ import {
   checkInstagramFollowerStatus,
   decodeFlowDmPayload,
   evaluateInboundFlows,
+  recoverFlowPrompt,
   hideProviderComment,
   likeProviderComment,
   normalizeFlowDelayPreset,
@@ -2035,15 +2036,19 @@ export function registerProductionExtraRoutes(
       try {
         // 0. Load durable contact continuation states & active dedup locks for this contact, and
         // resolve Instagram follow status live ONLY when an active follow gate would be evaluated.
-        const contactStates = ev.senderId
-          ? await repo.listFlowContactStates(targetBlogId, network, ev.senderId, nowIso)
-          : [];
         const dedupeKey = ev.senderId ? `${ev.senderId}:${ev.postId || 'global'}` : null;
         const previewOwner =
           ev.senderId || network === 'instagram'
             ? await repo.getUserById(targetUserId, { chunks: 'none' })
             : null;
         const previewFlows = previewOwner?.workspace.flows ?? [];
+        await recoverFlowPrompt(repo, {
+          flows: previewFlows, blogId: targetBlogId, network, senderId: ev.senderId, nowMs,
+          eventKind: ev.eventKind, text: ev.text, postbackPayload: ev.postbackPayload
+        });
+        const contactStates = ev.senderId
+          ? await repo.listFlowContactStates(targetBlogId, network, ev.senderId, nowIso)
+          : [];
         const activeDedupeCandidateIds = previewFlows
           .filter((f) => f.blogId === targetBlogId && f.network === network && f.status === 'ACTIVE' && f.dedupePerUserPerPost)
           .map((f) => f.id);
@@ -2336,6 +2341,7 @@ export function registerProductionExtraRoutes(
                 network,
                 channelType: 'COMMENT',
                 mode: 'comment_reply',
+                requireReplyReceipt: true,
                 recipientId: ev.senderId,
                 commentId: ev.commentId,
                 text: fl.publicReplyText
@@ -3126,6 +3132,7 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/flows', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
@@ -3142,6 +3149,7 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/flows/templates', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const existing = Array.isArray(user.workspace.flowTemplates) ? user.workspace.flowTemplates : [];
@@ -3307,6 +3315,7 @@ export function registerProductionExtraRoutes(
   };
 
   app.get('/api/v2/flows/posts', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const user = await requireUser(req, reply, repo, { chunks: ['plannerPosts'] });
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string; network?: string };
@@ -3387,6 +3396,7 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/flows/webhook-status', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const q = (req.query ?? {}) as { blogId?: string };
@@ -3442,6 +3452,7 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/flows/webhook-subscribe', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const auth = await requireAuthContext(req, reply, repo);
     if (!auth) return { error: 'Authentication required.' };
     if (auth.authMethod === 'api_token') {
@@ -3457,7 +3468,7 @@ export function registerProductionExtraRoutes(
       reply.code(400);
       return { error: 'network must be "instagram" or "facebook".' };
     }
-    const access = await resolveBrandAccess(repo, auth.user, body.blogId, { requireWrite: true });
+    const access = await resolveBrandAccess(repo, auth.user, body.blogId, { requireAdmin: true });
     if (!access.ok) {
       reply.code(access.status);
       return { error: access.error };
@@ -3530,12 +3541,16 @@ export function registerProductionExtraRoutes(
     );
     if (!saved?.value) {
       reply.code(409);
-      return { error: 'Connection changed during subscription. Retry with the current account.' };
+      return {
+        code: 'WEBHOOK_RECONCILIATION_REQUIRED',
+        error: 'Meta enabled webhooks on the previous account while the connection changed. Review that subscription in Meta before enabling the current account.'
+      };
     }
     return { data: { ok: true, network: net, subscribedFields: fields, webhookSubscribedAt: subscribedAt } };
   });
 
   app.post('/api/v2/flows/simulate', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const body = (req.body ?? {}) as {
@@ -3662,6 +3677,7 @@ export function registerProductionExtraRoutes(
   });
 
   app.post('/api/v2/flows', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const auth = await requireAuthContext(req, reply, repo);
     if (!auth) return { error: 'Authentication required.' };
     const user = auth.user;
@@ -3764,6 +3780,7 @@ export function registerProductionExtraRoutes(
   });
 
   app.patch('/api/v2/flows/:id', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const auth = await requireAuthContext(req, reply, repo);
     if (!auth) return { error: 'Authentication required.' };
     const user = auth.user;
@@ -3965,6 +3982,7 @@ export function registerProductionExtraRoutes(
   });
 
   app.delete('/api/v2/flows/:id', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };
@@ -4007,6 +4025,7 @@ export function registerProductionExtraRoutes(
   });
 
   app.patch('/api/v2/flows/:id/status', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const auth = await requireAuthContext(req, reply, repo);
     if (!auth) return { error: 'Authentication required.' };
     const user = auth.user;
@@ -4067,6 +4086,7 @@ export function registerProductionExtraRoutes(
   });
 
   app.get('/api/v2/flows/:id/executions/timeline', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const user = await requireUser(req, reply, repo);
     if (!user) return { error: 'Authentication required.' };
     const { id } = req.params as { id: string };

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { contactTransition, stepKey } from '../flowSteps.js';
 import { dispatchOutboundSocialReply } from '../services/socialPublish.js';
 import { migrateStoredFlows } from '../storage/flowMigration.js';
-import { evaluateInboundFlows } from '../services/flowEngine.js';
+import { computeFlowOfferRevision, evaluateInboundFlows, recoverFlowPrompt } from '../services/flowEngine.js';
 import { providerPostIdOf } from '../services/postInventory.js';
 import { D1PlatformRepository } from '../storage/d1Repository.js';
 import { MemoryPlatformRepository } from '../storage/memoryRepository.js';
@@ -26,6 +26,61 @@ describe.each(['memory', 'D1'])('%s flow delivery invariants', (driver) => {
   const create = () => driver === 'memory'
     ? new MemoryPlatformRepository()
     : new D1PlatformRepository(createSqliteD1Adapter().db);
+
+  it('expires finite holds after an interrupted send without retrying the original', async () => {
+    const repo = create();
+    await repo.enqueueFlowDeliveries([{ ...opening, cooldownMinutes: 1 }]);
+    expect(await repo.claimFlowDelivery('first')).toBe(true);
+    await repo.reconcileStaleFlowDeliveries(new Date(Date.now() + 1000).toISOString());
+    const later = new Date(Date.now() + 61000).toISOString();
+    expect(await repo.listActiveFlowDedupeKeys(['flow'], 'sender:reel', new Date().toISOString())).toEqual(['flow']);
+    expect(await repo.listActiveFlowDedupeKeys(['flow'], 'sender:reel', later)).toEqual([]);
+    expect(await repo.listDueFlowDeliveries(later)).toEqual([]);
+    expect(await repo.enqueueFlowDeliveries([{ ...opening, deliveryKey: 'next', createdAt: later }])).toBe(1);
+  });
+
+  it('recovers a prompt from its exact reply before the receipt and rejects older taps', async () => {
+    const repo = create();
+    const flow = { id: 'flow', network: 'instagram', status: 'ACTIVE', blogId: 2, triggerType: 'comment',
+      dmText: 'Offer', keywords: ['link'], openingDmEnabled: true } as AutomationFlow;
+    const revision = computeFlowOfferRevision(flow);
+    const payload = 'voution_flow:flow:unlock:' + revision + ':abcdef123456';
+    const row = { ...opening, flowRevision: revision, structuredPayload: {
+      __voutionDm: 1 as const, text: 'Ready?', quickReplies: [{ title: 'Send', payload }]
+    }};
+    await repo.enqueueFlowDeliveries([row]);
+    await repo.claimFlowDelivery(row.deliveryKey);
+    const input = { blogId: 2, network: 'instagram' as const, eventKind: 'dm_keyword' as const,
+      senderId: 'sender', flows: [flow], postbackPayload: payload, text: 'Send' };
+    const states = () => repo.listFlowContactStates(2, 'instagram', 'sender', new Date().toISOString());
+    await recoverFlowPrompt(repo, { ...input, postbackPayload: payload.slice(0, -1) + '0' });
+    expect(await states()).toEqual([]);
+    await recoverFlowPrompt(repo, input);
+    const contactStates = await states();
+    expect(evaluateInboundFlows({ ...input, contactStates }).dmMatches).toHaveLength(1);
+    for (const tap of ['voution_flow:flow:unlock', payload.slice(0, -13), payload.slice(0, -1) + '0']) {
+      expect(evaluateInboundFlows({ ...input, contactStates, postbackPayload: tap }).dmMatches).toEqual([]);
+    }
+    const other = { ...flow, id: 'other' };
+    const shared = { ...input, flows: [flow, other], postbackPayload: null,
+      contactStates: [...contactStates, { ...contactStates[0], flowId: 'other',
+        flowRevision: computeFlowOfferRevision(other), fallbackKeyword: 'SEND 111111111111' }] };
+    expect(evaluateInboundFlows(shared).dmMatches).toEqual([]);
+    expect(evaluateInboundFlows({ ...shared, text: 'SEND abcdef123456' }).dmMatches.map((m) => m.id)).toEqual(['flow']);
+  });
+
+  it('does not revive an older prompt after the replacement was consumed', async () => {
+    const repo = create();
+    const newer = { ...opening, deliveryKey: 'new', createdAt: at(10), dedupeKey: null };
+    await repo.enqueueFlowDeliveries([opening, newer]);
+    await repo.recordFlowDeliverySent(receipt(newer, at(20)));
+    const state = (await repo.listFlowContactStates(2, 'instagram', 'sender', at(30)))[0];
+    const main = { ...newer, deliveryKey: 'main', stepKind: 'main' as const, createdAt: at(40), dedupeKey: stepKey(state) };
+    await repo.enqueueFlowDeliveries([main]);
+    await repo.recordFlowDeliverySent(receipt(main, at(50)));
+    await repo.recordFlowDeliverySent(receipt(opening, at(60)));
+    expect(await repo.listFlowContactStates(2, 'instagram', 'sender', at(70))).toEqual([]);
+  });
 
   it('keeps the newer offer when an older opening receipt arrives last', async () => {
     const repo = create();
@@ -175,11 +230,60 @@ it.each(['instagram', 'facebook'] as const)('holds an ambiguous %s comment reply
     })));
   try {
     const reply = dispatchOutboundSocialReply({
-      repo, blogId: 2, network, channelType: 'COMMENT', commentId: '123', text: 'Sent'
+      repo, blogId: 2, network, channelType: 'COMMENT', requireReplyReceipt: true, commentId: '123', text: 'Sent'
     });
     await vi.advanceTimersByTimeAsync(10001);
     expect(await reply).toMatchObject({ status: 'FAILED', ambiguous: true });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  } finally {
+    fetchSpy.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('fences old workers and removes flow data on rollback erasure even if a receipt arrives late', async () => {
+  const { db, sqlite } = createSqliteD1Adapter();
+  const repo = new D1PlatformRepository(db);
+  await repo.enqueueFlowDeliveries([opening]);
+  sqlite.exec(`INSERT INTO brands_index VALUES (2, 1, 'tracking', NULL, 'now');
+    UPDATE pending_flow_deliveries SET status = 'SENDING', claimed_at = 'old:fd_123';`);
+  expect(sqlite.prepare('SELECT status FROM pending_flow_deliveries').get()).toEqual({ status: 'PENDING' });
+  expect(await repo.claimFlowDelivery('first')).toBe(true);
+  sqlite.exec('DELETE FROM pending_flow_deliveries; DELETE FROM brands_index');
+  await repo.recordFlowDeliverySent(receipt(opening, at(20)));
+  for (const table of ['flow_contact_states', 'flow_brand_owners', 'flow_dedupe_records',
+    'flow_delivery_extensions', 'flow_delivery_receipts']) {
+    expect(sqlite.prepare(`SELECT * FROM ${table}`).all()).toEqual([]);
+  }
+  sqlite.close();
+});
+
+it.each(['instagram', 'facebook'] as const)('handles stalled %s 4xx bodies and accepts a non-JSON success', async (network) => {
+  const repo = new MemoryPlatformRepository();
+  await repo.saveOAuthCredential({
+    blogId: 2, network, userId: 1, accountId: '42', accountHandle: 'brand',
+    accessToken: 'write-token', refreshToken: null, expiresAt: null, updatedAt: at(0)
+  });
+  vi.useFakeTimers();
+  const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    .mockImplementationOnce(async (_, init) => new Response(new ReadableStream({
+      start(controller) {
+        init!.signal!.addEventListener('abort', () => controller.error(new Error('timeout')));
+      }
+    }), { status: 400 }))
+    .mockImplementation(async () => new Response('Accepted'));
+  try {
+    const dm = dispatchOutboundSocialReply({
+      repo, blogId: 2, network, channelType: 'DM', recipientId: '123', text: 'Offer', stepKind: 'opening',
+      structuredDm: { __voutionDm: 1, text: 'Offer', quickReplies: [{ title: 'Yes', payload: 'ok' }] }
+    });
+    await vi.advanceTimersByTimeAsync(10001);
+    expect(await dm).toMatchObject({ status: 'SENT', deliveredText: expect.stringContaining('Reply SEND') });
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    const reply = await dispatchOutboundSocialReply({
+      repo, blogId: 2, network, channelType: 'COMMENT', commentId: '123', text: 'Sent'
+    });
+    expect(reply.status).toBe('SENT');
   } finally {
     fetchSpy.mockRestore();
     vi.useRealTimers();
