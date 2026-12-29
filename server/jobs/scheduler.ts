@@ -34,6 +34,7 @@ import { runAtomicUserMutation } from '../storage/concurrency.js';
 import { evaluateUserTrialStatus } from '../workspaceTemplate.js';
 import {
   SavePreconditionError,
+  type AppNotification,
   type EdgeEnv,
   type MaintenanceStepSummary,
   type PlatformRepository,
@@ -61,6 +62,28 @@ export interface SchedulerRunOptions {
   /** Override background channel sync (defaults to enabled on global cron when env is bound). */
   autoSyncStaleChannels?: boolean;
   runtime?: 'vps';
+}
+
+const WORKSPACE_NOTIFICATION_LIMIT = 50;
+
+/**
+ * Caps the notification list while preserving title diversity under flood. When a single
+ * scheduler pass produces more notifications than the limit (e.g. dozens of overdue posts
+ * failing at once), older duplicates of an already-kept (blogId, title) pair are dropped
+ * first, so one-off alerts such as an AutoList quota skip are never evicted by per-post noise.
+ */
+function capWorkspaceNotifications(notifications: AppNotification[]): AppNotification[] {
+  if (notifications.length <= WORKSPACE_NOTIFICATION_LIMIT) return notifications;
+  const seen = new Set<string>();
+  const kept: AppNotification[] = [];
+  for (const n of notifications) {
+    const key = `${n.blogId ?? ''} ${n.title}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    kept.push(n);
+    if (kept.length === WORKSPACE_NOTIFICATION_LIMIT) break;
+  }
+  return kept;
 }
 
 const DEFAULT_INVOCATION_STMT_BUDGET = 44;
@@ -208,7 +231,7 @@ export async function runScheduledJobs(
               createdAt: nowIso,
               read: false
             });
-            fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+            fresh.workspace.notifications = capWorkspaceNotifications(fresh.workspace.notifications);
             return { save: true, value: false };
           }
 
@@ -431,7 +454,7 @@ export async function runScheduledJobs(
               createdAt: nowIso,
               read: false
             });
-            fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+            fresh.workspace.notifications = capWorkspaceNotifications(fresh.workspace.notifications);
             return { save: true, value: { markedFailed: true } };
           },
           {
@@ -518,7 +541,7 @@ export async function runScheduledJobs(
             createdAt: nowIso,
             read: false
           });
-          fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+          fresh.workspace.notifications = capWorkspaceNotifications(fresh.workspace.notifications);
           return { save: true, value: true };
         },
         { hydration: { chunks: ['plannerPosts'] } }
@@ -560,7 +583,7 @@ export async function runScheduledJobs(
             createdAt: nowIso,
             read: false
           });
-          fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+          fresh.workspace.notifications = capWorkspaceNotifications(fresh.workspace.notifications);
           return { save: true, value: null };
         },
         { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
@@ -789,7 +812,7 @@ export async function runScheduledJobs(
           if (!retryAt && !fresh.workspace.notifications.some((n) => n.id === notification.id)) {
             fresh.workspace.notifications.unshift(notification);
           }
-          fresh.workspace.notifications = fresh.workspace.notifications.slice(0, 50);
+          fresh.workspace.notifications = capWorkspaceNotifications(fresh.workspace.notifications);
           return { save: true, value: { rescheduleAtIso, publishedRows } };
         },
         { hydration: { chunks: ['plannerPosts', 'deletedPosts'] } }
